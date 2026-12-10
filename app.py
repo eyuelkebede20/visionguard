@@ -11,12 +11,10 @@ Production web console integrating:
 - Automated SQLite BackupScheduler & System Health / Recovery dashboard
 """
 
+import base64
 import csv
-from datetime import datetime, timedelta
-from functools import wraps
 import io
 import logging
-from logging.handlers import RotatingFileHandler
 import os
 import re
 import secrets
@@ -26,6 +24,9 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timedelta
+from functools import wraps
+from logging.handlers import RotatingFileHandler
 from urllib.parse import urlparse
 
 import cv2
@@ -36,6 +37,7 @@ from flask import (
     Response,
     abort,
     flash,
+    g,
     jsonify,
     redirect,
     render_template,
@@ -45,6 +47,9 @@ from flask import (
     session,
     url_for,
 )
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from flask_wtf.csrf import CSRFProtect
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
@@ -55,6 +60,11 @@ from werkzeug.utils import secure_filename
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
+
+from utils.runtime_config import get_port, load_env  # noqa: E402
+from utils.simulated_camera import SimulatedCamera  # noqa: E402
+
+load_env(PROJECT_ROOT)
 
 CONFIG_DIR = os.path.join(PROJECT_ROOT, "config")
 TEMP_DIR = os.path.join(CONFIG_DIR, "temp")
@@ -78,6 +88,7 @@ try:
 except OSError:
     pass
 
+from camera_engine.manager import MultiCameraManager
 from database.backup_manager import BackupManager, BackupScheduler
 from database.db_manager import (
     DatabaseManager,
@@ -85,8 +96,11 @@ from database.db_manager import (
     get_face_database_dir,
     get_face_trainer_path,
     get_label_map_path,
+    get_settings_path,
     load_settings,
 )
+from inference.device import get_gpu_status
+from inference.face_recognizer import StagedFaceRecognizer
 from models.recognition.face_quality import evaluate_face_image_quality
 from models.recognition.train_model import train_face_model
 
@@ -97,6 +111,34 @@ SETTINGS = load_settings()
 LATE_THRESHOLD = SETTINGS.get("attendance", {}).get("late_threshold", "09:00:00")
 CAPACITY_LIMIT = int(SETTINGS.get("security", {}).get("capacity_limit", 50))
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
+EDGE_SNAPSHOT_MAX_BYTES = 8 * 1024 * 1024
+EDGE_SNAPSHOT_MAX_PIXELS = 16_000_000
+_EDGE_SNAPSHOT_LOCK = threading.Lock()
+MAINTENANCE_MODE = threading.Event()
+_INFLIGHT_COND = threading.Condition()
+_INFLIGHT_ACTIVE = 0
+
+
+def _enter_inflight():
+    """Track in-flight requests so a restore can wait for writes to drain."""
+    global _INFLIGHT_ACTIVE
+    with _INFLIGHT_COND:
+        _INFLIGHT_ACTIVE += 1
+    g._inflight_entered = True
+
+
+def _drain_inflight(timeout=30.0):
+    """Wait until only the current request remains in flight."""
+    with _INFLIGHT_COND:
+        return _INFLIGHT_COND.wait_for(lambda: _INFLIGHT_ACTIVE <= 1, timeout=timeout)
+VIDEOS_DIR = os.path.join(PROJECT_ROOT, "videos")
+VIDEO_UPLOADS_DIR = os.path.join(VIDEOS_DIR, "uploads")
+CAPTURED_PHOTOS_DIR = os.path.join(PROJECT_ROOT, "captured_photos")
+MULTI_CAMERA_ENABLED = os.environ.get(
+    "MULTI_CAMERA_ENABLED",
+    "1" if SETTINGS.get("runtime", {}).get("multi_camera_enabled", True) else "0",
+).lower() in ("1", "true", "yes")
 
 ROLE_ADMIN = "Administrator"
 ROLE_SECURITY = "Security Officer"
@@ -131,12 +173,21 @@ app = Flask(__name__, template_folder="templates", static_folder="static")
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 app.secret_key = _load_or_create_secret_key()
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=7)
-app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = 256 * 1024 * 1024
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 FORCE_HTTPS = os.environ.get("FORCE_HTTPS", "0").lower() in ("1", "true", "yes")
 CLOUD_DASHBOARD_ONLY = os.environ.get("CLOUD_DASHBOARD_ONLY", "0").lower() in ("1", "true", "yes")
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE", "1" if FORCE_HTTPS else "0").lower() in ("1", "true", "yes")
+app.config["WTF_CSRF_TIME_LIMIT"] = 3600
+
+csrf = CSRFProtect(app)
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=[],
+    storage_uri="memory://",
+)
 
 # Structured Cloud & File Logging
 _log_level = getattr(logging, os.environ.get("LOG_LEVEL", SETTINGS.get("system", {}).get("log_level", "INFO")).upper(), logging.INFO)
@@ -188,6 +239,10 @@ def init_auth_users():
                 password_hash TEXT NOT NULL,
                 role TEXT DEFAULT 'Viewer',
                 must_change_password INTEGER DEFAULT 0,
+                is_active INTEGER DEFAULT 1,
+                session_version INTEGER DEFAULT 1,
+                failed_attempts INTEGER DEFAULT 0,
+                locked_until TEXT,
                 last_login TEXT,
                 password_updated_at TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -199,6 +254,10 @@ def init_auth_users():
     with db.get_connection() as conn:
         for col_name, ddl in (
             ("must_change_password", "ALTER TABLE app_users ADD COLUMN must_change_password INTEGER DEFAULT 0"),
+            ("is_active", "ALTER TABLE app_users ADD COLUMN is_active INTEGER DEFAULT 1"),
+            ("session_version", "ALTER TABLE app_users ADD COLUMN session_version INTEGER DEFAULT 1"),
+            ("failed_attempts", "ALTER TABLE app_users ADD COLUMN failed_attempts INTEGER DEFAULT 0"),
+            ("locked_until", "ALTER TABLE app_users ADD COLUMN locked_until TEXT"),
             ("last_login", "ALTER TABLE app_users ADD COLUMN last_login TEXT"),
             ("password_updated_at", "ALTER TABLE app_users ADD COLUMN password_updated_at TEXT"),
         ):
@@ -352,7 +411,7 @@ def _get_connected_clients(window_sec=300):
 
 def _get_network_status():
     bind_host = os.environ.get("FLASK_HOST", "0.0.0.0")
-    port = int(os.environ.get("FLASK_PORT", "5000"))
+    port = get_port(5000)
     interfaces = []
     stats_map = psutil.net_if_stats()
     for iface, addrs in psutil.net_if_addrs().items():
@@ -389,6 +448,64 @@ def _get_network_status():
     }
 
 
+def _get_user_auth_state(user_id):
+    """Return role/is_active/session_version for a user id, or None if the user no longer exists."""
+    try:
+        with db.get_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT role,
+                       COALESCE(is_active, 1) AS is_active,
+                       COALESCE(session_version, 1) AS session_version
+                FROM app_users
+                WHERE id = ?
+                """,
+                (int(user_id),),
+            ).fetchone()
+    except (TypeError, ValueError):
+        return None
+    if not row:
+        return None
+    return {
+        "role": row["role"],
+        "is_active": int(row["is_active"]) == 1,
+        "session_version": int(row["session_version"]),
+    }
+
+
+@app.before_request
+def revalidate_session():
+    """Re-check the DB on every request so deactivation, deletion, and role changes apply immediately."""
+    if MAINTENANCE_MODE.is_set() and request.endpoint not in {"health", "static"}:
+        return jsonify({"ok": False, "error": "Maintenance in progress. Try again shortly."}), 503
+    _enter_inflight()
+    if "user_id" not in session:
+        return None
+    if request.endpoint in {"static", "health", "favicon"}:
+        return None
+
+    state = _get_user_auth_state(session.get("user_id"))
+    if not state or not state["is_active"]:
+        session.clear()
+        if request.path.startswith("/api/") or request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return jsonify({"ok": False, "error": "Session is no longer valid."}), 401
+        return redirect(url_for("login"))
+
+    current_version = session.get("sv")
+    if current_version is None:
+        # Session created before session_version existed: adopt the DB value once.
+        session["sv"] = state["session_version"]
+    elif int(current_version) != state["session_version"]:
+        session.clear()
+        if request.path.startswith("/api/") or request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return jsonify({"ok": False, "error": "Session expired. Please sign in again."}), 401
+        flash("Your session expired. Please sign in again.", "warning")
+        return redirect(url_for("login"))
+
+    session["role"] = state["role"]
+    return None
+
+
 @app.before_request
 def enforce_first_login_password_change():
     """Enforce HTTPS behind proxy when enabled, track clients, and force first-login password rotation."""
@@ -405,6 +522,39 @@ def enforce_first_login_password_change():
     return None
 
 
+@app.after_request
+def set_security_headers(resp):
+    """Emit HTTP security headers directly from Flask (even without Nginx)."""
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "same-origin")
+    if FORCE_HTTPS:
+        resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    resp.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; "
+        "img-src 'self' data: blob:; "
+        "media-src 'self' blob: mediastream:; "
+        "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://fonts.googleapis.com; "
+        "font-src 'self' data: https://cdnjs.cloudflare.com https://fonts.gstatic.com; "
+        "connect-src 'self';",
+    )
+    return resp
+
+
+@app.teardown_request
+def _release_inflight(_exc):
+    """Decrement the in-flight counter exactly once per request."""
+    global _INFLIGHT_ACTIVE
+    if not getattr(g, "_inflight_entered", False):
+        return
+    g._inflight_entered = False
+    with _INFLIGHT_COND:
+        _INFLIGHT_ACTIVE = max(0, _INFLIGHT_ACTIVE - 1)
+        _INFLIGHT_COND.notify_all()
+
+
 def _is_safe_redirect(target):
     """Validate that a post-login redirect target is a relative local path."""
     if not target:
@@ -414,129 +564,42 @@ def _is_safe_redirect(target):
 
 
 # ---------------------------------------------------------------------------
-# Live Camera & AI Tracker Stream Manager
+# Live Camera & AI Tracker Stream Manager (Per-Camera Background Workers)
 # ---------------------------------------------------------------------------
-class SimulatedCamera:
-    """Fallback simulated camera feed when physical webcam hardware is unavailable."""
+class _CameraWorker:
+    """Dedicated background capture + AI tracking thread for a single camera index."""
 
-    def __init__(self, width=1040, height=560):
-        self.width = int(width)
-        self.height = int(height)
-        self.is_open = True
-        self.person_y = -40
-        self.dir_y = 3
-        self.pw, self.ph = 180, 280
-        self.sprite = np.full((self.ph, self.pw, 3), 35, dtype=np.uint8)
-        fh_face = int(self.ph * 0.45)
-
-        face_dir = get_face_database_dir()
-        face_img = None
-        if os.path.isdir(face_dir):
-            for emp_folder in sorted(os.listdir(face_dir)):
-                emp_path = os.path.join(face_dir, emp_folder)
-                if not os.path.isdir(emp_path):
-                    continue
-                for fname in sorted(os.listdir(emp_path)):
-                    if os.path.splitext(fname)[1].lower() in ALLOWED_IMAGE_EXTENSIONS:
-                        face_img = cv2.imread(os.path.join(emp_path, fname))
-                        if face_img is not None:
-                            break
-                if face_img is not None:
-                    break
-
-        if face_img is not None:
-            self.sprite[0:fh_face, 0:self.pw] = cv2.resize(face_img, (self.pw, fh_face))
-        else:
-            cv2.circle(self.sprite, (self.pw // 2, fh_face // 2), 35, (190, 210, 230), -1)
-        cv2.rectangle(self.sprite, (15, fh_face), (self.pw - 15, self.ph - 50), (160, 110, 50), -1)
-
-    def isOpened(self):
-        return self.is_open
-
-    def read(self):
-        if not self.is_open:
-            return False, None
-        frame = np.full((self.height, self.width, 3), 28, dtype=np.uint8)
-        self.person_y += self.dir_y
-        if self.person_y > 180:
-            self.dir_y = -3
-        elif self.person_y < -40:
-            self.dir_y = 3
-
-        px = self.width // 2 - self.pw // 2
-        py = int(self.person_y)
-        y1, y2 = max(0, py), min(self.height, py + self.ph)
-        x1, x2 = max(0, px), min(self.width, px + self.pw)
-        if y2 > y1 and x2 > x1:
-            sy1 = max(0, -py)
-            frame[y1:y2, x1:x2] = self.sprite[sy1 : sy1 + (y2 - y1), 0 : (x2 - x1)]
-
-        cv2.putText(
-            frame,
-            f"CAM-SIMULATED [FAILOVER] {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-            (28, 36),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (16, 185, 129),
-            2,
-        )
-        return True, frame
-
-    def release(self):
-        self.is_open = False
-
-
-class VideoStreamManager:
-    """Thread-safe camera capture and OccupancyTracker frame pipeline for /video_feed."""
-
-    def __init__(self):
-        cam_cfg = SETTINGS.get("camera", {})
-        env_cam = os.environ.get("CAMERA_SOURCE", "").strip()
-        self.custom_source = env_cam if env_cam and not env_cam.lstrip("-").isdigit() else None
-        self.primary_index = int(env_cam) if env_cam.lstrip("-").isdigit() else int(cam_cfg.get("primary_index", 0))
-        self.fallback_index = int(cam_cfg.get("fallback_index", 1))
-        self.width = int(cam_cfg.get("frame_width", 1040))
-        self.height = int(cam_cfg.get("frame_height", 560))
-        self.enable_sim_fallback = bool(cam_cfg.get("enable_simulated_fallback", True))
-
+    def __init__(self, manager, camera_index, source_override=None, loop_video=False):
+        self.manager = manager
+        self.camera_index = camera_index
+        self.source_override = source_override
+        self.loop_video = bool(loop_video)
         self._lock = threading.Lock()
         self._cap = None
-        self._active_index = self.primary_index
-        self._using_simulated = False
+        self.using_simulated = False
         self._offline_alert_logged = False
-        self._tracker = None
-        self._tracker_attempted = False
+        self._latest_jpeg = None
+        self._latest_raw_frame = None
+        self._last_client_time = time.time()
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, name=f"CameraWorker-{camera_index}", daemon=True
+        )
+        self._thread.start()
 
-    def _get_tracker(self):
-        if CLOUD_DASHBOARD_ONLY:
-            return None
-        if self._tracker is None and not self._tracker_attempted:
-            self._tracker_attempted = True
-            try:
-                from occupancy_tracker import OccupancyTracker
+    def touch(self):
+        self._last_client_time = time.time()
 
-                self._tracker = OccupancyTracker(
-                    db_path=db.db_path,
-                    capacity_limit=CAPACITY_LIMIT,
-                )
-            except Exception:
-                self._tracker = None
-        return self._tracker
-
-    def reload_face_model(self):
-        with self._lock:
-            if self._tracker is not None and hasattr(self._tracker, "_init_face_recognizer"):
-                try:
-                    self._tracker._init_face_recognizer()
-                except Exception:
-                    pass
-
-    def _open_capture(self, requested_index=None):
-        target = self.primary_index if requested_index is None else int(requested_index)
-        candidates = [self.custom_source] if self.custom_source and requested_index is None else []
-        candidates.append(target)
-        if self.fallback_index not in candidates:
-            candidates.append(self.fallback_index)
+    def _open_capture(self):
+        if self.source_override:
+            candidates = [self.source_override]
+        else:
+            candidates = []
+            if self.manager.custom_source and self.camera_index == self.manager.primary_index:
+                candidates.append(self.manager.custom_source)
+            candidates.append(self.camera_index)
+            if self.camera_index == self.manager.primary_index and self.manager.fallback_index not in candidates:
+                candidates.append(self.manager.fallback_index)
 
         if self._cap is not None:
             try:
@@ -551,51 +614,307 @@ class VideoStreamManager:
             else:
                 cap = cv2.VideoCapture(idx)
             if cap is not None and cap.isOpened():
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+                if not self.source_override:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.manager.width)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.manager.height)
                 self._cap = cap
-                self._active_index = idx
-                self._using_simulated = False
+                self.using_simulated = False
                 self._offline_alert_logged = False
                 return
             if cap is not None:
                 cap.release()
 
-        if self.enable_sim_fallback:
-            self._cap = SimulatedCamera(width=self.width, height=self.height)
-            self._active_index = target
-            self._using_simulated = True
+        if self.source_override:
+            return
+
+        if self.manager.enable_sim_fallback:
+            self._cap = SimulatedCamera(width=self.manager.width, height=self.manager.height)
+            self.using_simulated = True
             if not self._offline_alert_logged:
                 self._offline_alert_logged = True
                 try:
                     db.record_security_alert(
                         alert_type="CAMERA_OFFLINE",
                         severity="HIGH",
-                        message=f"Hardware camera #{target} offline — switched to simulated failover stream",
+                        message=f"Hardware camera #{self.camera_index} offline — switched to simulated failover stream",
                         details=f"Attempted camera indices: {candidates}",
                     )
                 except Exception:
                     pass
 
+    def _run(self):
+        self._open_capture()
+        while not self._stop_event.is_set():
+            if self._cap is None or not self._cap.isOpened():
+                self._open_capture()
+            ok, frame = self._cap.read() if self._cap is not None else (False, None)
+            if not ok or frame is None:
+                if self.source_override and self.loop_video and self._cap is not None:
+                    self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ok, frame = self._cap.read()
+                if not ok or frame is None:
+                    time.sleep(0.1)
+                    continue
+
+            if frame.shape[1] != self.manager.width or frame.shape[0] != self.manager.height:
+                frame = cv2.resize(frame, (self.manager.width, self.manager.height))
+
+            raw_copy = frame.copy()
+            annotated = frame
+            tracker = self.manager._get_tracker()
+            if tracker is not None:
+                try:
+                    with self.manager._tracker_lock:
+                        annotated, _ = tracker.process_frame(frame)
+                except Exception:
+                    pass
+
+            encoded_ok, buffer = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            with self._lock:
+                self._latest_raw_frame = raw_copy
+                if encoded_ok:
+                    self._latest_jpeg = buffer.tobytes()
+
+            time.sleep(0.03)
+
+    def get_latest_jpeg(self):
+        self.touch()
+        with self._lock:
+            return self._latest_jpeg
+
+    def get_latest_raw_frame(self):
+        self.touch()
+        with self._lock:
+            return None if self._latest_raw_frame is None else self._latest_raw_frame.copy()
+
+    def stop(self):
+        self._stop_event.set()
+        if self._cap is not None:
+            try:
+                self._cap.release()
+            except Exception:
+                pass
+            self._cap = None
+
+
+class VideoStreamManager:
+    """Thread-safe per-camera capture and OccupancyTracker frame pipeline for /video_feed."""
+
+    def __init__(self):
+        cam_cfg = SETTINGS.get("camera", {})
+        env_cam = os.environ.get("CAMERA_SOURCE", "").strip()
+        self.custom_source = env_cam if env_cam and not env_cam.lstrip("-").isdigit() else None
+        self.primary_index = int(env_cam) if env_cam.lstrip("-").isdigit() else int(cam_cfg.get("primary_index", 0))
+        self.fallback_index = int(cam_cfg.get("fallback_index", 1))
+        self.width = int(cam_cfg.get("frame_width", 1040))
+        self.height = int(cam_cfg.get("frame_height", 560))
+        self.enable_sim_fallback = bool(cam_cfg.get("enable_simulated_fallback", True))
+
+        self._lock = threading.Lock()
+        self._tracker_lock = threading.Lock()
+        self._workers = {}
+        self._tracker = None
+        self._tracker_attempted = False
+        self._probe_cache = None
+        self._probe_cache_ts = 0.0
+        self.active_video_info = None
+
+    def _get_tracker(self):
+        if CLOUD_DASHBOARD_ONLY:
+            return None
+        if self._tracker is None and not self._tracker_attempted:
+            self._tracker_attempted = True
+            try:
+                from occupancy_tracker import OccupancyTracker
+
+                self._tracker = OccupancyTracker(
+                    db_path=None if db.is_postgres else db.db_path,
+                    capacity_limit=CAPACITY_LIMIT,
+                    flow_counting_enabled=_is_flow_counting_enabled(),
+                )
+            except Exception:
+                self._tracker = None
+        return self._tracker
+
+    def set_flow_counting_enabled(self, enabled):
+        flag = bool(enabled)
+        with self._tracker_lock:
+            if self._tracker is not None and hasattr(self._tracker, "set_flow_counting_enabled"):
+                try:
+                    self._tracker.set_flow_counting_enabled(flag)
+                except Exception:
+                    pass
+
+    def reload_face_model(self):
+        with self._tracker_lock:
+            if self._tracker is not None and hasattr(self._tracker, "_init_face_recognizer"):
+                try:
+                    self._tracker._init_face_recognizer()
+                except Exception:
+                    pass
+
+    def reset_counts(self):
+        with self._tracker_lock:
+            if self._tracker is not None and hasattr(self._tracker, "reset_counts"):
+                self._tracker.reset_counts()
+                return True
+        db.reset_today_counts()
+        return True
+
+    def _get_worker(self, camera_index=None):
+        if camera_index is None:
+            idx = self.primary_index
+        elif isinstance(camera_index, int) or str(camera_index).lstrip("-").isdigit():
+            idx = int(camera_index)
+        elif str(camera_index).strip() == "cam_video" and "cam_video" in self._workers:
+            idx = "cam_video"
+        else:
+            idx = self.primary_index
+        with self._lock:
+            worker = self._workers.get(idx)
+            if worker is None:
+                worker = _CameraWorker(self, idx)
+                self._workers[idx] = worker
+            else:
+                worker.touch()
+            return worker
+
+    def activate_video_source(self, video_path, name=None, loop=True):
+        """Start or replace the dynamic looping 'cam_video' replay worker."""
+        if CLOUD_DASHBOARD_ONLY:
+            raise RuntimeError("Video replay is disabled in CLOUD_DASHBOARD_ONLY mode.")
+        abs_path = os.path.abspath(video_path)
+        if not os.path.isfile(abs_path):
+            raise FileNotFoundError(f"Video file not found: {abs_path}")
+        cam_id = "cam_video"
+        display_name = (name or f"Video Replay: {os.path.basename(abs_path)}").strip()
+        with self._lock:
+            old_worker = self._workers.pop(cam_id, None)
+            if old_worker is not None:
+                old_worker.stop()
+            self._workers[cam_id] = _CameraWorker(
+                self, cam_id, source_override=abs_path, loop_video=loop
+            )
+            self._probe_cache = None
+            info = {
+                "id": cam_id,
+                "name": display_name,
+                "filename": os.path.basename(abs_path),
+                "path": abs_path,
+                "loop": bool(loop),
+            }
+            self.active_video_info = info
+            return dict(info)
+
+    def stop_video_source(self):
+        """Stop and remove the dynamic 'cam_video' replay worker if active."""
+        with self._lock:
+            old_worker = self._workers.pop("cam_video", None)
+            self._probe_cache = None
+            self.active_video_info = None
+        if old_worker is not None:
+            old_worker.stop()
+            return True
+        return False
+
+    def shutdown(self):
+        """Stop every capture worker so the SQLite file can be replaced safely.
+
+        Workers are recreated lazily by ``_get_worker`` after ``start``.
+        """
+        with self._lock:
+            workers = list(self._workers.values())
+            self._workers.clear()
+            self._probe_cache = None
+            self.active_video_info = None
+        for worker in workers:
+            try:
+                worker.stop()
+            except Exception:
+                pass
+
+    def start(self):
+        """Resume after ``shutdown``; workers restart lazily on next access."""
+        with self._lock:
+            self._probe_cache = None
+
+    def get_latest_raw_frame(self, camera_index=None):
+        if CLOUD_DASHBOARD_ONLY:
+            return None
+        worker = self._get_worker(camera_index=camera_index)
+        for _ in range(15):
+            frame = worker.get_latest_raw_frame()
+            if frame is not None:
+                return frame
+            time.sleep(0.05)
+        return None
+
     def get_camera_list(self):
-        cam_online = (not CLOUD_DASHBOARD_ONLY) and (not self._using_simulated or self.enable_sim_fallback)
-        return [
-            {
-                "index": self.primary_index,
-                "name": f"Cam #{self.primary_index} - Main Entrance" + (" (Edge Sync)" if CLOUD_DASHBOARD_ONLY else ""),
-                "online": cam_online,
-            },
-            {
-                "index": self.fallback_index,
-                "name": f"Cam #{self.fallback_index} - Fallback Gate" + (" (Edge Sync)" if CLOUD_DASHBOARD_ONLY else ""),
-                "online": cam_online,
-            },
-        ]
+        if CLOUD_DASHBOARD_ONLY:
+            return [
+                {"index": self.primary_index, "name": f"Cam #{self.primary_index} - Main Entrance (Edge Sync)", "online": False, "simulated": False},
+                {"index": self.fallback_index, "name": f"Cam #{self.fallback_index} - Fallback Gate (Edge Sync)", "online": False, "simulated": False},
+            ]
+
+        now = time.time()
+        if self._probe_cache is not None and (now - self._probe_cache_ts) < 10.0:
+            return self._probe_cache
+
+        indices = []
+        for idx in (self.primary_index, self.fallback_index, 0, 1, 2):
+            if idx not in indices:
+                indices.append(idx)
+
+        cameras = []
+        for idx in indices[:3]:
+            worker = self._workers.get(idx)
+            if worker is not None:
+                hw_online = not worker.using_simulated
+                sim = worker.using_simulated
+            else:
+                cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW) if os.name == "nt" else cv2.VideoCapture(idx)
+                hw_online = bool(cap is not None and cap.isOpened())
+                if cap is not None:
+                    cap.release()
+                sim = False
+
+            label_suffix = "Main Entrance" if idx == self.primary_index else ("Fallback Gate" if idx == self.fallback_index else f"Device #{idx}")
+            if sim:
+                label = f"Cam #{idx} - {label_suffix} [Simulated Failover]"
+            elif not hw_online and self.enable_sim_fallback and idx == self.primary_index:
+                label = f"Cam #{idx} - {label_suffix} [Simulated Failover Ready]"
+            else:
+                label = f"Cam #{idx} - {label_suffix}"
+
+            cameras.append({
+                "index": idx,
+                "name": label,
+                "online": hw_online or (self.enable_sim_fallback and idx == self.primary_index),
+                "hardware_online": hw_online,
+                "simulated": sim,
+            })
+
+        self._probe_cache = cameras
+        self._probe_cache_ts = now
+        if self.active_video_info:
+            cameras = list(cameras)
+            cameras.append({
+                "id": "cam_video",
+                "index": "cam_video",
+                "name": self.active_video_info["name"],
+                "online": True,
+                "hardware_online": True,
+                "simulated": False,
+                "status": "VIDEO REPLAY",
+            })
+        return cameras
 
     def is_camera_online(self):
         if CLOUD_DASHBOARD_ONLY:
             return False
-        return self._cap is not None or self.enable_sim_fallback
+        if self._workers:
+            return any(not w.using_simulated or self.enable_sim_fallback for w in self._workers.values())
+        return self.enable_sim_fallback
 
     def get_latest_detection(self):
         tracker = self._tracker
@@ -617,6 +936,14 @@ class VideoStreamManager:
         cv2.putText(frame, "Run edge_sync.py or main.py locally to stream events", (42, 295), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (203, 213, 225), 1)
         return frame
 
+    def get_latest_jpeg(self, camera_index=None):
+        if CLOUD_DASHBOARD_ONLY:
+            frame = self._render_cloud_standby_frame()
+            ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+            return buf.tobytes() if ok else None
+        worker = self._get_worker(camera_index=camera_index)
+        return worker.get_latest_jpeg()
+
     def generate_mjpeg(self, camera_index=None):
         if CLOUD_DASHBOARD_ONLY:
             while True:
@@ -629,42 +956,26 @@ class VideoStreamManager:
                     )
                 time.sleep(1.0)
 
-        with self._lock:
-            if self._cap is None or (camera_index is not None and int(camera_index) != self._active_index):
-                self._open_capture(requested_index=camera_index)
-
+        worker = self._get_worker(camera_index=camera_index)
         while True:
-            with self._lock:
-                if self._cap is None or not self._cap.isOpened():
-                    self._open_capture(requested_index=camera_index)
-                ok, frame = self._cap.read() if self._cap is not None else (False, None)
-
-            if not ok or frame is None:
-                time.sleep(0.1)
-                continue
-
-            if frame.shape[1] != self.width or frame.shape[0] != self.height:
-                frame = cv2.resize(frame, (self.width, self.height))
-
-            tracker = self._get_tracker()
-            if tracker is not None:
-                try:
-                    frame, _ = tracker.process_frame(frame)
-                except Exception:
-                    pass
-
-            encoded_ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-            if not encoded_ok:
-                continue
-
-            yield (
-                b"--frame\r\n"
-                b"Content-Type: image/jpeg\r\n\r\n" + buffer.tobytes() + b"\r\n"
-            )
+            jpeg_bytes = worker.get_latest_jpeg()
+            if jpeg_bytes:
+                yield (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n\r\n" + jpeg_bytes + b"\r\n"
+                )
             time.sleep(0.04)
 
 
-stream_manager = VideoStreamManager()
+if MULTI_CAMERA_ENABLED and not CLOUD_DASHBOARD_ONLY:
+    stream_manager = MultiCameraManager(
+        db=db,
+        settings=SETTINGS,
+        cloud_dashboard_only=CLOUD_DASHBOARD_ONLY,
+        project_root=PROJECT_ROOT,
+    )
+else:
+    stream_manager = VideoStreamManager()
 
 
 # ---------------------------------------------------------------------------
@@ -717,24 +1028,47 @@ def _save_uploaded_faces(employee_id, file_storages, enforce_quality=True):
 
 
 def _safe_retrain_face_model():
-    """Retrain LBPH recognizer safely without crashing HTTP handlers on I/O errors."""
+    """Retrain LBPH and/or embedding gallery safely without crashing HTTP handlers."""
     try:
         ok, msg = train_face_model()
-        if ok:
+        emb_saved = 0
+        rec_backend = str(SETTINGS.get("recognition", {}).get("backend", "lbph")).lower()
+        if rec_backend in ("sface", "arcface_onnx"):
+            try:
+                rec = StagedFaceRecognizer(db, settings=SETTINGS)
+                if rec.active_backend in ("sface", "arcface_onnx"):
+                    emb_saved = rec.rebuild_embeddings(face_db_dir=get_face_database_dir())
+            except Exception:
+                pass
+        if ok or emb_saved > 0:
             stream_manager.reload_face_model()
         return ok, msg
     except Exception as exc:
         return False, str(exc)
 
 
-def _build_snapshot_url(snapshot_path):
+def _resolve_snapshot_file_path(snapshot_path):
+    """Validate and resolve a snapshot file safely inside reports/pending_snapshots."""
     if not snapshot_path:
-        return ""
+        return None
     norm = str(snapshot_path).replace("\\", "/").lstrip("/")
     if ".." in norm:
-        return ""
+        return None
     prefix = "reports/pending_snapshots/"
     rel = norm[len(prefix) :] if norm.startswith(prefix) else os.path.basename(norm)
+    snap_dir = os.path.abspath(os.path.join(PROJECT_ROOT, "reports", "pending_snapshots"))
+    target = os.path.abspath(os.path.join(snap_dir, rel))
+    if not target.startswith(snap_dir + os.sep) or not os.path.isfile(target):
+        return None
+    return target
+
+
+def _build_snapshot_url(snapshot_path):
+    target = _resolve_snapshot_file_path(snapshot_path)
+    if not target:
+        return ""
+    snap_dir = os.path.abspath(os.path.join(PROJECT_ROOT, "reports", "pending_snapshots"))
+    rel = os.path.relpath(target, snap_dir).replace("\\", "/")
     return url_for("serve_snapshot", filename=rel)
 
 
@@ -781,15 +1115,60 @@ def _get_departments(employees_list):
 
 
 def _to_confidence_pct(raw_conf, person_type="KNOWN"):
-    """Convert raw LBPH distance (lower is better, < threshold) to a 0-100% match score."""
+    """Convert raw LBPH distance or cosine similarity (0..1) to a calibrated 0-100% match score."""
     if str(person_type or "UNKNOWN").upper() != "KNOWN":
         return 0.0
-    threshold = float(SETTINGS.get("recognition", {}).get("confidence_threshold", 150.0) or 150.0)
+    rec_backend = str(SETTINGS.get("recognition", {}).get("backend", "lbph")).lower()
     val = float(raw_conf or 0.0)
+    if rec_backend != "lbph" and val <= 1.0:
+        if val <= 0.0:
+            return 0.0
+        sim_thresh = float(SETTINGS.get("recognition", {}).get("similarity_threshold", 0.38) or 0.38)
+        if val < sim_thresh:
+            return round(max(0.0, (val / max(0.05, sim_thresh)) * 68.0), 1)
+        pct = 72.0 + ((val - sim_thresh) / max(0.15, 0.78 - sim_thresh)) * 27.5
+        return round(max(72.0, min(99.5, pct)), 1)
+    threshold = float(SETTINGS.get("recognition", {}).get("confidence_threshold", 150.0) or 150.0)
     if val <= 0.0:
         return 100.0
     pct = (1.0 - (val / threshold)) * 100.0
     return round(max(0.0, min(100.0, pct)), 1)
+
+
+def _is_flow_counting_enabled():
+    return bool(SETTINGS.get("tracking", {}).get("flow_counting_enabled", False))
+
+
+def _persist_flow_counting_setting(enabled, settings_path=None):
+    """Update runtime SETTINGS and persist tracking.flow_counting_enabled to settings.yaml."""
+    flag = bool(enabled)
+    SETTINGS.setdefault("tracking", {})["flow_counting_enabled"] = flag
+    target = settings_path or get_settings_path()
+    yaml_bool = "true" if flag else "false"
+    try:
+        if os.path.isfile(target):
+            with open(target, "r", encoding="utf-8") as f:
+                content = f.read()
+            if re.search(r"(?m)^(\s*flow_counting_enabled\s*:).*$", content):
+                updated = re.sub(
+                    r"(?m)^(\s*flow_counting_enabled\s*:\s*)(?:true|false)",
+                    rf"\1{yaml_bool}",
+                    content,
+                )
+            elif re.search(r"(?m)^tracking:\s*$", content):
+                updated = re.sub(
+                    r"(?m)^(tracking:\s*)$",
+                    rf"\1\n  flow_counting_enabled: {yaml_bool}",
+                    content,
+                    count=1,
+                )
+            else:
+                updated = content.rstrip() + f"\ntracking:\n  flow_counting_enabled: {yaml_bool}\n"
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(updated)
+    except OSError:
+        pass
+    return flag
 
 
 @app.context_processor
@@ -812,6 +1191,8 @@ def inject_global_template_context():
         "can_manage_alerts": role in (ROLE_ADMIN, ROLE_SECURITY),
         "can_view_system_health": role in (ROLE_ADMIN, ROLE_SECURITY),
         "can_admin_system": role == ROLE_ADMIN,
+        "cloud_dashboard_only": CLOUD_DASHBOARD_ONLY,
+        "flow_counting_enabled": _is_flow_counting_enabled(),
     }
 
 
@@ -892,6 +1273,7 @@ def setup():
 
 
 @app.route("/login", methods=["GET", "POST"])
+@limiter.limit("5 per minute; 30 per hour", methods=["POST"])
 def login():
     if not _has_any_users():
         return redirect(url_for("setup"))
@@ -912,11 +1294,27 @@ def login():
                 (username,),
             ).fetchone()
 
+        if user and user["is_active"] is not None and int(user["is_active"]) == 0:
+            _audit("LOGIN_DISABLED", target=username, details="Account deactivated", status="DENIED")
+            flash("This account has been deactivated. Contact an Administrator.", "danger")
+            return render_template("login.html"), 403
+
+        if user and user["locked_until"]:
+            try:
+                locked_dt = datetime.strptime(str(user["locked_until"]), "%Y-%m-%d %H:%M:%S")
+                if datetime.now() < locked_dt:
+                    mins_left = max(1, int((locked_dt - datetime.now()).total_seconds() // 60) + 1)
+                    _audit("LOGIN_LOCKED", target=user["username"], details=f"Locked until {user['locked_until']}", status="DENIED")
+                    flash(f"Account temporarily locked after repeated failures. Try again in {mins_left} minute(s).", "danger")
+                    return render_template("login.html"), 429
+            except Exception:
+                pass
+
         if user and check_password_hash(user["password_hash"], password):
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             with db.get_connection() as conn:
                 conn.execute(
-                    "UPDATE app_users SET last_login = ? WHERE id = ?",
+                    "UPDATE app_users SET last_login = ?, failed_attempts = 0, locked_until = NULL WHERE id = ?",
                     (now_str, user["id"]),
                 )
 
@@ -924,6 +1322,7 @@ def login():
             session["user_id"] = user["id"]
             session["username"] = user["username"]
             session["role"] = user["role"]
+            session["sv"] = int(user["session_version"] if user["session_version"] is not None else 1)
             session["must_change_password"] = bool(user["must_change_password"])
             session.permanent = remember_me
 
@@ -943,6 +1342,23 @@ def login():
             if _is_safe_redirect(next_url):
                 return redirect(next_url)
             return redirect(url_for("dashboard"))
+
+        if user:
+            attempts = int(user["failed_attempts"] or 0) + 1
+            locked_until = None
+            if attempts >= 5:
+                locked_until = (datetime.now() + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+                _audit(
+                    "ACCOUNT_LOCKED",
+                    target=user["username"],
+                    details=f"Locked for 10m after {attempts} failed attempts",
+                    status="DENIED",
+                )
+            with db.get_connection() as conn:
+                conn.execute(
+                    "UPDATE app_users SET failed_attempts = ?, locked_until = ? WHERE id = ?",
+                    (attempts, locked_until, user["id"]),
+                )
 
         _audit(
             "LOGIN_FAILED",
@@ -991,17 +1407,21 @@ def change_password():
             return render_template("change_password.html", forced=bool(session.get("must_change_password")))
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        new_session_version = int(user["session_version"] or 1) + 1
         with db.get_connection() as conn:
             conn.execute(
                 """
                 UPDATE app_users
-                SET password_hash = ?, must_change_password = 0, password_updated_at = ?
+                SET password_hash = ?, must_change_password = 0, password_updated_at = ?,
+                    session_version = ?
                 WHERE id = ?
                 """,
-                (generate_password_hash(new_pw), now_str, user["id"]),
+                (generate_password_hash(new_pw), now_str, new_session_version, user["id"]),
             )
 
         session["must_change_password"] = False
+        # Keep this session valid while invalidating the user's sessions on other devices.
+        session["sv"] = new_session_version
         _audit("PASSWORD_CHANGED", target=user["username"], details="Password updated successfully")
         flash("Your password has been updated.", "success")
         return redirect(url_for("dashboard"))
@@ -1064,8 +1484,15 @@ def employees():
     enriched = []
     for emp in raw_employees:
         face_files = _list_employee_face_files(emp["employee_id"])
+        cap_dir = os.path.join(CAPTURED_PHOTOS_DIR, str(emp["employee_id"]))
+        cap_files = (
+            [f for f in os.listdir(cap_dir) if os.path.splitext(f)[1].lower() in ALLOWED_IMAGE_EXTENSIONS]
+            if os.path.isdir(cap_dir)
+            else []
+        )
         item = dict(emp)
         item["face_count"] = len(face_files)
+        item["captured_count"] = len(cap_files)
         item["photo_url"] = (
             url_for("employee_face_photo", employee_id=emp["employee_id"])
             if face_files
@@ -1079,6 +1506,8 @@ def employees():
         departments=_get_departments(enriched),
         next_employee_id=db.generate_next_employee_id(),
         search_query=search_query,
+        cameras=stream_manager.get_camera_list(),
+        active_video=getattr(stream_manager, "active_video_info", None),
     )
 
 
@@ -1170,17 +1599,13 @@ def delete_employee(employee_id):
         flash("Employee ID is required.", "danger")
         return redirect(url_for("employees"))
 
-    with db.get_connection() as conn:
-        existing = conn.execute(
-            "SELECT employee_id, name FROM employees WHERE LOWER(employee_id) = LOWER(?)",
-            (clean_id,),
-        ).fetchone()
-        if not existing:
-            flash(f"Employee '{clean_id}' not found.", "warning")
-            return redirect(url_for("employees"))
-        canonical_id = existing["employee_id"]
-        emp_name = existing["name"]
-        conn.execute("DELETE FROM employees WHERE employee_id = ?", (canonical_id,))
+    removed = db.soft_delete_employee(clean_id)
+    if not removed:
+        flash(f"Employee '{clean_id}' not found.", "warning")
+        return redirect(url_for("employees"))
+
+    canonical_id = removed["employee_id"]
+    emp_name = removed["name"]
 
     face_root = os.path.abspath(get_face_database_dir())
     emp_folder = os.path.abspath(os.path.join(face_root, canonical_id))
@@ -1188,9 +1613,237 @@ def delete_employee(employee_id):
         shutil.rmtree(emp_folder, ignore_errors=True)
 
     _safe_retrain_face_model()
-    _audit("EMPLOYEE_DELETED", target=canonical_id, details=f"Deleted {emp_name}")
-    flash(f"Deleted employee {emp_name} ({canonical_id}).", "info")
+    _audit("EMPLOYEE_SOFT_DELETED", target=canonical_id, details=f"Deactivated {emp_name} (history preserved)")
+    flash(f"Deactivated employee {emp_name} ({canonical_id}); attendance & occupancy history preserved.", "info")
     return redirect(url_for("employees"))
+
+
+@app.route("/employees/<employee_id>/purge", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN)
+def purge_employee(employee_id):
+    clean_id = (employee_id or "").strip()
+    removed = db.purge_employee(clean_id)
+    if not removed:
+        flash(f"Employee '{clean_id}' not found.", "warning")
+        return redirect(url_for("employees"))
+
+    face_root = os.path.abspath(get_face_database_dir())
+    emp_folder = os.path.abspath(os.path.join(face_root, removed["employee_id"]))
+    if emp_folder.startswith(face_root + os.sep) and os.path.isdir(emp_folder):
+        shutil.rmtree(emp_folder, ignore_errors=True)
+
+    _safe_retrain_face_model()
+    _audit("EMPLOYEE_PURGED", target=removed["employee_id"], details=f"Permanently erased {removed['name']}")
+    flash(f"Permanently erased {removed['name']} ({removed['employee_id']}) and associated records.", "warning")
+    return redirect(url_for("employees"))
+
+
+@app.route("/employees/retrain", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN)
+def retrain_face_model_route():
+    ok, msg = _safe_retrain_face_model()
+    _audit("LBPH_RETRAINED", target="face_trainer.yml", details=str(msg), status="SUCCESS" if ok else "FAILED")
+    if ok:
+        count = len(msg) if isinstance(msg, dict) else 0
+        flash(f"Face recognition model retrained successfully ({count} enrolled employee(s)).", "success")
+    else:
+        flash(f"Model retraining skipped: {msg}", "warning")
+    return redirect(url_for("employees"))
+
+
+def _get_capture_session_dir(session_id):
+    safe_sid = re.sub(r"[^a-zA-Z0-9_-]", "", str(session_id or ""))
+    if not safe_sid:
+        safe_sid = secrets.token_hex(8)
+    root = os.path.abspath(os.path.join(TEMP_DIR, "capture_sessions"))
+    os.makedirs(root, exist_ok=True)
+    target = os.path.abspath(os.path.join(root, safe_sid))
+    if not target.startswith(root + os.sep):
+        raise ValueError("Invalid capture session ID.")
+    os.makedirs(target, exist_ok=True)
+    return safe_sid, target
+
+
+@app.route("/api/employees/auto-capture-frame", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN)
+def api_auto_capture_frame():
+    """
+    Evaluate a frame (from browser webcam upload or server camera) with the biometric
+    quality gate and automatically store qualifying frames in a temporary capture session.
+    """
+    raw_sid = request.form.get("capture_session_id") or (request.get_json(silent=True) or {}).get("capture_session_id")
+    session_id, session_dir = _get_capture_session_dir(raw_sid)
+    target_count = int(request.form.get("target_count") or (request.get_json(silent=True) or {}).get("target_count") or 10)
+    target_count = max(3, min(25, target_count))
+    source_mode = (request.form.get("source") or (request.get_json(silent=True) or {}).get("source") or "server").strip().lower()
+    cam_index = request.form.get("camera_index")
+
+    raw_bytes = None
+    frame_bgr = None
+    file_storage = request.files.get("frame")
+    if file_storage and file_storage.filename:
+        raw_bytes = file_storage.read()
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+        frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    elif source_mode in ("server", "video"):
+        if source_mode == "video":
+            cam_ref = "cam_video"
+        elif cam_index is not None and str(cam_index).strip():
+            cam_ref = int(cam_index) if str(cam_index).lstrip("-").isdigit() else str(cam_index).strip()
+        else:
+            cam_ref = None
+        frame_bgr = stream_manager.get_latest_raw_frame(camera_index=cam_ref)
+        if frame_bgr is not None:
+            ok_enc, buf = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+            if ok_enc:
+                raw_bytes = buf.tobytes()
+
+    if raw_bytes is None or frame_bgr is None:
+        return jsonify({"ok": False, "accepted": False, "capture_session_id": session_id, "reason": "No camera frame available."}), 400
+
+    existing_files = sorted(
+        f for f in os.listdir(session_dir) if os.path.splitext(f)[1].lower() in ALLOWED_IMAGE_EXTENSIONS
+    )
+    if len(existing_files) >= target_count:
+        return jsonify({
+            "ok": True,
+            "accepted": False,
+            "completed": True,
+            "capture_session_id": session_id,
+            "count": len(existing_files),
+            "target": target_count,
+            "reason": "Target sample count reached. Ready to name and save.",
+        })
+
+    q_ok, q_info = evaluate_face_image_quality(raw_bytes)
+    if not q_ok:
+        return jsonify({
+            "ok": True,
+            "accepted": False,
+            "completed": False,
+            "capture_session_id": session_id,
+            "count": len(existing_files),
+            "target": target_count,
+            "reason": q_info.get("reason", "Face quality check did not pass."),
+        })
+
+    fx, fy, fw, fh = q_info["face_box"]
+    pad = max(16, int(max(fw, fh) * 0.25))
+    h, w = frame_bgr.shape[:2]
+    crop = frame_bgr[max(0, fy - pad):min(h, fy + fh + pad), max(0, fx - pad):min(w, fx + fw + pad)]
+    if crop.size == 0:
+        crop = frame_bgr
+
+    # Save tightly cropped face ROI so background clutter never degrades LBPH or SFace matching
+    save_bytes = raw_bytes
+    ok_save, save_buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    if ok_save:
+        save_bytes = save_buf.tobytes()
+
+    next_idx = len(existing_files) + 1
+    fname = f"auto_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3]}_{next_idx:02d}.jpg"
+    with open(os.path.join(session_dir, fname), "wb") as out_f:
+        out_f.write(save_bytes)
+
+    thumb = cv2.resize(crop, (96, 96))
+    ok_th, th_buf = cv2.imencode(".jpg", thumb, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    preview_url = "data:image/jpeg;base64," + base64.b64encode(th_buf.tobytes()).decode("ascii") if ok_th else ""
+
+    new_count = next_idx
+    return jsonify({
+        "ok": True,
+        "accepted": True,
+        "completed": new_count >= target_count,
+        "capture_session_id": session_id,
+        "count": new_count,
+        "target": target_count,
+        "reason": f"Captured sample {new_count}/{target_count}",
+        "preview_data_url": preview_url,
+        "quality": {
+            "sharpness": q_info.get("sharpness"),
+            "brightness": q_info.get("brightness"),
+        },
+    })
+
+
+@app.route("/api/employees/complete-auto-capture", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN)
+def api_complete_auto_capture():
+    """Assign a name/profile to automatically captured face samples, persist, and retrain LBPH."""
+    data = request.get_json(silent=True) or request.form
+    raw_sid = (data.get("capture_session_id") or "").strip()
+    if not raw_sid:
+        return jsonify({"ok": False, "error": "Missing capture_session_id."}), 400
+
+    session_id, session_dir = _get_capture_session_dir(raw_sid)
+    captured_files = sorted(
+        f for f in os.listdir(session_dir) if os.path.splitext(f)[1].lower() in ALLOWED_IMAGE_EXTENSIONS
+    )
+    if not captured_files:
+        return jsonify({"ok": False, "error": "No captured face images found in this session."}), 400
+
+    existing_emp_id = (data.get("existing_employee_id") or "").strip()
+    name = (data.get("name") or "").strip()
+    department = (data.get("department") or "").strip()
+    position = (data.get("position") or "").strip()
+    requested_emp_id = (data.get("employee_id") or "").strip() or None
+
+    try:
+        if existing_emp_id:
+            emp = db.get_employee(existing_emp_id)
+            if not emp:
+                return jsonify({"ok": False, "error": f"Employee '{existing_emp_id}' not found."}), 404
+            target_id = emp["employee_id"]
+            target_name = emp["name"]
+            action_name = "AUTO_FACE_CAPTURE_APPENDED"
+        else:
+            created = db.register_employee(
+                name=name,
+                department=department,
+                position=position,
+                employee_id=requested_emp_id,
+            )
+            target_id = created["employee_id"]
+            target_name = created["name"]
+            action_name = "AUTO_FACE_CAPTURE_ENROLLED"
+    except DuplicatePersonError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+    dest_folder = os.path.join(get_face_database_dir(), target_id)
+    os.makedirs(dest_folder, exist_ok=True)
+    saved = 0
+    for fn in captured_files:
+        src = os.path.join(session_dir, fn)
+        dst = os.path.join(dest_folder, fn)
+        shutil.move(src, dst)
+        saved += 1
+    shutil.rmtree(session_dir, ignore_errors=True)
+
+    retrain_ok, retrain_msg = _safe_retrain_face_model()
+    _audit(
+        action_name,
+        target=target_id,
+        details=f"name={target_name}, samples={saved}, retrained={retrain_ok}",
+    )
+    flash(
+        f"Enrolled {target_name} ({target_id}) with {saved} auto-captured face image(s)"
+        + (" and updated recognition model." if retrain_ok else f" (training note: {retrain_msg})."),
+        "success" if retrain_ok else "warning",
+    )
+    return jsonify({
+        "ok": True,
+        "employee_id": target_id,
+        "name": target_name,
+        "saved_count": saved,
+        "retrain_ok": retrain_ok,
+        "redirect": url_for("employees"),
+    })
 
 
 @app.route("/employees/upload-faces", methods=["POST"], defaults={"employee_id": None})
@@ -1400,6 +2053,12 @@ def health():
             "employees": emp_count,
             "camera_online": stream_manager.is_camera_online(),
             "backup_scheduler": backup_scheduler.get_status().get("running", False),
+            "db_writer": (
+                stream_manager.db_writer.stats()
+                if getattr(stream_manager, "db_writer", None) is not None
+                and hasattr(stream_manager.db_writer, "stats")
+                else None
+            ),
             "timestamp": datetime.now().isoformat(timespec="seconds"),
         }
     ), (200 if db_ok else 503)
@@ -1418,18 +2077,131 @@ def _verify_edge_api_key():
     return True, "OK"
 
 
+@app.route("/api/edge/snapshot", methods=["POST"])
+@csrf.exempt
+@limiter.limit("120/minute")
+def edge_snapshot_upload():
+    """Accept snapshot JPEGs from local edge nodes so cloud security alerts render previews."""
+    ok, msg = _verify_edge_api_key()
+    if not ok:
+        return jsonify({"ok": False, "error": msg}), 401
+
+    # Accept the legacy `snapshot` field and the newer `file` alias.
+    storage = request.files.get("snapshot") or request.files.get("file")
+    if not storage or not storage.filename:
+        return jsonify({"ok": False, "error": "Missing snapshot file"}), 400
+
+    clean_name = secure_filename(storage.filename)
+    ext = os.path.splitext(clean_name)[1].lower()
+    if not clean_name or ext not in ALLOWED_IMAGE_EXTENSIONS:
+        return jsonify({"ok": False, "error": "Unsupported image type"}), 400
+
+    data = storage.stream.read(EDGE_SNAPSHOT_MAX_BYTES + 1)
+    if not data:
+        return jsonify({"ok": False, "error": "Empty snapshot file"}), 400
+    if len(data) > EDGE_SNAPSHOT_MAX_BYTES:
+        return jsonify({"ok": False, "error": "Snapshot file too large"}), 413
+
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if img is None or getattr(img, "size", 0) == 0:
+        return jsonify({"ok": False, "error": "Invalid image content"}), 400
+    if int(img.shape[0]) * int(img.shape[1]) > EDGE_SNAPSHOT_MAX_PIXELS:
+        return jsonify({"ok": False, "error": "Snapshot dimensions too large"}), 413
+
+    # Re-encode from decoded pixels: strips container metadata/trailing payloads and makes
+    # idempotent replay detection deterministic for the same input image.
+    encode_ext = ".png" if ext == ".png" else ".jpg"
+    encoded_ok, encoded_buf = cv2.imencode(encode_ext, img)
+    if not encoded_ok:
+        return jsonify({"ok": False, "error": "Could not process image"}), 400
+    payload = encoded_buf.tobytes()
+
+    snap_dir = os.path.abspath(os.path.join(PROJECT_ROOT, "reports", "pending_snapshots"))
+    os.makedirs(snap_dir, exist_ok=True)
+    dest = os.path.abspath(os.path.join(snap_dir, clean_name))
+    if not dest.startswith(snap_dir + os.sep):
+        return jsonify({"ok": False, "error": "Invalid snapshot path"}), 400
+
+    with _EDGE_SNAPSHOT_LOCK:
+        if os.path.isfile(dest):
+            # Edge retries re-send the same image; treat that as idempotent success.
+            try:
+                with open(dest, "rb") as f:
+                    existing = f.read()
+            except OSError:
+                existing = None
+            if existing == payload:
+                return jsonify({"ok": True, "filename": clean_name, "duplicate": True})
+            return jsonify(
+                {"ok": False, "error": "Snapshot filename already exists with different content"}
+            ), 409
+
+        tmp = os.path.join(snap_dir, f".{clean_name}.{secrets.token_hex(8)}.part")
+        try:
+            with open(tmp, "wb") as f:
+                f.write(payload)
+            os.replace(tmp, dest)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+    return jsonify({"ok": True, "filename": clean_name})
+
+
+def _valid_iso_date(value):
+    """Return the normalized ISO date string, or None when invalid/missing."""
+    try:
+        return datetime.strptime(str(value), "%Y-%m-%d").date().isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
 @app.route("/api/edge/sync", methods=["POST"])
+@csrf.exempt
+@limiter.limit("120/minute")
 def edge_sync():
-    """Ingest attendance, occupancy events, summary, and security alerts from a local YOLOv8 edge host."""
+    """Ingest employees, attendance, idempotent occupancy events, summary, and alerts from an edge host."""
     ok, msg = _verify_edge_api_key()
     if not ok:
         return jsonify({"ok": False, "error": msg}), 401
 
     payload = request.get_json(silent=True) or {}
-    counts = {"occupancy_events": 0, "attendance": 0, "security_alerts": 0, "daily_summary": 0}
+    site_id = (payload.get("site_id") or "edge-default").strip()[:100]
+    counts = {
+        "employees": 0,
+        "occupancy_events": 0,
+        "occupancy_events_skipped": 0,
+        "occupancy_events_rejected": 0,
+        "attendance": 0,
+        "attendance_rejected": 0,
+        "security_alerts": 0,
+        "security_alerts_skipped": 0,
+        "security_alerts_rejected": 0,
+        "daily_summary": 0,
+        "daily_summary_rejected": 0,
+    }
+
+    for emp in payload.get("employees") or []:
+        if emp.get("employee_id"):
+            db.upsert_employee(
+                employee_id=emp["employee_id"],
+                name=emp.get("name", emp["employee_id"]),
+                department=emp.get("department", ""),
+                position=emp.get("position", ""),
+                is_active=emp.get("is_active", 1),
+            )
+            counts["employees"] += 1
 
     for ev in payload.get("occupancy_events") or []:
-        db.record_occupancy_event(
+        edge_row_id = ev.get("edge_row_id", ev.get("id"))
+        event_date = _valid_iso_date(ev.get("date"))
+        if not event_date:
+            counts["occupancy_events_rejected"] += 1
+            continue
+        inserted_id = db.record_occupancy_event(
             track_id=ev.get("track_id", 0),
             person_type=ev.get("person_type", "UNKNOWN"),
             person_id=ev.get("person_id", "UNKNOWN"),
@@ -1437,46 +2209,78 @@ def edge_sync():
             event_type=ev.get("event_type", "ENTRY"),
             current_occupancy=ev.get("current_occupancy", 0),
             confidence=ev.get("confidence", 0.0),
-            date_str=ev.get("date"),
+            date_str=event_date,
             time_str=ev.get("time"),
+            edge_site_id=site_id if edge_row_id is not None else None,
+            edge_row_id=edge_row_id,
+            camera_id=ev.get("camera_id"),
+            camera_name=ev.get("camera_name"),
         )
-        counts["occupancy_events"] += 1
+        if inserted_id is None and edge_row_id is not None:
+            counts["occupancy_events_skipped"] += 1
+        else:
+            counts["occupancy_events"] += 1
 
     for att in payload.get("attendance") or []:
-        if att.get("employee_id"):
-            db.mark_attendance(
-                employee_id=att["employee_id"],
-                date_str=att.get("date"),
-                time_str=att.get("time"),
-            )
+        att_date = _valid_iso_date(att.get("date"))
+        if not att.get("employee_id") or not att_date:
+            counts["attendance_rejected"] += 1
+            continue
+        created, _ = db.mark_attendance(
+            employee_id=att["employee_id"],
+            date_str=att_date,
+            time_str=att.get("time"),
+            camera_id=att.get("camera_id"),
+            site_id=site_id,
+        )
+        if created:
             counts["attendance"] += 1
 
     for alert in payload.get("security_alerts") or []:
-        db.record_security_alert(
+        edge_row_id = alert.get("edge_row_id", alert.get("id"))
+        alert_date = _valid_iso_date(alert.get("date"))
+        if not alert_date:
+            counts["security_alerts_rejected"] += 1
+            continue
+        inserted_id = db.record_security_alert(
             alert_type=alert.get("alert_type", "EDGE_ALERT"),
             severity=alert.get("severity", "MEDIUM"),
             message=alert.get("message", "Security alert from edge node"),
             track_id=alert.get("track_id"),
             details=alert.get("details", ""),
-            date_str=alert.get("date"),
+            snapshot_path=alert.get("snapshot_path"),
+            date_str=alert_date,
             time_str=alert.get("time"),
+            edge_site_id=site_id if edge_row_id is not None else None,
+            edge_row_id=edge_row_id,
+            camera_id=alert.get("camera_id"),
+            camera_name=alert.get("camera_name"),
         )
-        counts["security_alerts"] += 1
+        if inserted_id is None and edge_row_id is not None:
+            counts["security_alerts_skipped"] += 1
+        else:
+            counts["security_alerts"] += 1
 
     summary = payload.get("daily_summary")
     if isinstance(summary, dict) and summary:
-        db.update_daily_summary(
-            total_entries=summary.get("total_entries", 0),
-            total_exits=summary.get("total_exits", 0),
-            peak_occupancy=summary.get("peak_occupancy", 0),
-            current_occupancy=summary.get("current_occupancy", 0),
-            known_inside=summary.get("known_inside", 0),
-            unknown_inside=summary.get("unknown_inside", 0),
-            date_str=summary.get("date"),
-        )
-        counts["daily_summary"] = 1
+        summary_date = _valid_iso_date(summary.get("date"))
 
-    return jsonify({"ok": True, "synced": counts, "timestamp": datetime.now().isoformat(timespec="seconds")})
+        if summary_date:
+            db.update_daily_summary(
+                total_entries=summary.get("total_entries", 0),
+                total_exits=summary.get("total_exits", 0),
+                peak_occupancy=summary.get("peak_occupancy", 0),
+                current_occupancy=summary.get("current_occupancy", 0),
+                known_inside=summary.get("known_inside", 0),
+                unknown_inside=summary.get("unknown_inside", 0),
+                date_str=summary_date,
+                site_id=site_id,
+            )
+            counts["daily_summary"] = 1
+        else:
+            counts["daily_summary_rejected"] += 1
+
+    return jsonify({"ok": True, "site_id": site_id, "synced": counts, "timestamp": datetime.now().isoformat(timespec="seconds")})
 
 
 @app.route("/recognition")
@@ -1505,12 +2309,16 @@ def recognition():
             "track_id": live_det.get("track_id", "-"),
         }
 
+    cam_param = request.args.get("camera")
+    stream_url = url_for("video_feed", camera=cam_param) if cam_param else url_for("video_feed")
     return render_template(
         "recognition.html",
         recognition_events=events,
         current_detection=current_detection,
         cameras=stream_manager.get_camera_list(),
-        camera_stream_url=url_for("video_feed"),
+        camera_stream_url=stream_url,
+        active_video=getattr(stream_manager, "active_video_info", None),
+        selected_camera=cam_param,
     )
 
 
@@ -1518,11 +2326,230 @@ def recognition():
 @login_required
 def video_feed():
     cam_param = request.args.get("camera")
-    cam_index = int(cam_param) if cam_param is not None and cam_param.lstrip("-").isdigit() else None
+    if cam_param is not None and cam_param.lstrip("-").isdigit() and not isinstance(stream_manager, MultiCameraManager):
+        cam_ref = int(cam_param)
+    else:
+        cam_ref = cam_param
     return Response(
-        stream_manager.generate_mjpeg(camera_index=cam_index),
+        stream_manager.generate_mjpeg(camera_index=cam_ref),
         mimetype="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
     )
+
+
+@app.route("/api/cameras")
+@login_required
+def api_cameras():
+    """Return configured cameras and live status (credentials masked)."""
+    return jsonify({
+        "ok": True,
+        "multi_camera_enabled": MULTI_CAMERA_ENABLED,
+        "cameras": stream_manager.get_camera_list(),
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+    })
+
+
+@app.route("/api/cameras/<camera_id>/snapshot.jpg")
+@login_required
+def api_camera_snapshot(camera_id):
+    """Return the latest JPEG frame for a camera tile (grid polling without pinning Waitress threads)."""
+    if (
+        isinstance(stream_manager, MultiCameraManager)
+        and not stream_manager._started
+        and not CLOUD_DASHBOARD_ONLY
+        and not app.config.get("TESTING")
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        try:
+            stream_manager.start()
+        except Exception as exc:
+            app.logger.warning("Snapshot auto-start skipped: %s", exc)
+    cam_ref = int(camera_id) if camera_id.lstrip("-").isdigit() and not isinstance(stream_manager, MultiCameraManager) else camera_id
+    jpeg_bytes = stream_manager.get_latest_jpeg(camera_index=cam_ref)
+    if not jpeg_bytes:
+        # Return a crisp 1x1 or standby frame so grid tiles recover cleanly while camera warms up
+        blank = np.full((270, 480, 3), 24, dtype=np.uint8)
+        cv2.putText(blank, f"Camera {camera_id}: initializing...", (40, 140), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (148, 163, 184), 2)
+        ok, buf = cv2.imencode(".jpg", blank, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        jpeg_bytes = buf.tobytes() if ok else b""
+    return Response(
+        jpeg_bytes,
+        mimetype="image/jpeg",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
+
+
+def _list_available_videos():
+    """Return local video files inside videos/ and videos/uploads/."""
+    items = []
+    abs_root = os.path.abspath(VIDEOS_DIR)
+    for folder, is_upload in ((VIDEO_UPLOADS_DIR, True), (VIDEOS_DIR, False)):
+        if not os.path.isdir(folder):
+            continue
+        for fname in sorted(os.listdir(folder)):
+            full_path = os.path.abspath(os.path.join(folder, fname))
+            if not os.path.isfile(full_path):
+                continue
+            if os.path.splitext(fname)[1].lower() not in ALLOWED_VIDEO_EXTENSIONS:
+                continue
+            rel = os.path.relpath(full_path, abs_root).replace("\\", "/")
+            try:
+                size_mb = round(os.path.getsize(full_path) / (1024 * 1024), 2)
+            except OSError:
+                size_mb = 0.0
+            items.append({
+                "path_rel": rel,
+                "name": fname,
+                "size_mb": size_mb,
+                "uploaded": is_upload,
+            })
+    return items
+
+
+def _resolve_existing_video(rel_path):
+    """Safely resolve a relative path inside VIDEOS_DIR."""
+    clean = (rel_path or "").strip().lstrip("/\\")
+    if not clean:
+        return None
+    abs_root = os.path.abspath(VIDEOS_DIR)
+    candidate = os.path.abspath(os.path.join(abs_root, clean))
+    if not candidate.startswith(abs_root + os.sep):
+        return None
+    if not os.path.isfile(candidate):
+        return None
+    if os.path.splitext(candidate)[1].lower() not in ALLOWED_VIDEO_EXTENSIONS:
+        return None
+    return candidate
+
+
+@app.route("/api/videos")
+@login_required
+def api_list_videos():
+    """List saved/available local videos and current video replay status."""
+    return jsonify({
+        "ok": True,
+        "cloud_dashboard_only": CLOUD_DASHBOARD_ONLY,
+        "active_video": getattr(stream_manager, "active_video_info", None),
+        "videos": _list_available_videos(),
+        "cameras": stream_manager.get_camera_list(),
+    })
+
+
+@app.route("/api/videos/import", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN, ROLE_SECURITY)
+def api_import_video():
+    """Upload or select a local video file and start a looping AI replay stream ('cam_video')."""
+    if CLOUD_DASHBOARD_ONLY:
+        return jsonify({"ok": False, "error": "Video replay is unavailable in CLOUD_DASHBOARD_ONLY mode."}), 400
+
+    uploaded = request.files.get("video_file")
+    existing_rel = request.form.get("existing_video") or (request.get_json(silent=True) or {}).get("existing_video")
+    loop_flag = str(request.form.get("loop", "1")).strip().lower() not in ("0", "false", "no")
+
+    target_path = None
+    newly_saved = False
+    display_name = None
+
+    if uploaded and uploaded.filename:
+        raw_name = secure_filename(uploaded.filename)
+        ext = os.path.splitext(raw_name)[1].lower()
+        if ext not in ALLOWED_VIDEO_EXTENSIONS:
+            return jsonify({
+                "ok": False,
+                "error": f"Unsupported video format '{ext or 'unknown'}'. Allowed: {', '.join(sorted(ALLOWED_VIDEO_EXTENSIONS))}",
+            }), 400
+        os.makedirs(VIDEO_UPLOADS_DIR, exist_ok=True)
+        stem = os.path.splitext(raw_name)[0][:64] or "imported_video"
+        stored_name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{stem}{ext}"
+        target_path = os.path.abspath(os.path.join(VIDEO_UPLOADS_DIR, stored_name))
+        uploaded.save(target_path)
+        newly_saved = True
+        display_name = raw_name
+    elif existing_rel:
+        target_path = _resolve_existing_video(existing_rel)
+        if not target_path:
+            return jsonify({"ok": False, "error": "Selected video file was not found in videos/."}), 404
+        display_name = os.path.basename(target_path)
+    else:
+        return jsonify({"ok": False, "error": "Please upload a video file or pick an existing file from videos/."}), 400
+
+    # Verify OpenCV can actually decode at least 1 frame before activating pipeline
+    probe = cv2.VideoCapture(target_path)
+    readable = bool(probe is not None and probe.isOpened())
+    ok_frame = False
+    if readable:
+        ok_frame, frame = probe.read()
+        ok_frame = bool(ok_frame and frame is not None)
+    if probe is not None:
+        probe.release()
+
+    if not readable or not ok_frame:
+        if newly_saved and target_path and os.path.isfile(target_path):
+            try:
+                os.remove(target_path)
+            except OSError:
+                pass
+        return jsonify({"ok": False, "error": "Unable to decode video file with OpenCV. Try H.264 MP4 or AVI."}), 400
+
+    try:
+        info = stream_manager.activate_video_source(
+            target_path,
+            name=f"Video Replay: {display_name}",
+            loop=loop_flag,
+        )
+    except Exception as exc:
+        _audit("VIDEO_SOURCE_IMPORT_ERROR", target=display_name, details=str(exc), status="FAILED")
+        return jsonify({"ok": False, "error": f"Failed to start video replay: {exc}"}), 500
+
+    _audit("VIDEO_SOURCE_IMPORTED", target=display_name, details=f"loop={loop_flag}, path={info.get('filename')}")
+    return jsonify({
+        "ok": True,
+        "camera_id": "cam_video",
+        "video": info,
+        "stream_url": url_for("video_feed", camera="cam_video"),
+        "cameras": stream_manager.get_camera_list(),
+    })
+
+
+@app.route("/api/videos/stop", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN, ROLE_SECURITY)
+def api_stop_video():
+    """Stop the active 'cam_video' replay stream and revert camera list to hardware/configured feeds."""
+    stopped = stream_manager.stop_video_source()
+    _audit("VIDEO_SOURCE_STOPPED", target="cam_video", details=f"stopped={stopped}")
+    return jsonify({
+        "ok": True,
+        "stopped": stopped,
+        "cameras": stream_manager.get_camera_list(),
+    })
+
+
+@app.route("/api/health/gpu")
+@login_required
+@role_required(ROLE_ADMIN, ROLE_SECURITY)
+def api_health_gpu():
+    """Return GPU device, VRAM, utilization, and runtime/compute.json details."""
+    return jsonify({"ok": True, "gpu": get_gpu_status(PROJECT_ROOT)})
+
+
+@app.route("/api/recognition/re-embed", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN)
+def api_re_embed_faces():
+    """Rebuild face_embeddings table for the active embedding backend (sface / arcface_onnx)."""
+    rec = StagedFaceRecognizer(db, settings=SETTINGS)
+    if rec.active_backend not in ("sface", "arcface_onnx"):
+        return jsonify({
+            "ok": False,
+            "backend": rec.active_backend,
+            "error": "Active recognition backend is 'lbph'. Configure recognition.backend to 'sface' or 'arcface_onnx' to build embeddings.",
+        }), 400
+    count = rec.rebuild_embeddings(face_db_dir=get_face_database_dir())
+    stream_manager.reload_face_model()
+    _audit("FACE_EMBEDDINGS_REBUILT", target=rec.active_backend, details=f"embeddings={count}")
+    return jsonify({"ok": True, "backend": rec.active_backend, "embeddings_saved": count})
 
 
 @app.route("/api/recognition/analyze-frame", methods=["POST"])
@@ -1542,6 +2569,68 @@ def analyze_browser_frame():
     _, events = tracker.process_frame(frame)
     latest = stream_manager.get_latest_detection()
     return jsonify({"ok": True, "events": events, "latest_detection": latest})
+
+
+@app.route("/api/live-status")
+@app.route("/api/live-telemetry")
+@login_required
+def api_live_telemetry():
+    """Provide real-time KPIs, per-camera status, and latest recognition telemetry for UI polling."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    kpis = db.get_management_kpis(date_str=today, late_threshold=LATE_THRESHOLD)
+    cameras = stream_manager.get_camera_list()
+    live_det = stream_manager.get_latest_detection()
+    latest_det_payload = None
+    if live_det:
+        p_type = "KNOWN" if live_det.get("employee_id") else "UNKNOWN"
+        emp = db.get_employee(live_det.get("employee_id")) if live_det.get("employee_id") else None
+        latest_det_payload = {
+            "person_id": live_det.get("employee_id", "UNKNOWN"),
+            "person_name": live_det.get("name", "Unknown Person"),
+            "department": (emp or {}).get("department", ""),
+            "position": (emp or {}).get("position", ""),
+            "person_type": p_type,
+            "confidence": _to_confidence_pct(live_det.get("confidence", 0.0), p_type),
+            "camera_id": live_det.get("camera_id"),
+            "camera_name": live_det.get("camera_name"),
+            "time": datetime.now().strftime("%H:%M:%S"),
+        }
+    return jsonify({
+        "ok": True,
+        "kpis": kpis,
+        "cameras": cameras,
+        "active_cameras": sum(1 for c in cameras if c.get("online")),
+        "total_cameras": len(cameras),
+        "latest_detection": latest_det_payload,
+        "flow_counting_enabled": _is_flow_counting_enabled(),
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+    })
+
+
+@app.route("/api/settings/flow-counting", methods=["GET", "POST"])
+@login_required
+def api_flow_counting_setting():
+    """Get or toggle inflow/outflow boundary counting and occupancy overlay."""
+    if request.method == "GET":
+        return jsonify({"ok": True, "flow_counting_enabled": _is_flow_counting_enabled()})
+
+    if session.get("role", ROLE_VIEWER) not in (ROLE_ADMIN, ROLE_SECURITY):
+        abort(403)
+
+    payload = request.get_json(silent=True) or {}
+    raw_val = request.form.get("enabled") if "enabled" in request.form else payload.get("enabled")
+    if raw_val is None:
+        new_val = not _is_flow_counting_enabled()
+    elif isinstance(raw_val, bool):
+        new_val = raw_val
+    else:
+        new_val = str(raw_val).strip().lower() in ("1", "true", "yes", "on")
+
+    _persist_flow_counting_setting(new_val)
+    if hasattr(stream_manager, "set_flow_counting_enabled"):
+        stream_manager.set_flow_counting_enabled(new_val)
+    _audit("FLOW_COUNTING_TOGGLED", target="tracking.flow_counting_enabled", details=f"enabled={new_val}")
+    return jsonify({"ok": True, "flow_counting_enabled": new_val})
 
 
 @app.route("/occupancy")
@@ -1565,6 +2654,16 @@ def occupancy():
         hourly_stats=hourly_stats,
         capacity_limit=CAPACITY_LIMIT,
     )
+
+
+@app.route("/occupancy/reset", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN)
+def reset_occupancy_counts():
+    stream_manager.reset_counts()
+    _audit("OCCUPANCY_RESET", target=datetime.now().strftime("%Y-%m-%d"), details="Reset daily occupancy counters to 0")
+    flash("Today's occupancy counters have been reset to 0.", "info")
+    return redirect(url_for("occupancy"))
 
 
 # ---------------------------------------------------------------------------
@@ -1594,12 +2693,180 @@ def security_alerts():
         if str(item.get("status", "")).upper() == "ACTIVE":
             stats["active"] += 1
 
+    raw_pending = db.get_pending_snapshots(status="ALL")
+    pending_snapshots = []
+    for snap in raw_pending[:100]:
+        s_item = dict(snap)
+        s_item["snapshot_url"] = _build_snapshot_url(s_item.get("snapshot_path"))
+        pending_snapshots.append(s_item)
+
     return render_template(
         "security_alerts.html",
         alerts=enriched_alerts,
+        pending_snapshots=pending_snapshots,
+        employees=db.get_all_employees(),
+        next_employee_id=db.generate_next_employee_id(),
         alert_stats=stats,
         cameras=stream_manager.get_camera_list(),
     )
+
+
+def _assign_snapshot_to_employee(abs_snap, form_data, file_tag="snapshot"):
+    """Assign a captured face snapshot (or alert event) to an existing or newly created employee."""
+    assign_mode = (form_data.get("assign_mode") or "new").strip().lower()
+    if assign_mode == "existing":
+        existing_emp_id = (form_data.get("existing_employee_id") or "").strip()
+        if not existing_emp_id:
+            raise ValueError("Please choose an existing employee to assign.")
+        emp = db.get_employee(existing_emp_id)
+        if not emp:
+            raise LookupError(f"Employee '{existing_emp_id}' not found.")
+        target_emp = dict(emp)
+    else:
+        name = (form_data.get("name") or "").strip()
+        department = (form_data.get("department") or "").strip()
+        position = (form_data.get("position") or "").strip()
+        employee_id = (form_data.get("employee_id") or "").strip() or None
+        target_emp = db.register_employee(
+            name=name,
+            department=department,
+            position=position,
+            employee_id=employee_id,
+        )
+
+    copied_photo = False
+    retrain_ok, retrain_msg = True, ""
+    if abs_snap and os.path.isfile(abs_snap):
+        dest_dir = os.path.join(get_face_database_dir(), target_emp["employee_id"])
+        os.makedirs(dest_dir, exist_ok=True)
+        dest_file = os.path.join(
+            dest_dir,
+            f"{file_tag}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3]}.jpg",
+        )
+        shutil.copy2(abs_snap, dest_file)
+        copied_photo = True
+        retrain_ok, retrain_msg = _safe_retrain_face_model()
+
+    return target_emp, copied_photo, retrain_ok, retrain_msg
+
+
+@app.route("/security-alerts/pending/<int:snapshot_id>/resolve", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN, ROLE_SECURITY)
+def resolve_pending_snapshot_route(snapshot_id):
+    new_status = (request.form.get("status") or "REVIEWED").strip().upper()
+    if new_status not in ("REVIEWED", "DISMISSED", "ENROLLED"):
+        new_status = "REVIEWED"
+    db.resolve_pending_snapshot(snapshot_id, new_status=new_status)
+    _audit("PENDING_SNAPSHOT_RESOLVED", target=f"snapshot#{snapshot_id}", details=f"status={new_status}")
+    flash(f"Pending snapshot #{snapshot_id} marked as {new_status}.", "info")
+    return redirect(url_for("security_alerts"))
+
+
+@app.route("/security-alerts/pending/<int:snapshot_id>/enroll", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN, ROLE_SECURITY)
+def enroll_pending_snapshot(snapshot_id):
+    """Assign an existing or new employee to a pending visitor snapshot, enroll, and acknowledge matching alert."""
+    snaps = [s for s in db.get_pending_snapshots(status="ALL") if int(s["id"]) == int(snapshot_id)]
+    if not snaps:
+        flash("Pending snapshot not found.", "warning")
+        return redirect(url_for("security_alerts"))
+
+    snap = snaps[0]
+    abs_snap = _resolve_snapshot_file_path(snap.get("snapshot_path"))
+    if not abs_snap:
+        flash("Snapshot image file no longer exists on disk.", "danger")
+        return redirect(url_for("security_alerts"))
+
+    try:
+        emp, copied_photo, ok, msg = _assign_snapshot_to_employee(
+            abs_snap=abs_snap,
+            form_data=request.form,
+            file_tag=f"snapshot_{snapshot_id}",
+        )
+    except (DuplicatePersonError, ValueError, LookupError) as exc:
+        flash(str(exc), "warning")
+        return redirect(url_for("security_alerts"))
+
+    actor = session.get("username", "Security Admin")
+    note = f"Approved & assigned to {emp['name']} ({emp['employee_id']})"
+    db.mark_alert_and_snapshot_assigned(
+        snapshot_id=snapshot_id,
+        snapshot_path=snap.get("snapshot_path"),
+        acknowledged_by=actor,
+        assignment_note=note,
+    )
+    _audit(
+        "PENDING_SNAPSHOT_ENROLLED",
+        target=emp["employee_id"],
+        details=f"snapshot#{snapshot_id}, name={emp['name']}, photo_saved={copied_photo}, retrained={ok}",
+    )
+    flash(
+        f"Assigned snapshot #{snapshot_id} to {emp['name']} ({emp['employee_id']})"
+        + (" and retrained recognizer." if (copied_photo and ok) else (f" (training note: {msg})." if copied_photo else ".")),
+        "success" if (not copied_photo or ok) else "warning",
+    )
+    return redirect(url_for("security_alerts"))
+
+
+@app.route("/security-alerts/<int:alert_id>/approve-assign", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN, ROLE_SECURITY)
+def approve_and_assign_alert(alert_id):
+    """Approve an active security alert and assign/enroll the captured person in one step."""
+    alert = db.get_security_alert(alert_id)
+    if not alert:
+        flash("Alert not found.", "warning")
+        return redirect(url_for("security_alerts"))
+
+    abs_snap = _resolve_snapshot_file_path(alert.get("snapshot_path"))
+    try:
+        emp, copied_photo, ok, msg = _assign_snapshot_to_employee(
+            abs_snap=abs_snap,
+            form_data=request.form,
+            file_tag=f"alert_{alert_id}",
+        )
+    except (DuplicatePersonError, ValueError, LookupError) as exc:
+        if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        flash(str(exc), "warning")
+        return redirect(url_for("security_alerts"))
+
+    actor = session.get("username", "Security Admin")
+    note = f"Approved & assigned to {emp['name']} ({emp['employee_id']})"
+    db.mark_alert_and_snapshot_assigned(
+        alert_id=alert_id,
+        snapshot_path=alert.get("snapshot_path"),
+        acknowledged_by=actor,
+        assignment_note=note,
+    )
+    if alert.get("track_id") is not None:
+        try:
+            db.upgrade_entry_event_identity(
+                track_id=alert["track_id"],
+                person_id=emp["employee_id"],
+                person_name=emp["name"],
+                date_str=alert.get("date"),
+                camera_id=alert.get("camera_id"),
+            )
+        except Exception:
+            pass
+
+    _audit(
+        "ALERT_APPROVED_AND_ASSIGNED",
+        target=f"alert#{alert_id}",
+        details=f"employee={emp['employee_id']}, name={emp['name']}, photo_saved={copied_photo}, retrained={ok}",
+    )
+
+    msg_text = (
+        f"Alert #{alert_id} approved & assigned to {emp['name']} ({emp['employee_id']})"
+        + (" and retrained recognizer." if (copied_photo and ok) else (f" (training note: {msg})." if copied_photo else "."))
+    )
+    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return jsonify({"ok": True, "status": "ACKNOWLEDGED", "employee_id": emp["employee_id"], "message": msg_text}), 200
+    flash(msg_text, "success" if (not copied_photo or ok) else "warning")
+    return redirect(url_for("security_alerts"))
 
 
 @app.route("/security-alerts/<int:alert_id>/acknowledge", methods=["POST"])
@@ -1679,7 +2946,7 @@ def system_health():
         users = [
             dict(r)
             for r in conn.execute(
-                "SELECT id, username, role, must_change_password, last_login, created_at FROM app_users ORDER BY id ASC"
+                "SELECT id, username, role, must_change_password, COALESCE(is_active, 1) AS is_active, last_login, created_at FROM app_users ORDER BY id ASC"
             ).fetchall()
         ]
 
@@ -1708,6 +2975,8 @@ def system_health():
             "lbph_present": os.path.exists(trainer_path),
             "label_map_present": os.path.exists(label_map_path),
         },
+        "gpu": get_gpu_status(PROJECT_ROOT),
+        "multi_camera_enabled": MULTI_CAMERA_ENABLED,
         "cameras": stream_manager.get_camera_list(),
     }
 
@@ -1757,7 +3026,48 @@ def restore_backup():
         flash("Selected backup file was not found.", "danger")
         return redirect(url_for("system_health"))
 
-    res = backup_manager.restore_database(target_path)
+    # Best-effort quiesce: stop local camera/writer threads and reject new requests while
+    # the SQLite file is being replaced. This does not make restoring a live PostgreSQL DB safe
+    # (that path is rejected by BackupManager).
+    paused_runtime = False
+    scheduler_was_running = False
+    if not getattr(db, "is_postgres", False):
+        MAINTENANCE_MODE.set()
+        try:
+            # Let any request that passed the maintenance check finish, then wait for the
+            # rest to drain so no in-flight write touches the database during the swap.
+            time.sleep(0.05)
+            _drain_inflight(timeout=30.0)
+        except Exception:
+            app.logger.exception("Timed out waiting for in-flight requests before restore")
+        try:
+            scheduler_was_running = bool(backup_scheduler.get_status().get("running"))
+            if scheduler_was_running:
+                backup_scheduler.stop()
+        except Exception:
+            pass
+        if hasattr(stream_manager, "shutdown") and hasattr(stream_manager, "start"):
+            try:
+                stream_manager.shutdown()
+                paused_runtime = True
+            except Exception:
+                app.logger.exception("Failed to pause camera runtime before restore")
+
+    try:
+        res = backup_manager.restore_database(target_path)
+    finally:
+        if paused_runtime:
+            try:
+                stream_manager.start()
+            except Exception:
+                app.logger.exception("Failed to restart camera runtime after restore")
+        if scheduler_was_running:
+            try:
+                backup_scheduler.start()
+            except Exception:
+                app.logger.exception("Failed to restart backup scheduler after restore")
+        MAINTENANCE_MODE.clear()
+
     ok = res.get("status") == "SUCCESS"
     _audit(
         "BACKUP_RESTORED",
@@ -1839,12 +3149,104 @@ def reset_user_password(user_id):
             flash("User not found.", "warning")
             return redirect(url_for("system_health"))
         conn.execute(
-            "UPDATE app_users SET password_hash = ?, must_change_password = 1 WHERE id = ?",
+            "UPDATE app_users SET password_hash = ?, must_change_password = 1, "
+            "session_version = COALESCE(session_version, 1) + 1 WHERE id = ?",
             (generate_password_hash(temp_password), user_id),
         )
 
     _audit("USER_PASSWORD_RESET", target=user["username"], details="Forced change on next login")
     flash(f"Temporary password set for '{user['username']}'. Password change will be required on next login.", "success")
+    return redirect(url_for("system_health"))
+
+
+def _active_admin_count(conn, exclude_user_id=None):
+    sql = "SELECT COUNT(*) FROM app_users WHERE role = ? AND COALESCE(is_active, 1) = 1"
+    params = [ROLE_ADMIN]
+    if exclude_user_id is not None:
+        sql += " AND id != ?"
+        params.append(int(exclude_user_id))
+    return conn.execute(sql, params).fetchone()[0]
+
+
+@app.route("/system-health/users/<int:user_id>/role", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN)
+def update_user_role(user_id):
+    new_role = (request.form.get("role") or "").strip()
+    if new_role not in VALID_ROLES:
+        flash("Invalid role selected.", "danger")
+        return redirect(url_for("system_health"))
+
+    with db.get_connection() as conn:
+        user = conn.execute("SELECT id, username, role FROM app_users WHERE id = ?", (user_id,)).fetchone()
+        if not user:
+            flash("User not found.", "warning")
+            return redirect(url_for("system_health"))
+        if user["role"] == ROLE_ADMIN and new_role != ROLE_ADMIN and _active_admin_count(conn, exclude_user_id=user_id) == 0:
+            flash("Cannot demote the last active Administrator account.", "danger")
+            return redirect(url_for("system_health"))
+        conn.execute(
+            "UPDATE app_users SET role = ?, session_version = COALESCE(session_version, 1) + 1 WHERE id = ?",
+            (new_role, user_id),
+        )
+        new_sv_row = conn.execute("SELECT session_version FROM app_users WHERE id = ?", (user_id,)).fetchone()
+        new_sv = int(new_sv_row["session_version"]) if new_sv_row else 1
+
+    if int(session.get("user_id", -1)) == int(user_id):
+        # Keep the actor's own session valid; other sessions for this user are revoked.
+        session["role"] = new_role
+        session["sv"] = new_sv
+    _audit("USER_ROLE_UPDATED", target=user["username"], details=f"role={user['role']} -> {new_role}")
+    flash(f"Updated role for '{user['username']}' to {new_role}.", "success")
+    return redirect(url_for("system_health"))
+
+
+@app.route("/system-health/users/<int:user_id>/toggle-active", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN)
+def toggle_user_active(user_id):
+    with db.get_connection() as conn:
+        user = conn.execute(
+            "SELECT id, username, role, COALESCE(is_active, 1) AS is_active FROM app_users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        if not user:
+            flash("User not found.", "warning")
+            return redirect(url_for("system_health"))
+
+        new_state = 0 if int(user["is_active"]) == 1 else 1
+        if new_state == 0 and user["role"] == ROLE_ADMIN and _active_admin_count(conn, exclude_user_id=user_id) == 0:
+            flash("Cannot deactivate the last active Administrator account.", "danger")
+            return redirect(url_for("system_health"))
+        conn.execute(
+            "UPDATE app_users SET is_active = ?, session_version = COALESCE(session_version, 1) + 1 WHERE id = ?",
+            (new_state, user_id),
+        )
+
+    _audit("USER_STATUS_UPDATED", target=user["username"], details=f"is_active={new_state}")
+    flash(f"User '{user['username']}' {'activated' if new_state == 1 else 'deactivated'}.", "info")
+    return redirect(url_for("system_health"))
+
+
+@app.route("/system-health/users/<int:user_id>/delete", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN)
+def delete_user_account(user_id):
+    with db.get_connection() as conn:
+        user = conn.execute("SELECT id, username, role FROM app_users WHERE id = ?", (user_id,)).fetchone()
+        if not user:
+            flash("User not found.", "warning")
+            return redirect(url_for("system_health"))
+        if int(session.get("user_id", -1)) == int(user_id):
+            flash("You cannot delete your own active session account.", "warning")
+            return redirect(url_for("system_health"))
+        if user["role"] == ROLE_ADMIN and _active_admin_count(conn, exclude_user_id=user_id) == 0:
+            flash("Cannot delete the last active Administrator account.", "danger")
+            return redirect(url_for("system_health"))
+        conn.execute("DELETE FROM app_users WHERE id = ?", (user_id,))
+
+    _audit("USER_DELETED", target=user["username"], details=f"Deleted role={user['role']}")
+    flash(f"Deleted user account '{user['username']}'.", "info")
     return redirect(url_for("system_health"))
 
 
@@ -1884,6 +3286,12 @@ def export_audit_logs():
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     host = os.environ.get("FLASK_HOST", "127.0.0.1")
-    port = int(os.environ.get("FLASK_PORT", "5000"))
+    port = get_port(5000)
     debug_mode = os.environ.get("FLASK_DEBUG", "false").lower() in ("1", "true", "yes")
-    app.run(host=host, port=port, debug=debug_mode, threaded=True)
+    if isinstance(stream_manager, MultiCameraManager) and not CLOUD_DASHBOARD_ONLY:
+        stream_manager.start()
+    try:
+        app.run(host=host, port=port, debug=debug_mode, threaded=True, use_reloader=False)
+    finally:
+        if hasattr(stream_manager, "shutdown"):
+            stream_manager.shutdown()

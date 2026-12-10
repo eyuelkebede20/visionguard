@@ -1,7 +1,7 @@
 param(
     [string]$BindHost = "0.0.0.0",
     [int]$Port = 5000,
-    [int]$Threads = 8
+    [int]$Threads = 24
 )
 
 $ErrorActionPreference = "Stop"

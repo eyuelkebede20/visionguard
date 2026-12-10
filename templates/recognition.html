@@ -23,11 +23,29 @@
             <span>Live AI Recognition Camera Feed</span>
           </h2>
           <div class="d-flex flex-wrap align-items-center gap-2">
+            {% if cameras|default([])|length > 1 %}
+              <button type="button" id="toggleGridModeBtn" class="btn btn-sm btn-outline-info" title="Switch between all-feeds grid and single focus">
+                <i class="fa-solid fa-table-cells-large me-1"></i>Grid
+              </button>
+            {% endif %}
             <select id="cameraSourceSelect" class="form-select form-select-sm" style="width: auto;" aria-label="Camera Source">
-              {% for cam in cameras|default([{'index': 0, 'name': 'Camera #0 (Primary Entrance)'}, {'index': 1, 'name': 'Camera #1 (Fallback Gate)'}]) %}
-                <option value="{{ cam.index }}">{{ cam.name }}</option>
+              {% for cam in cameras|default([{'id': 'cam_0', 'index': 'cam_0', 'name': 'Camera #0 (Primary Entrance)'}]) %}
+                {% set cid = cam.id|default(cam.index) %}
+                <option value="{{ cid }}" {% if selected_camera and (selected_camera|string == cid|string) %}selected{% endif %}>{{ cam.name }}</option>
               {% endfor %}
             </select>
+            {% if current_role in ('Administrator', 'Security Officer') and not cloud_dashboard_only|default(False) %}
+              <div class="form-check form-switch mb-0 ms-1 me-1" title="Toggle Inflow/Outflow boundary lines and occupancy counting">
+                <input class="form-check-input" type="checkbox" role="switch" id="recognitionFlowToggle" data-flow-toggle {% if flow_counting_enabled|default(False) %}checked{% endif %} />
+                <label class="form-check-label small fw-semibold text-nowrap" for="recognitionFlowToggle">Inflow/Outflow</label>
+              </div>
+              <button type="button" id="openImportVideoBtn" class="btn btn-sm btn-outline-success" data-bs-toggle="modal" data-bs-target="#importVideoModal" title="Import or upload a local video file to test AI tracking & recognition">
+                <i class="fa-solid fa-film me-1"></i>Import Video
+              </button>
+              <button type="button" id="stopVideoReplayBtn" class="btn btn-sm btn-outline-danger {{ '' if active_video else 'd-none' }}" title="Stop video replay and return to live cameras">
+                <i class="fa-solid fa-stop me-1"></i>Stop Video
+              </button>
+            {% endif %}
             <button type="button" id="toggleCameraFeedBtn" class="btn btn-sm btn-outline-secondary">
               <i class="fa-solid fa-pause me-1"></i>Pause Feed
             </button>
@@ -41,7 +59,33 @@
         </div>
 
         <div class="p-3 flex-grow-1 d-flex flex-column gap-3">
-          <div class="camera-viewport">
+          {% set multi_cam = (cameras|default([])|length > 1) %}
+          <div id="multiCameraGrid" class="row g-2 {{ '' if multi_cam else 'd-none' }}" data-snapshot-base="/api/cameras/__CAM__/snapshot.jpg">
+            {% for cam in cameras|default([]) %}
+              {% set cid = cam.id|default(cam.index) %}
+              <div class="col-12 col-md-6">
+                <div class="border rounded-3 overflow-hidden bg-dark position-relative cam-grid-tile" style="cursor: pointer;" data-cam-id="{{ cid }}" title="Click to focus {{ cam.name }}">
+                  <div class="d-flex justify-content-between align-items-center px-2 py-1 bg-dark bg-opacity-75 text-light small">
+                    <span class="text-truncate fw-semibold">{{ cam.name }}</span>
+                    <span class="badge rounded-pill {{ 'bg-success' if cam.online else 'bg-secondary' }}" data-cam-badge="{{ cid }}">{{ cam.status|default('ONLINE' if cam.online else 'OFFLINE') }}</span>
+                  </div>
+                  <img
+                    class="w-100 d-block cam-grid-img"
+                    style="aspect-ratio: 16 / 9; object-fit: cover;"
+                    data-cam-id="{{ cid }}"
+                    src="{{ url_for('api_camera_snapshot', camera_id=cid) }}"
+                    alt="{{ cam.name }}"
+                  />
+                  <div class="px-2 py-1 bg-dark bg-opacity-75 text-light d-flex justify-content-between small">
+                    <span data-cam-fps="{{ cid }}">{{ cam.pipeline_fps|default(0) }} FPS</span>
+                    <span data-cam-ms="{{ cid }}">{{ cam.inference_ms|default(0) }} ms</span>
+                  </div>
+                </div>
+              </div>
+            {% endfor %}
+          </div>
+
+          <div id="singleFocusViewport" class="camera-viewport {{ 'd-none' if multi_cam else '' }}">
             <div class="camera-hud-top">
               <span id="cameraFeedStatusPill" class="hud-pill">
                 <span class="status-dot online"></span>
@@ -54,12 +98,12 @@
             </div>
 
             <!-- Dual Boundary Reference Overlay -->
-            <div class="camera-boundary-line camera-boundary-entry" title="Entry Boundary (0.42)"></div>
-            <div class="camera-boundary-line camera-boundary-exit" title="Exit Boundary (0.58)"></div>
+            <div class="camera-boundary-line camera-boundary-entry {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui title="Entry Boundary (0.42)"></div>
+            <div class="camera-boundary-line camera-boundary-exit {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui title="Exit Boundary (0.58)"></div>
 
             <img
               id="liveCameraStream"
-              src="{{ camera_stream_url|default(url_for('video_feed')) }}"
+              src="{{ '' if multi_cam else camera_stream_url|default(url_for('video_feed')) }}"
               data-stream-base="{{ camera_stream_url|default(url_for('video_feed')) }}"
               alt="Live Face Recognition Video Feed"
             />
@@ -74,15 +118,20 @@
             </div>
 
             <div class="camera-hud-bottom">
-              <span class="hud-pill"><span class="text-success">&#9632;</span> Entry Zone (42%)</span>
-              <span class="hud-pill"><span class="text-danger">&#9632;</span> Exit Zone (58%)</span>
+              <span class="hud-pill {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui><span class="text-success">&#9632;</span> Entry Zone (42%)</span>
+              <span class="hud-pill {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui><span class="text-danger">&#9632;</span> Exit Zone (58%)</span>
               <span class="hud-pill">Resolution: 1040 &times; 560</span>
             </div>
           </div>
 
           <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 small text-body-secondary px-1">
             <span><i class="fa-solid fa-circle-info text-primary me-1"></i>Click any row in the Recognition Log below to inspect that detection's biometric details.</span>
-            <span>LBPH Threshold: <strong>{{ recognition_config.confidence_threshold|default('150.0') if recognition_config is defined else '150.0' }}</strong> &middot; Vote Frames: <strong>{{ recognition_config.vote_threshold|default('2') if recognition_config is defined else '2' }}</strong></span>
+            {% set rec_backend = (recognition_config.backend|default('lbph')) if recognition_config is defined else 'lbph' %}
+            {% if rec_backend == 'lbph' %}
+            <span>LBPH Distance: <strong>{{ recognition_config.confidence_threshold|default('150.0') if recognition_config is defined else '150.0' }}</strong> &middot; Vote Frames: <strong>{{ recognition_config.vote_threshold|default('2') if recognition_config is defined else '2' }}</strong></span>
+            {% else %}
+            <span>Similarity Threshold: <strong>{{ recognition_config.similarity_threshold|default('0.38') if recognition_config is defined else '0.38' }}</strong> &middot; Vote Frames: <strong>{{ recognition_config.vote_threshold|default('2') if recognition_config is defined else '2' }}</strong></span>
+            {% endif %}
           </div>
         </div>
       </div>
@@ -135,7 +184,7 @@
                 <div class="text-body-secondary">Position</div>
                 <div id="detectedPersonPos" class="fw-semibold">{{ active_det.position|default('---') }}</div>
               </div>
-              <div class="col-6 pt-2">
+              <div class="col-6 pt-2 {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui>
                 <div class="text-body-secondary">Movement Event</div>
                 <div id="detectedEventDirection" class="fw-semibold">{{ active_det.event_type|default('---') }}</div>
               </div>
@@ -191,7 +240,7 @@
           <option value="KNOWN">Known Employees</option>
           <option value="UNKNOWN">Unknown Faces</option>
         </select>
-        <select class="form-select form-select-sm" style="width: auto;" data-filter-attr="event-type" aria-label="Filter by Event Direction">
+        <select class="form-select form-select-sm {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" style="width: auto;" data-filter-attr="event-type" data-flow-ui aria-label="Filter by Event Direction">
           <option value="ALL">All Directions</option>
           <option value="ENTRY">Entry</option>
           <option value="EXIT">Exit</option>
@@ -276,4 +325,51 @@
       </table>
     </div>
   </div>
+
+  {% if current_role in ('Administrator', 'Security Officer') and not cloud_dashboard_only|default(False) %}
+  <!-- Import Test Video Modal -->
+  <div class="modal fade" id="importVideoModal" tabindex="-1" aria-labelledby="importVideoModalLabel" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title fw-bold" id="importVideoModalLabel">
+            <i class="fa-solid fa-film text-success me-2"></i>Import Video for AI Testing
+          </h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <form id="importVideoForm" enctype="multipart/form-data">
+          <div class="modal-body d-flex flex-column gap-3">
+            <div class="small text-body-secondary">
+              Upload a local video file (<code>.mp4</code>, <code>.avi</code>, <code>.mov</code>, <code>.mkv</code>, <code>.webm</code>) or pick an existing file in <code>videos/</code> to run YOLOv8 person tracking, line-crossing occupancy, and face recognition without needing a live webcam.
+            </div>
+            <div>
+              <label for="importVideoFileInput" class="form-label small fw-semibold">Upload Video File (up to 256 MB)</label>
+              <input type="file" id="importVideoFileInput" name="video_file" class="form-control form-control-sm" accept=".mp4,.avi,.mov,.mkv,.webm,video/*" />
+            </div>
+            <div class="text-center small text-body-secondary">&mdash; OR choose an existing file in <code>videos/</code> &mdash;</div>
+            <div>
+              <label for="existingVideoSelect" class="form-label small fw-semibold">Saved Workspace Videos</label>
+              <select id="existingVideoSelect" name="existing_video" class="form-select form-select-sm">
+                <option value="">Loading available videos...</option>
+              </select>
+            </div>
+            <div class="form-check">
+              <input class="form-check-input" type="checkbox" id="importVideoLoopCheck" name="loop" value="1" checked />
+              <label class="form-check-label small" for="importVideoLoopCheck">
+                Loop video continuously until stopped
+              </label>
+            </div>
+            <div id="importVideoStatusMsg" class="small text-body-secondary d-none"></div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+            <button type="submit" id="importVideoSubmitBtn" class="btn btn-sm btn-success fw-semibold">
+              <i class="fa-solid fa-play me-1"></i>Start AI Video Replay
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+  {% endif %}
 {% endblock %}

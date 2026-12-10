@@ -8,11 +8,12 @@ Measures FPS, CPU usage, RAM usage, and face recognition latency while validatin
 4. Occupancy counting (Entry/Exit) & attendance logging.
 """
 
-from datetime import datetime
 import os
 import sys
 import tempfile
 import time
+from datetime import datetime
+
 import cv2
 import numpy as np
 import psutil
@@ -23,8 +24,8 @@ if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
 
 from database.db_manager import DatabaseManager
-from occupancy_tracker import OccupancyTracker, TrackState
 from main import ReliableCameraStream
+from occupancy_tracker import OccupancyTracker, TrackState
 
 
 def run_live_camera_validation(db_path=None, num_frames=15):

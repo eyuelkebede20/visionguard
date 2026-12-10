@@ -17,6 +17,7 @@ import os
 import sys
 import time
 from datetime import datetime
+
 import numpy as np
 
 # Ensure module path is available
@@ -24,7 +25,6 @@ CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
 
-from database.db_manager import DatabaseManager
 from occupancy_tracker import OccupancyTracker, TrackState
 
 
@@ -55,9 +55,9 @@ def run_full_verification():
     report_lines.append("OCCUPANCY COUNTING FEATURE VERIFICATION REPORT")
     report_lines.append("=" * 80)
     report_lines.append(f"Generated on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    report_lines.append(f"System: AI Human Recognition, Attendance and Occupancy Monitoring System")
+    report_lines.append("System: AI Human Recognition, Attendance and Occupancy Monitoring System")
     report_lines.append(f"Database Path: {test_db_path}")
-    report_lines.append(f"YOLO Model: yolov8n.pt | Tracker: ByteTrack")
+    report_lines.append("YOLO Model: yolov8n.pt | Tracker: ByteTrack")
     report_lines.append("-" * 80)
     report_lines.append("")
 
@@ -75,7 +75,8 @@ def run_full_verification():
     test_results["Test 1: Baseline Invariant"] = t1_pass
     print(f"  Current Occupancy: {m['current_occupancy']} (Expected: 0)")
     print(f"  Test 1 Status: {'PASSED' if t1_pass else 'FAILED'}")
-    if not t1_pass: all_passed = False
+    if not t1_pass:
+        all_passed = False
 
     # -------------------------------------------------------------
     # TEST 2: Requirement 2 - Single Person Entry (Known Person)
@@ -108,7 +109,8 @@ def run_full_verification():
     print(f"  Event: {event1}")
     print(f"  Occupancy Metrics: {m}")
     print(f"  Test 2 Status: {'PASSED' if t2_pass else 'FAILED'}")
-    if not t2_pass: all_passed = False
+    if not t2_pass:
+        all_passed = False
 
     # -------------------------------------------------------------
     # TEST 3: Requirement 2 - Single Person Entry (Unknown Person)
@@ -138,7 +140,8 @@ def run_full_verification():
     print(f"  Event: {event2}")
     print(f"  Occupancy Metrics: {m}")
     print(f"  Test 3 Status: {'PASSED' if t3_pass else 'FAILED'}")
-    if not t3_pass: all_passed = False
+    if not t3_pass:
+        all_passed = False
 
     # -------------------------------------------------------------
     # TEST 4: Requirement 5 - Simultaneous Multiple People Entering
@@ -169,7 +172,8 @@ def run_full_verification():
     print(f"  Simultaneous Crossings Detected: {len(sim_events)}/3")
     print(f"  Occupancy Metrics: {m}")
     print(f"  Test 4 Status: {'PASSED' if t4_pass else 'FAILED'}")
-    if not t4_pass: all_passed = False
+    if not t4_pass:
+        all_passed = False
 
     # -------------------------------------------------------------
     # TEST 5: Requirement 6 - Prevent Duplicate Counting (ByteTrack TrackID)
@@ -193,7 +197,8 @@ def run_full_verification():
     print(f"  Duplicate Events Generated (Expected: 0): {len(duplicate_events)}")
     print(f"  Occupancy Maintained: {m_after_linger['current_occupancy']}")
     print(f"  Test 5 Status: {'PASSED' if t5_pass else 'FAILED'}")
-    if not t5_pass: all_passed = False
+    if not t5_pass:
+        all_passed = False
 
     # -------------------------------------------------------------
     # TEST 6: Requirement 3 - Exit Boundary Crossing
@@ -219,7 +224,8 @@ def run_full_verification():
     print(f"  Exit Event: {event_exit1}")
     print(f"  Occupancy Metrics: {m}")
     print(f"  Test 6 Status: {'PASSED' if t6_pass else 'FAILED'}")
-    if not t6_pass: all_passed = False
+    if not t6_pass:
+        all_passed = False
 
     # -------------------------------------------------------------
     # TEST 7: Exit Boundary Duplicate Prevention & Zero Bounding
@@ -232,7 +238,8 @@ def run_full_verification():
     test_results["Test 7: Exit Duplicate Prevention"] = t7_pass
     print(f"  Duplicate Exit Blocked: {'YES' if dup_exit is None else 'NO'}")
     print(f"  Test 7 Status: {'PASSED' if t7_pass else 'FAILED'}")
-    if not t7_pass: all_passed = False
+    if not t7_pass:
+        all_passed = False
 
     # -------------------------------------------------------------
     # TEST 8: Requirement 7 - Database Event Logging & Persistence
@@ -254,7 +261,8 @@ def run_full_verification():
     print(f"  Total DB Events Saved: {len(db_events)} (Expected: 6)")
     print(f"  DB Summary: {daily_summary}")
     print(f"  Test 8 Status: {'PASSED' if t8_pass else 'FAILED'}")
-    if not t8_pass: all_passed = False
+    if not t8_pass:
+        all_passed = False
 
     # -------------------------------------------------------------
     # TEST 9: Requirement 8 - Real-Time Overlay HUD & Visual Drawing
@@ -269,7 +277,8 @@ def run_full_verification():
     print(f"  HUD Frame Shape: {annotated.shape}")
     print(f"  Overlay Pixel Sum: {np.sum(annotated)}")
     print(f"  Test 9 Status: {'PASSED' if t9_pass else 'FAILED'}")
-    if not t9_pass: all_passed = False
+    if not t9_pass:
+        all_passed = False
 
     # -------------------------------------------------------------
     # BUILD VERIFICATION REPORT TEXT

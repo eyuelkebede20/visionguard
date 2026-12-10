@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+
 import cv2
 import numpy as np
 
@@ -10,10 +11,45 @@ if APP_DIR not in sys.path:
 
 from database.db_manager import get_face_database_dir, get_face_trainer_path, get_label_map_path
 
+_TRAIN_FACE_CASCADE = None
+
+
+def _get_train_cascade():
+    global _TRAIN_FACE_CASCADE
+    if _TRAIN_FACE_CASCADE is None:
+        _TRAIN_FACE_CASCADE = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        )
+    return _TRAIN_FACE_CASCADE
+
+
+def extract_tight_face_crop(gray_img):
+    """Crop training image tightly around the largest detected face when background is present."""
+    if gray_img is None or getattr(gray_img, "size", 0) == 0:
+        return gray_img
+    cascade = _get_train_cascade()
+    if cascade is not None and not cascade.empty():
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        enhanced = clahe.apply(gray_img)
+        faces = cascade.detectMultiScale(enhanced, scaleFactor=1.1, minNeighbors=3, minSize=(36, 36))
+        if len(faces) > 0:
+            fx, fy, fw, fh = max(faces, key=lambda r: int(r[2]) * int(r[3]))
+            ih, iw = gray_img.shape[:2]
+            pad = max(8, int(max(fw, fh) * 0.10))
+            x1 = max(0, int(fx) - pad)
+            y1 = max(0, int(fy) - pad)
+            x2 = min(iw, int(fx + fw) + pad)
+            y2 = min(ih, int(fy + fh) + pad)
+            crop = gray_img[y1:y2, x1:x2]
+            if crop.size > 0:
+                return crop
+    return gray_img
+
 
 def preprocess_face_for_lbph(gray_img, size=(200, 200)):
     """Apply low-light gamma normalization (when dark) and CLAHE contrast enhancement."""
-    resized = cv2.resize(gray_img, size)
+    cropped = extract_tight_face_crop(gray_img)
+    resized = cv2.resize(cropped, size)
     if float(np.mean(resized)) < 75.0:
         inv_gamma = 1.0 / 1.6
         lut = np.array([((i / 255.0) ** inv_gamma) * 255 for i in range(256)], dtype=np.uint8)

@@ -7,22 +7,28 @@ if APP_DIR not in sys.path:
 
 from database.db_manager import DatabaseManager
 
-employee_id = input("Employee ID: ")
 
-db = DatabaseManager()
-with db.get_connection() as conn:
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT * FROM employees WHERE employee_id=?",
-        (employee_id,)
-    )
-    employee = cursor.fetchone()
+def main():
+    employee_id = input("Employee ID: ")
 
-if employee:
-    print("\nEmployee Found")
-    print("ID:", employee[0])
-    print("Name:", employee[1])
-    print("Department:", employee[2])
-    print("Position:", employee[3])
-else:
-    print("Employee Not Found")
+    db = DatabaseManager()
+    with db.get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM employees WHERE employee_id=?",
+            (employee_id,),
+        )
+        employee = cursor.fetchone()
+
+    if employee:
+        print("\nEmployee Found")
+        print("ID:", employee[0])
+        print("Name:", employee[1])
+        print("Department:", employee[2])
+        print("Position:", employee[3])
+    else:
+        print("Employee Not Found")
+
+
+if __name__ == "__main__":
+    main()

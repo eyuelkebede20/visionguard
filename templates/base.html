@@ -3,6 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  {% if csrf_token is defined %}
+    <meta name="csrf-token" content="{{ csrf_token() }}" />
+  {% endif %}
+  <meta name="cloud-dashboard-only" content="{{ '1' if cloud_dashboard_only|default(False) else '0' }}" />
   <title>{% block title %}AI Human Recognition System{% endblock %}</title>
 
   <!-- Prevent Dark/Light Mode Flash -->
@@ -59,7 +63,9 @@
           <span>Face Recognition</span>
         </a>
         <a href="{{ url_for('occupancy') }}"
-           class="sidebar-link {% if current_page == 'occupancy' %}active{% endif %}">
+           id="sidebarOccupancyLink"
+           data-flow-ui
+           class="sidebar-link {% if current_page == 'occupancy' %}active{% endif %} {{ '' if flow_counting_enabled|default(False) else 'd-none' }}">
           <i class="fa-solid fa-people-arrows"></i>
           <span>Occupancy Monitoring</span>
         </a>

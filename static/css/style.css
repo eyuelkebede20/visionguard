@@ -686,3 +686,91 @@ body.sidebar-collapsed .app-main {
   background: var(--ahr-bg-surface-alt);
   color: var(--ahr-text-primary);
 }
+
+/* ==========================================================================
+   Employee Directory & Dataset Readiness Polish
+   ========================================================================== */
+
+.emp-kpi-interactive {
+  transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+}
+
+.emp-quick-filter-btn {
+  font-size: 0.78rem;
+  color: var(--ahr-warning);
+  vertical-align: baseline;
+}
+
+.emp-quick-filter-btn:hover {
+  color: var(--ahr-accent);
+}
+
+.avatar-btn {
+  padding: 0;
+  border: 2px solid transparent;
+  cursor: pointer;
+  transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.avatar-btn:hover {
+  transform: scale(1.06);
+  border-color: var(--ahr-accent);
+}
+
+.avatar-btn:focus-visible,
+.upload-dropzone:focus-visible,
+.emp-action-btn:focus-visible {
+  outline: 2px solid var(--ahr-accent);
+  outline-offset: 2px;
+}
+
+.readiness-bar {
+  width: 100%;
+  max-width: 150px;
+  height: 4px;
+  border-radius: 999px;
+  background-color: var(--ahr-bg-surface-alt);
+  overflow: hidden;
+}
+
+.readiness-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.emp-action-btn {
+  min-width: 34px;
+  min-height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0.5rem;
+}
+
+.emp-photo-preview-frame {
+  width: 100%;
+  aspect-ratio: 1;
+  max-width: 240px;
+  margin-inline: auto;
+  border-radius: 0.9rem;
+  overflow: hidden;
+  border: 1px solid var(--ahr-border-color);
+  background-color: var(--ahr-bg-surface-alt);
+}
+
+.emp-photo-preview-frame img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .emp-kpi-interactive,
+  .avatar-btn,
+  .readiness-bar-fill,
+  .kpi-card,
+  .upload-dropzone {
+    transition: none;
+  }
+}

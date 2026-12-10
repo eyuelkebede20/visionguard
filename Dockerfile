@@ -25,7 +25,8 @@ WORKDIR /app
 
 COPY requirements-cloud.txt .
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -r requirements-cloud.txt
+    && pip install --no-cache-dir -r requirements-cloud.txt \
+    && pip uninstall -y opencv-python >/dev/null 2>&1 || true
 
 COPY . .
 

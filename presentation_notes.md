@@ -34,8 +34,8 @@
 ### Step 1: Launch & Health Check (30 sec)
 - Confirm server is running: `.\run_web.ps1 -BindHost 127.0.0.1 -Port 5000`
 - Open `http://127.0.0.1:5000`
-- Point out the modern corporate login UI, Dark/Light mode toggle, and show `/login`.
-- Sign in with **Administrator**: `sysadmin` / `VisionGuard#2026`.
+- Point out the modern corporate login UI, Dark/Light mode toggle, and show `/setup` (zero hardcoded credentials) or `/login`.
+- Sign in with the Administrator account created during `/setup` (or via `python scripts/seed_demo.py`).
 
 ### Step 2: Executive Dashboard (1 min)
 - Show the 6 live KPI cards: **Total Employees (10)**, **Present Today**, **Absent Today**, **Unknown Faces**, **Active Cameras**, **Security Alerts**.
@@ -68,7 +68,7 @@
   - Show real-time CPU, RAM, Disk, and SQLite table counts.
   - Click **Backup Now** to demonstrate live atomic SQLite backup creation & verification.
   - Show the **Role-Based User Accounts** (`Administrator`, `Security Officer`, `Viewer`) and the **System Audit Trail** (plus CSV export).
-  - *(Optional)* Sign out and log in as `viewer_user` (`ViewerPass#2026`) or `sec_officer` (`SecOfficer#2026`) to prove RBAC enforcement (`403 Forbidden` on admin-only actions).
+  - *(Optional)* Sign out and log in as a `Viewer` or `Security Officer` user created in `/system-health` to prove RBAC enforcement (`403 Forbidden` on admin-only actions).
 
 ---
 

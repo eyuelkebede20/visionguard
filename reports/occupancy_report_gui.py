@@ -6,10 +6,10 @@ recognition event reporting, date/search/type filters, status badges, and CSV ex
 """
 
 import csv
-from datetime import datetime
 import os
 import sys
 import tkinter as tk
+from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))

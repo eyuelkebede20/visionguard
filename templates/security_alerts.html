@@ -153,8 +153,10 @@
             {% set a_type = alert.alert_type|default('UNKNOWN_PERSON')|upper %}
             {% set sev = alert.severity|default('MEDIUM')|upper %}
             {% set st = alert.status|default('ACTIVE')|upper %}
+            {% set is_identity_alert = (a_type in ['UNKNOWN_PERSON', 'MULTIPLE_ID', 'SPOOF_ATTEMPT'] or 'UNKNOWN' in a_type or alert.snapshot_url) %}
             <tr
               data-filter-row
+              data-alert-id="{{ alert.id }}"
               data-alert-type="{{ a_type }}"
               data-status="{{ st }}"
               data-date="{{ alert.date|default('') }}"
@@ -201,14 +203,14 @@
                 </span>
               </td>
               <td class="text-end text-nowrap" data-export-ignore>
-                {% if alert.snapshot_path %}
+                {% if alert.snapshot_url %}
                   <button
                     type="button"
                     class="btn btn-sm btn-outline-info me-1"
                     title="View Captured Snapshot"
                     data-bs-toggle="modal"
                     data-bs-target="#alertSnapshotModal"
-                    data-snapshot-url="{{ alert.snapshot_url|default(alert.snapshot_path) }}"
+                    data-snapshot-url="{{ alert.snapshot_url }}"
                     data-snapshot-title="{{ alert.alert_type|replace('_', ' ') }} (#{{ alert.id }})"
                     data-snapshot-meta="{{ alert.date }} {{ alert.time }} — {{ alert.message }}"
                   >
@@ -216,20 +218,42 @@
                   </button>
                 {% endif %}
                 {% if can_manage_alerts|default(True) %}
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-outline-success me-1"
-                    title="Acknowledge Alert"
-                    data-alert-action="acknowledge"
-                    data-action-url="{{ url_for('acknowledge_alert', alert_id=alert.id) if url_for is defined else '#' }}"
-                    {% if st != 'ACTIVE' %}disabled{% endif %}
-                  >
-                    <i class="fa-solid fa-check"></i>
-                  </button>
+                  {% if is_identity_alert %}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-outline-success me-1"
+                      title="Approve & Assign Person"
+                      aria-label="Approve and assign person for Alert #{{ alert.id }}"
+                      data-bs-toggle="modal"
+                      data-bs-target="#enrollSnapshotModal"
+                      data-alert-id="{{ alert.id }}"
+                      data-enroll-url="{{ url_for('approve_and_assign_alert', alert_id=alert.id) if url_for is defined else '#' }}"
+                      data-acknowledge-url="{{ url_for('acknowledge_alert', alert_id=alert.id) if url_for is defined else '#' }}"
+                      data-snap-url="{{ alert.snapshot_url|default('') }}"
+                      data-modal-title="Approve &amp; Assign Person · Alert #{{ alert.id }}"
+                      data-modal-meta="{{ alert.date }} {{ alert.time }} — {{ alert.message }}"
+                      {% if st != 'ACTIVE' %}disabled{% endif %}
+                    >
+                      <i class="fa-solid fa-check"></i>
+                    </button>
+                  {% else %}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-outline-success me-1"
+                      title="Acknowledge Alert"
+                      aria-label="Acknowledge Alert #{{ alert.id }}"
+                      data-alert-action="acknowledge"
+                      data-action-url="{{ url_for('acknowledge_alert', alert_id=alert.id) if url_for is defined else '#' }}"
+                      {% if st != 'ACTIVE' %}disabled{% endif %}
+                    >
+                      <i class="fa-solid fa-check"></i>
+                    </button>
+                  {% endif %}
                   <button
                     type="button"
                     class="btn btn-sm btn-outline-secondary"
                     title="Dismiss Alert"
+                    aria-label="Dismiss Alert #{{ alert.id }}"
                     data-alert-action="dismiss"
                     data-action-url="{{ url_for('dismiss_alert', alert_id=alert.id) if url_for is defined else '#' }}"
                     {% if st != 'ACTIVE' %}disabled{% endif %}
@@ -249,6 +273,215 @@
           </tr>
         </tbody>
       </table>
+    </div>
+  </div>
+
+  <!-- Pending Visitor Snapshots Review & Enrollment -->
+  <div class="surface-card mb-4">
+    <div class="surface-card-header">
+      <h2 class="surface-card-title">
+        <i class="fa-solid fa-user-tag text-warning"></i>
+        <span>Pending Visitor Snapshots</span>
+        <span class="badge badge-soft-warning rounded-pill ms-1">{{ pending_snapshots|default([])|length }}</span>
+      </h2>
+      <span class="small text-body-secondary">Review unknown visitors, assign a name to enroll, or dismiss.</span>
+    </div>
+    <div class="table-responsive">
+      <table class="table corporate-table align-middle">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Track</th>
+            <th>Captured At</th>
+            <th>Status</th>
+            <th>Preview</th>
+            {% if can_manage_alerts|default(True) %}<th class="text-end">Actions</th>{% endif %}
+          </tr>
+        </thead>
+        <tbody>
+          {% for snap in pending_snapshots|default([]) %}
+            {% set s_st = snap.status|default('PENDING')|upper %}
+            <tr>
+              <td class="fw-semibold fw-semibold-num">#{{ snap.id }}</td>
+              <td class="fw-semibold-num">#{{ snap.track_id }}</td>
+              <td class="small fw-semibold-num">{{ snap.date }} &middot; {{ snap.time }}</td>
+              <td>
+                <span class="badge rounded-pill {{ 'badge-soft-warning' if s_st == 'PENDING' else ('badge-soft-success' if s_st == 'ENROLLED' else 'badge-soft-secondary') }}">
+                  {{ s_st }}
+                </span>
+              </td>
+              <td>
+                {% if snap.snapshot_url %}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-outline-info"
+                    data-bs-toggle="modal"
+                    data-bs-target="#alertSnapshotModal"
+                    data-snapshot-url="{{ snap.snapshot_url }}"
+                    data-snapshot-title="Pending Snapshot #{{ snap.id }} (Track #{{ snap.track_id }})"
+                    data-snapshot-meta="{{ snap.date }} {{ snap.time }}"
+                  >
+                    <i class="fa-regular fa-image me-1"></i>View
+                  </button>
+                {% else %}
+                  <span class="small text-body-secondary">Unavailable</span>
+                {% endif %}
+              </td>
+              {% if can_manage_alerts|default(True) %}
+                <td class="text-end text-nowrap">
+                  {% if snap.snapshot_url and s_st == 'PENDING' %}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-success me-1"
+                      data-bs-toggle="modal"
+                      data-bs-target="#enrollSnapshotModal"
+                      data-snap-id="{{ snap.id }}"
+                      data-snap-url="{{ snap.snapshot_url }}"
+                      data-enroll-url="{{ url_for('enroll_pending_snapshot', snapshot_id=snap.id) }}"
+                      data-modal-title="Assign Person · Snapshot #{{ snap.id }}"
+                      data-modal-meta="{{ snap.date }} {{ snap.time }} — Track #{{ snap.track_id }}"
+                    >
+                      <i class="fa-solid fa-user-plus me-1"></i>Assign Person
+                    </button>
+                  {% endif %}
+                  {% if s_st == 'PENDING' %}
+                    <form method="POST" action="{{ url_for('resolve_pending_snapshot_route', snapshot_id=snap.id) }}" class="d-inline">
+                      {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
+                      <input type="hidden" name="status" value="REVIEWED" />
+                      <button type="submit" class="btn btn-sm btn-outline-secondary">Mark Reviewed</button>
+                    </form>
+                  {% endif %}
+                </td>
+              {% endif %}
+            </tr>
+          {% else %}
+            <tr>
+              <td colspan="6" class="text-center py-4 text-body-secondary">No pending visitor snapshots recorded yet.</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  {% set emp_options = employees|default([]) %}
+  <!-- Unified Approve & Assign / Enroll Snapshot Modal -->
+  <div class="modal fade" id="enrollSnapshotModal" tabindex="-1" aria-labelledby="enrollSnapshotModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+      <div class="modal-content">
+        <form id="enrollSnapshotForm" method="POST" action="" data-submit-loading="Approving &amp; Assigning…">
+          {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
+          <input type="hidden" id="enrollAssignModeInput" name="assign_mode" value="{{ 'existing' if emp_options|length > 0 else 'new' }}" />
+          <div class="modal-header">
+            <div>
+              <h5 class="modal-title fw-bold mb-0" id="enrollSnapshotModalTitle">Approve &amp; Assign Person</h5>
+              <div class="small text-body-secondary" id="enrollSnapshotMeta">Select who this person is to approve and update recognition.</div>
+            </div>
+            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+          </div>
+          <div class="modal-body">
+            <div class="text-center mb-3">
+              <img id="enrollSnapshotPreview" src="" alt="Captured Person Snapshot" class="img-fluid rounded-3 border" style="max-height: 180px;" />
+              <div id="enrollSnapshotMissing" class="d-none p-3 rounded-3 border bg-body-tertiary text-body-secondary small">
+                <i class="fa-regular fa-image fa-lg d-block mb-1 opacity-75"></i>
+                No snapshot preview saved for this alert — you can still assign the employee below.
+              </div>
+            </div>
+
+            <div class="btn-group w-100 mb-3" role="group" aria-label="Assignment Target">
+              <input
+                type="radio"
+                class="btn-check"
+                name="enrollModeToggle"
+                id="enrollModeExisting"
+                value="existing"
+                {% if emp_options|length > 0 %}checked{% endif %}
+                {% if emp_options|length == 0 %}disabled{% endif %}
+              />
+              <label class="btn btn-outline-primary" for="enrollModeExisting">
+                <i class="fa-solid fa-user-check me-1"></i>Existing Employee
+              </label>
+
+              <input
+                type="radio"
+                class="btn-check"
+                name="enrollModeToggle"
+                id="enrollModeNew"
+                value="new"
+                {% if emp_options|length == 0 %}checked{% endif %}
+              />
+              <label class="btn btn-outline-primary" for="enrollModeNew">
+                <i class="fa-solid fa-user-plus me-1"></i>New Employee
+              </label>
+            </div>
+
+            <div id="enrollExistingFields" class="{% if emp_options|length == 0 %}d-none{% endif %}">
+              <label for="enrollExistingEmpSelect" class="form-label small fw-semibold">
+                Who should this alert be approved &amp; assigned to? <span class="text-danger">*</span>
+              </label>
+              <select
+                id="enrollExistingEmpSelect"
+                name="existing_employee_id"
+                class="form-select"
+                {% if emp_options|length > 0 %}required{% endif %}
+              >
+                <option value="">Choose an employee…</option>
+                {% for emp in emp_options %}
+                  <option value="{{ emp.employee_id }}">
+                    {{ emp.name }} ({{ emp.employee_id }}){% if emp.department %} — {{ emp.department }}{% endif %}
+                  </option>
+                {% endfor %}
+              </select>
+              <div class="form-text">
+                Saves this snapshot as a training sample for the selected employee and retrains recognition.
+              </div>
+            </div>
+
+            <div id="enrollNewFields" class="row g-3 {% if emp_options|length > 0 %}d-none{% endif %}">
+              <div class="col-md-8">
+                <label for="enrollSnapName" class="form-label small fw-semibold">Full Name <span class="text-danger">*</span></label>
+                <input
+                  type="text"
+                  id="enrollSnapName"
+                  name="name"
+                  class="form-control"
+                  placeholder="e.g. Samuel Bekele"
+                  {% if emp_options|length == 0 %}required{% endif %}
+                />
+              </div>
+              <div class="col-md-4">
+                <label for="enrollSnapId" class="form-label small fw-semibold">Employee ID</label>
+                <input
+                  type="text"
+                  id="enrollSnapId"
+                  name="employee_id"
+                  class="form-control fw-semibold-num"
+                  value="{{ next_employee_id|default('Emp001') }}"
+                />
+              </div>
+              <div class="col-md-6">
+                <label for="enrollSnapDept" class="form-label small fw-semibold">Department</label>
+                <input type="text" id="enrollSnapDept" name="department" class="form-control" placeholder="e.g. Visitor" />
+              </div>
+              <div class="col-md-6">
+                <label for="enrollSnapPos" class="form-label small fw-semibold">Position</label>
+                <input type="text" id="enrollSnapPos" name="position" class="form-control" placeholder="e.g. Staff" />
+              </div>
+            </div>
+          </div>
+          <div class="modal-footer justify-content-between">
+            <button type="button" class="btn btn-outline-secondary d-none" id="enrollAcknowledgeOnlyBtn" title="Mark alert acknowledged without saving a face profile">
+              Acknowledge Only
+            </button>
+            <div class="ms-auto d-flex gap-2">
+              <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+              <button type="submit" class="btn btn-success fw-semibold" id="enrollSubmitBtn">
+                <i class="fa-solid fa-check me-1"></i>Approve &amp; Assign
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
     </div>
   </div>
 

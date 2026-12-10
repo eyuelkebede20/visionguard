@@ -6,17 +6,15 @@ dual boundary line crossing (Entry/Exit), CLAHE face recognition, attendance rec
 real-time 6-metric occupancy monitoring, security alerts, and management dashboards.
 """
 
-from datetime import datetime
 import os
 import subprocess
 import sys
 import tempfile
-import time
 import tkinter as tk
+from datetime import datetime
 from tkinter import filedialog, messagebox
 
 import cv2
-import numpy as np
 from PIL import Image, ImageTk
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -37,13 +35,14 @@ os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", INDUCTOR_DIR)
 os.environ.setdefault("YOLO_CONFIG_DIR", CONFIG_DIR)
 tempfile.tempdir = os.environ["TEMP"]
 
-from database.db_manager import load_settings
 from database.backup_manager import BackupManager
+from database.db_manager import load_settings
 from occupancy_tracker import OccupancyTracker
-from reports.occupancy_report_gui import open_occupancy_report
 from reports.attendance_report import open_attendance_report
-from reports.security_alerts_gui import open_security_alerts
 from reports.management_dashboard import open_management_dashboard
+from reports.occupancy_report_gui import open_occupancy_report
+from reports.security_alerts_gui import open_security_alerts
+from utils.simulated_camera import SimulatedCamera
 
 SETTINGS = load_settings()
 CAPACITY_LIMIT = SETTINGS.get("security", {}).get("capacity_limit", 50)
@@ -68,74 +67,42 @@ if SETTINGS.get("backup", {}).get("auto_backup_enabled", True):
 
 video = None
 running = False
+_camera_file_lock = None
+
+
+def _acquire_camera_lock():
+    global _camera_file_lock
+    if _camera_file_lock is not None:
+        return True
+    try:
+        from filelock import FileLock
+        from filelock import Timeout as FileLockTimeout
+
+        lock_path = os.path.join(PROJECT_ROOT, "runtime", "cameras.lock")
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        lock = FileLock(lock_path, timeout=0)
+        lock.acquire()
+        _camera_file_lock = lock
+        return True
+    except FileLockTimeout:
+        return False
+    except Exception:
+        return True
+
+
+def _release_camera_lock():
+    global _camera_file_lock
+    if _camera_file_lock is not None:
+        try:
+            _camera_file_lock.release()
+        except Exception:
+            pass
+        _camera_file_lock = None
 
 
 # ==========================
 # CAMERA STREAM & FAILOVER
 # ==========================
-class SimulatedCamera:
-    """Fallback simulated camera feed when physical webcam hardware is unavailable."""
-
-    def __init__(self, width=1040, height=560):
-        self.width = width
-        self.height = height
-        self.is_open = True
-        self.person_y = -40
-        self.dir_y = 3
-        self.face_img = None
-        face_candidates = [
-            os.path.join(PROJECT_ROOT, "face_database", "Emp001", "face1.jpg"),
-            os.path.join(CURRENT_DIR, "face_database", "Emp001", "face1.jpg"),
-        ]
-        for p in face_candidates:
-            if os.path.exists(p):
-                self.face_img = cv2.imread(p)
-                break
-
-        self.pw, self.ph = 180, 280
-        self.sprite = np.full((self.ph, self.pw, 3), 35, dtype=np.uint8)
-        fh_face = int(self.ph * 0.45)
-        if self.face_img is not None:
-            self.sprite[0:fh_face, 0:self.pw] = cv2.resize(self.face_img, (self.pw, fh_face))
-        else:
-            cv2.circle(self.sprite, (self.pw // 2, fh_face // 2), 35, (190, 210, 230), -1)
-        cv2.rectangle(self.sprite, (15, fh_face), (self.pw - 15, self.ph - 50), (160, 110, 50), -1)
-
-    def isOpened(self):
-        return self.is_open
-
-    def read(self):
-        if not self.is_open:
-            return False, None
-        frame = np.full((self.height, self.width, 3), 35, dtype=np.uint8)
-        self.person_y += self.dir_y
-        if self.person_y > 180:
-            self.dir_y = -3
-        elif self.person_y < -40:
-            self.dir_y = 3
-
-        px = self.width // 2 - self.pw // 2
-        py = int(self.person_y)
-        y1, y2 = max(0, py), min(self.height, py + self.ph)
-        x1, x2 = max(0, px), min(self.width, px + self.pw)
-        if y2 > y1 and x2 > x1:
-            sy1 = max(0, -py)
-            frame[y1:y2, x1:x2] = self.sprite[sy1:sy1 + (y2 - y1), 0:(x2 - x1)]
-        cv2.putText(
-            frame,
-            f"CAM-01 [SIMULATED] {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-            (30, 35),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (0, 255, 0),
-            2,
-        )
-        return True, frame
-
-    def release(self):
-        self.is_open = False
-
-
 class ReliableCameraStream:
     """Camera controller supporting hardware webcams with automatic simulated failover."""
 
@@ -155,7 +122,7 @@ class ReliableCameraStream:
                 self.source_desc = f"Hardware Camera ({src})"
                 return True
             cap.release()
-        self.cap = SimulatedCamera(width=self.width, height=self.height)
+        self.cap = SimulatedCamera(width=self.width, height=self.height, label="CAM-01 [SIMULATED]")
         self.source_desc = "Failover: Simulated Camera Feed"
         return True
 
@@ -264,9 +231,18 @@ def start_webcam():
     global video, running
     if running:
         return
+    if not _acquire_camera_lock():
+        msg = (
+            "Another VisionGuard process (for example wsgi.py / run_local.ps1) already owns the cameras "
+            "(runtime/cameras.lock). Stop the web server before running main.py."
+        )
+        print(f"[ERROR] {msg}")
+        messagebox.showerror("Cameras In Use", msg)
+        return
     cam_idx = SETTINGS.get("camera", {}).get("primary_index", 0)
     video, cam_desc = open_camera_source(cam_idx)
     if not video.isOpened():
+        _release_camera_lock()
         messagebox.showerror("Error", "Cannot open webcam device.")
         return
     print(f"[STARTUP] Camera opened: {cam_desc}")
@@ -332,6 +308,7 @@ def update_time():
 
 def on_closing():
     stop_video()
+    _release_camera_lock()
     root.destroy()
 
 

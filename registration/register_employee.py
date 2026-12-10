@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tkinter as tk
 from tkinter import messagebox
+
 import cv2
 
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))

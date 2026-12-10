@@ -7,10 +7,10 @@ attendance breakdown with search and CSV export.
 """
 
 import csv
-from datetime import datetime
 import os
 import sys
 import tkinter as tk
+from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))

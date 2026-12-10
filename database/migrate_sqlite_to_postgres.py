@@ -21,7 +21,6 @@ if APP_DIR not in sys.path:
 
 from database.db_manager import DatabaseManager, get_database_url, get_db_path
 
-
 TABLE_SPECS = [
     (
         "employees",

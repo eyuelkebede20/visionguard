@@ -4,8 +4,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ProjectRoot = "C:\Users\HP\Desktop\Amsalu\AI_Human_Recognition_System"
+$ProjectRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 Set-Location $ProjectRoot
+$VenvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+$PythonExe = if (Test-Path $VenvPython) { $VenvPython } else { "python" }
 
 Write-Host "================================================================================"
 Write-Host "AI HUMAN RECOGNITION SYSTEM (AMSALU) - PRODUCTION LAUNCHER"
@@ -65,7 +67,7 @@ print('[PREFLIGHT] Backup:', b_res.get('status'), b_res.get('backup_path'))
 print('[PREFLIGHT] OpenCV:', cv2.__version__, '| Face:', hasattr(cv2, 'face'))
 "@
 
-python -c $PreflightCode
+& $PythonExe -c $PreflightCode
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Startup pre-flight validation failed."
     exit 1
@@ -78,5 +80,5 @@ if ($ValidateOnly) {
 
 # 4. Launch main production application
 Write-Host "[LAUNCHER] Starting main.py..."
-python .\main.py
+& $PythonExe .\main.py
 exit $LASTEXITCODE

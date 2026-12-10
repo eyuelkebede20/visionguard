@@ -1,0 +1,16 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = [".venv", "venv", ".git", "config", "face_database", "reports", "database"]
+markers = [
+    "postgres: requires a reachable PostgreSQL test database (DATABASE_URL_TEST)",
+    "slow: long-running integration test",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+exclude = [".venv", "venv", "models/recognition/real_time_recognition.py", "models/recognition/test_face_detector.py", "registration/face_recognition_test.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+ignore = ["E501", "E402", "B904"]

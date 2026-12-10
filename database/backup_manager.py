@@ -5,7 +5,6 @@ Provides atomic online SQLite backups (WAL-safe), integrity verification,
 retention management, and verified database restoration.
 """
 
-from datetime import datetime, timedelta
 import json
 import os
 import shutil
@@ -13,6 +12,8 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
+from datetime import datetime, timedelta
 
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if APP_DIR not in sys.path:
@@ -192,8 +193,11 @@ class BackupManager:
 
     def restore_database(self, backup_path, target_db_path=None):
         """
-        Verify backup_path, create a safety snapshot of target if present,
-        and restore atomically via SQLite backup API.
+        Verify backup_path, create a safety snapshot of target if present, restore into a
+        temporary file, verify it, then atomically replace the live database.
+
+        The live database is never partially overwritten: if verification or the replace
+        fails, it is left untouched.
         """
         if self.is_postgres:
             return {
@@ -214,11 +218,12 @@ class BackupManager:
             if safety_res.get("status") == "SUCCESS":
                 safety_backup = safety_res.get("backup_path")
 
+        temp_target = f"{target}.restore_{os.getpid()}_{int(time.time() * 1000)}.tmp"
         src_conn = None
         dst_conn = None
         try:
             src_conn = sqlite3.connect(backup_path, timeout=30.0)
-            dst_conn = sqlite3.connect(target, timeout=30.0)
+            dst_conn = sqlite3.connect(temp_target, timeout=30.0)
             with dst_conn:
                 src_conn.backup(dst_conn)
         except Exception as e:
@@ -229,6 +234,42 @@ class BackupManager:
             if src_conn is not None:
                 src_conn.close()
 
+        temp_ok, temp_detail = self.verify_backup(temp_target)
+        if not temp_ok:
+            self._remove_quietly(temp_target)
+            return {
+                "status": "FAILED",
+                "restored_path": target,
+                "safety_backup": safety_backup,
+                "error": f"Restored copy failed integrity check: {temp_detail}",
+            }
+
+        # Drop stale WAL/SHM sidecars; replacing only the main file would otherwise leave
+        # the old journal to be replayed over the restored database.
+        for suffix in ("-wal", "-shm"):
+            self._remove_quietly(target + suffix)
+
+        last_error = None
+        for attempt in range(6):
+            try:
+                os.replace(temp_target, target)
+                last_error = None
+                break
+            except OSError as exc:  # Windows: a handle may still be open; retry briefly.
+                last_error = exc
+                time.sleep(0.25 * (attempt + 1))
+        if last_error is not None:
+            self._remove_quietly(temp_target)
+            return {
+                "status": "FAILED",
+                "restored_path": target,
+                "safety_backup": safety_backup,
+                "error": f"Could not replace live database: {last_error}",
+            }
+
+        for suffix in ("-wal", "-shm"):
+            self._remove_quietly(target + suffix)
+
         restored_ok, restored_detail = self.verify_backup(target)
         return {
             "status": "SUCCESS" if restored_ok else "FAILED",
@@ -236,6 +277,15 @@ class BackupManager:
             "safety_backup": safety_backup,
             "integrity": restored_detail,
         }
+
+    @staticmethod
+    def _remove_quietly(path):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
 
     def list_backups(self):
         """Return sorted backup file paths (newest first)."""

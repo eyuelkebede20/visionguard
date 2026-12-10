@@ -1,0 +1,2 @@
+# Optional GPU telemetry (pynvml). Safe fallback to torch.cuda when absent.
+nvidia-ml-py>=12.560.0

@@ -34,7 +34,7 @@ flowchart LR
 4. **Desktop Operator Console**: Optional Tkinter desktop interface (`main.py`) and local snapshot capture (`reports/pending_snapshots/`).
 
 ### Features Running in the Cloud (Render Free Tier)
-1. **Authentication & RBAC (`/setup`, `/login`, `/change-password`)**: Zero-hardcoded-credential setup, PBKDF2-SHA256 password hashing, forced first-login password rotation, and `Administrator` / `Security Officer` / `Viewer` role enforcement.
+1. **Authentication & RBAC (`/setup`, `/login`, `/change-password`)**: Zero-hardcoded-credential setup, Werkzeug password hashing (scrypt by default; stored hashes are self-describing), forced first-login password rotation, and `Administrator` / `Security Officer` / `Viewer` role enforcement.
 2. **Executive Dashboard (`/dashboard`)**: Live KPI cards, occupancy metrics, department breakdown, and active alert summary.
 3. **Attendance Management (`/attendance`, `/attendance/export/excel`)**: Search/filter by date, department, and ON TIME / LATE / ABSENT status, plus one-click `.xlsx` Excel export.
 4. **Occupancy Monitoring (`/occupancy`)**: Entry/exit event timeline, peak occupancy, known vs. unknown counts, and hourly occupancy charts.

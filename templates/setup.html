@@ -43,6 +43,7 @@
       {% endwith %}
 
       <form method="POST" action="{{ url_for('setup') }}">
+        {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
         <div class="mb-3">
           <label for="setupUsername" class="form-label small fw-semibold">Administrator Username</label>
           <input type="text" class="form-control" id="setupUsername" name="username" minlength="3" required autofocus placeholder="e.g. sysadmin" />

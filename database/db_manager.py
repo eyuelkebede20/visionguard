@@ -1,7 +1,8 @@
+import json
 import os
 import re
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # Canonical project and application directory paths (CWD-independent)
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,10 +59,151 @@ def get_settings_path():
     return os.path.join(APP_DIR, "config", "settings.yaml")
 
 
-def load_settings():
-    """Load configuration from config/settings.yaml with safe defaults."""
+_ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def mask_camera_source(source):
+    """Mask embedded credentials in RTSP/HTTP camera URLs before logging or displaying."""
+    if source is None:
+        return ""
+    text = str(source)
+    if "://" in text and "@" in text:
+        return re.sub(r"(://)([^/@]+)(@)", r"\1***\3", text, count=1)
+    return text
+
+
+def _expand_env_string(value, context_label="config"):
+    """Substitute ${ENV_VAR} placeholders; raise ValueError if an env var is missing."""
+    if not isinstance(value, str) or "${" not in value:
+        return value
+
+    def _repl(match):
+        var_name = match.group(1)
+        env_val = os.environ.get(var_name)
+        if env_val is None or env_val == "":
+            raise ValueError(f"Missing required environment variable '{var_name}' in {context_label}")
+        return env_val
+
+    return _ENV_VAR_PATTERN.sub(_repl, value)
+
+
+def validate_camera_configs(settings, strict=True):
+    """
+    Validate and normalize the `cameras` list in settings.
+    Falls back to legacy `camera.primary_index` when `cameras` is absent.
+    """
+    cam_legacy = settings.get("camera", {})
+    raw_cameras = settings.get("cameras")
+    if not raw_cameras:
+        env_cam = (os.environ.get("CAMERA_SOURCE") or "").strip()
+        if env_cam and not env_cam.lstrip("-").isdigit():
+            src = env_cam
+        elif env_cam:
+            src = int(env_cam)
+        else:
+            src = int(cam_legacy.get("primary_index", 0))
+        raw_cameras = [
+            {
+                "id": "cam_0",
+                "name": "Main Entrance",
+                "source": src,
+                "enabled": True,
+                "role": "entry_exit",
+                "direction_mode": "bidirectional",
+                "capture_width": int(cam_legacy.get("frame_width", 1040)),
+                "capture_height": int(cam_legacy.get("frame_height", 560)),
+                "entry_line_ratio": float(settings.get("tracking", {}).get("entry_line_ratio", 0.42)),
+                "exit_line_ratio": float(settings.get("tracking", {}).get("exit_line_ratio", 0.58)),
+            }
+        ]
+
+    valid_roles = {"entry_exit", "attendance_only", "monitor_only"}
+    valid_dirs = {"bidirectional", "entry_only", "exit_only"}
+    seen_ids = set()
+    normalized = []
+
+    for idx, raw in enumerate(raw_cameras):
+        if not isinstance(raw, dict):
+            raise ValueError(f"Camera entry #{idx} must be a mapping.")
+        cam_id = str(raw.get("id") or f"cam_{idx}").strip()
+        if not cam_id:
+            raise ValueError(f"Camera entry #{idx} has an empty id.")
+        if cam_id in seen_ids:
+            raise ValueError(f"Duplicate camera id '{cam_id}' in settings.yaml.")
+        seen_ids.add(cam_id)
+
+        enabled = bool(raw.get("enabled", True))
+        role = str(raw.get("role", "entry_exit")).strip().lower()
+        if role not in valid_roles:
+            raise ValueError(f"Camera '{cam_id}' has invalid role '{role}' (expected {sorted(valid_roles)}).")
+        direction_mode = str(raw.get("direction_mode", "bidirectional")).strip().lower()
+        if direction_mode not in valid_dirs:
+            raise ValueError(
+                f"Camera '{cam_id}' has invalid direction_mode '{direction_mode}' (expected {sorted(valid_dirs)})."
+            )
+
+        entry_ratio = float(raw.get("entry_line_ratio", settings.get("tracking", {}).get("entry_line_ratio", 0.42)))
+        exit_ratio = float(raw.get("exit_line_ratio", settings.get("tracking", {}).get("exit_line_ratio", 0.58)))
+        if not (0.0 < entry_ratio < 1.0) or not (0.0 < exit_ratio < 1.0) or entry_ratio >= exit_ratio:
+            raise ValueError(
+                f"Camera '{cam_id}' requires 0 < entry_line_ratio ({entry_ratio}) < exit_line_ratio ({exit_ratio}) < 1."
+            )
+
+        source_val = raw.get("source", 0)
+        if isinstance(source_val, str) and "${" in source_val:
+            if enabled and strict:
+                source_val = _expand_env_string(source_val, context_label=f"camera '{cam_id}'")
+            else:
+                try:
+                    source_val = _expand_env_string(source_val, context_label=f"camera '{cam_id}'")
+                except ValueError:
+                    pass
+        if isinstance(source_val, str) and source_val.lstrip("-").isdigit():
+            source_val = int(source_val)
+
+        cap_w = int(raw.get("capture_width", raw.get("frame_width", cam_legacy.get("frame_width", 1040))))
+        cap_h = int(raw.get("capture_height", raw.get("frame_height", cam_legacy.get("frame_height", 560))))
+        hyst_ratio = float(raw.get("hysteresis_ratio", settings.get("tracking", {}).get("hysteresis_ratio", 0.011)))
+        disp_ratio = float(raw.get("min_displacement_ratio", settings.get("tracking", {}).get("min_displacement_ratio", 0.007)))
+
+        normalized.append({
+            "id": cam_id,
+            "name": str(raw.get("name") or cam_id).strip(),
+            "source": source_val,
+            "masked_source": mask_camera_source(source_val),
+            "enabled": enabled,
+            "loop": bool(raw.get("loop", False)),
+            "role": role,
+            "direction_mode": direction_mode,
+            "capture_width": cap_w,
+            "capture_height": cap_h,
+            "entry_line_ratio": entry_ratio,
+            "exit_line_ratio": exit_ratio,
+            "hysteresis_ratio": hyst_ratio,
+            "min_displacement_ratio": disp_ratio,
+            "hysteresis_px": raw.get("hysteresis_px"),
+            "min_displacement_px": raw.get("min_displacement_px"),
+            "enable_simulated_fallback": bool(
+                raw.get("enable_simulated_fallback", cam_legacy.get("enable_simulated_fallback", True))
+            ),
+        })
+    return normalized
+
+
+def load_settings(strict_env=False):
+    """Load configuration from config/settings.yaml with safe defaults and ${ENV_VAR} expansion."""
     defaults = {
         "system": {"deployment_mode": "PRODUCTION"},
+        "runtime": {"multi_camera_enabled": True, "waitress_threads": 24},
+        "inference": {
+            "device": "auto",
+            "half_precision": True,
+            "imgsz": 480,
+            "conf": 0.35,
+            "iou": 0.50,
+            "target_fps_per_camera": 15,
+            "backend": "pytorch",
+        },
         "camera": {"primary_index": 0, "fallback_index": 1, "frame_width": 1040, "frame_height": 560},
         "security": {"capacity_limit": 50},
         "attendance": {"late_threshold": "09:00:00"},
@@ -81,6 +223,9 @@ def load_settings():
                         defaults[k] = v
         except Exception:
             pass
+
+    if strict_env:
+        defaults["cameras"] = validate_camera_configs(defaults, strict=True)
     return defaults
 
 
@@ -140,10 +285,11 @@ def _translate_sql_for_postgres(sql):
         flags=re.IGNORECASE,
     )
     pg_sql = re.sub(r"\bDATETIME\b", "TIMESTAMP", pg_sql, flags=re.IGNORECASE)
+    pg_sql = re.sub(r"\bBLOB\b", "BYTEA", pg_sql, flags=re.IGNORECASE)
     pg_sql = _replace_qmarks_with_percent_s(pg_sql)
 
     wants_id = False
-    if upper.startswith("INSERT INTO ") and "RETURNING " not in upper and "ON CONFLICT" not in upper:
+    if upper.startswith("INSERT INTO ") and "RETURNING " not in upper:
         tbl_match = re.match(r"INSERT\s+INTO\s+([a-zA-Z0-9_]+)", stripped, flags=re.IGNORECASE)
         if tbl_match and tbl_match.group(1).lower() in {
             "attendance",
@@ -152,6 +298,7 @@ def _translate_sql_for_postgres(sql):
             "security_alerts",
             "audit_logs",
             "app_users",
+            "face_embeddings",
         }:
             pg_sql = pg_sql.rstrip().rstrip(";") + " RETURNING id"
             wants_id = True
@@ -182,7 +329,7 @@ class PostgresCursorWrapper:
         if row is None or not self._cur.description:
             return row
         cols = [d[0] for d in self._cur.description]
-        return HybridRow(list(zip(cols, row)))
+        return HybridRow(list(zip(cols, row, strict=False)))
 
     def fetchone(self):
         return self._wrap_row(self._cur.fetchone())
@@ -192,7 +339,7 @@ class PostgresCursorWrapper:
         if not rows or not self._cur.description:
             return rows
         cols = [d[0] for d in self._cur.description]
-        return [HybridRow(list(zip(cols, r))) for r in rows]
+        return [HybridRow(list(zip(cols, r, strict=False))) for r in rows]
 
     @property
     def rowcount(self):
@@ -306,7 +453,9 @@ class DatabaseManager:
                 employee_id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 department TEXT,
-                position TEXT
+                position TEXT,
+                is_active INTEGER DEFAULT 1,
+                deleted_at TEXT
             )
             """)
 
@@ -316,7 +465,9 @@ class DatabaseManager:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 employee_id TEXT NOT NULL,
                 date TEXT NOT NULL,
-                time TEXT NOT NULL
+                time TEXT NOT NULL,
+                camera_id TEXT,
+                site_id TEXT NOT NULL DEFAULT 'local'
             )
             """)
 
@@ -333,21 +484,39 @@ class DatabaseManager:
                 date TEXT NOT NULL,
                 time TEXT NOT NULL,
                 current_occupancy INTEGER NOT NULL,
-                confidence REAL DEFAULT 0.0
+                confidence REAL DEFAULT 0.0,
+                edge_site_id TEXT,
+                edge_row_id INTEGER
             )
             """)
 
-            # 4. Occupancy Daily Summary table
+            # 4. Occupancy Daily Summary table (one row per date + site; global view is aggregated on read)
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS occupancy_daily_summary (
-                date TEXT PRIMARY KEY,
+                date TEXT NOT NULL,
+                site_id TEXT NOT NULL DEFAULT 'local',
                 total_entries INTEGER DEFAULT 0,
                 total_exits INTEGER DEFAULT 0,
                 peak_occupancy INTEGER DEFAULT 0,
                 current_occupancy INTEGER DEFAULT 0,
                 known_inside INTEGER DEFAULT 0,
                 unknown_inside INTEGER DEFAULT 0,
-                last_updated DATETIME DEFAULT CURRENT_TIMESTAMP
+                last_updated DATETIME DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (date, site_id)
+            )
+            """)
+
+            # 4b. Occupancy checkpoint table (restart continuity for identity-based occupancy)
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS occupancy_checkpoint (
+                site_id TEXT NOT NULL,
+                date TEXT NOT NULL,
+                known_inside TEXT NOT NULL,
+                seeded_known INTEGER NOT NULL DEFAULT 0,
+                unknown_inside INTEGER NOT NULL DEFAULT 0,
+                last_event_id INTEGER,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (site_id, date)
             )
             """)
 
@@ -379,7 +548,9 @@ class DatabaseManager:
                 acknowledged_at TEXT,
                 date TEXT NOT NULL,
                 time TEXT NOT NULL,
-                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                edge_site_id TEXT,
+                edge_row_id INTEGER
             )
             """)
 
@@ -400,6 +571,20 @@ class DatabaseManager:
             )
             """)
 
+            # 8. Face Embeddings table (staged SFace / ArcFace recognition)
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS face_embeddings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                employee_id TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                embedding BLOB NOT NULL,
+                quality_score REAL,
+                source_file TEXT,
+                created_at TEXT NOT NULL
+            )
+            """)
+
             # Indexes for high performance queries
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_occ_events_date ON occupancy_events(date)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_occ_events_type ON occupancy_events(event_type)")
@@ -411,28 +596,167 @@ class DatabaseManager:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_security_alerts_status ON security_alerts(status)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_date ON audit_logs(date)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_face_emb_emp ON face_embeddings(employee_id, model_name)")
 
             conn.commit()
 
-    def get_employee(self, employee_id):
+        self._ensure_schema_migrations()
+
+    def _ensure_schema_migrations(self):
+        """Safely add newly introduced columns and unique indexes on existing databases."""
+        migrations = {
+            "employees": (
+                ("is_active", "ALTER TABLE employees ADD COLUMN is_active INTEGER DEFAULT 1"),
+                ("deleted_at", "ALTER TABLE employees ADD COLUMN deleted_at TEXT"),
+            ),
+            "attendance": (
+                ("camera_id", "ALTER TABLE attendance ADD COLUMN camera_id TEXT"),
+                ("site_id", "ALTER TABLE attendance ADD COLUMN site_id TEXT NOT NULL DEFAULT 'local'"),
+            ),
+            "occupancy_events": (
+                ("edge_site_id", "ALTER TABLE occupancy_events ADD COLUMN edge_site_id TEXT"),
+                ("edge_row_id", "ALTER TABLE occupancy_events ADD COLUMN edge_row_id INTEGER"),
+                ("camera_id", "ALTER TABLE occupancy_events ADD COLUMN camera_id TEXT"),
+                ("camera_name", "ALTER TABLE occupancy_events ADD COLUMN camera_name TEXT"),
+            ),
+            "pending_snapshots": (
+                ("camera_id", "ALTER TABLE pending_snapshots ADD COLUMN camera_id TEXT"),
+                ("camera_name", "ALTER TABLE pending_snapshots ADD COLUMN camera_name TEXT"),
+            ),
+            "security_alerts": (
+                ("edge_site_id", "ALTER TABLE security_alerts ADD COLUMN edge_site_id TEXT"),
+                ("edge_row_id", "ALTER TABLE security_alerts ADD COLUMN edge_row_id INTEGER"),
+                ("camera_id", "ALTER TABLE security_alerts ADD COLUMN camera_id TEXT"),
+                ("camera_name", "ALTER TABLE security_alerts ADD COLUMN camera_name TEXT"),
+            ),
+        }
+        for table_name, cols_ddl in migrations.items():
+            existing_cols = self.get_table_columns(table_name)
+            with self.get_connection() as conn:
+                for col_name, ddl in cols_ddl:
+                    if col_name not in existing_cols:
+                        conn.execute(ddl)
+        with self.get_connection() as conn:
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_occ_events_edge ON occupancy_events(edge_site_id, edge_row_id)"
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_sec_alerts_edge ON security_alerts(edge_site_id, edge_row_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_occ_events_cam_ts ON occupancy_events(camera_id, timestamp)"
+            )
+        self._migrate_multisite_schema()
+
+    def _daily_summary_pk_columns(self):
+        """Return the primary-key column list for occupancy_daily_summary."""
+        if self.is_postgres:
+            with self.get_connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT kcu.column_name
+                    FROM information_schema.table_constraints tc
+                    JOIN information_schema.key_column_usage kcu
+                      ON tc.constraint_name = kcu.constraint_name
+                     AND tc.table_schema = kcu.table_schema
+                    WHERE tc.table_name = 'occupancy_daily_summary'
+                      AND tc.constraint_type = 'PRIMARY KEY'
+                    ORDER BY kcu.ordinal_position
+                    """
+                ).fetchall()
+            return [r[0] for r in rows]
+        with self.get_connection() as conn:
+            rows = conn.execute("PRAGMA table_info(occupancy_daily_summary)").fetchall()
+            return [r[1] for r in rows if int(r[5] or 0) > 0]
+
+    def _migrate_multisite_schema(self):
+        """Idempotently move existing databases to per-site daily summaries with a composite key."""
+        cols = self.get_table_columns("occupancy_daily_summary")
+        pk_cols = self._daily_summary_pk_columns()
+        if "site_id" in cols and set(pk_cols) == {"date", "site_id"}:
+            return
+
+        if self.is_postgres:
+            self._migrate_summary_postgres(cols, pk_cols)
+            return
+        self._migrate_summary_sqlite(cols)
+
+    def _migrate_summary_postgres(self, cols, pk_cols):
+        with self.get_connection() as conn:
+            if "site_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE occupancy_daily_summary ADD COLUMN site_id TEXT NOT NULL DEFAULT 'local'"
+                )
+            if set(pk_cols) != {"date", "site_id"}:
+                if pk_cols:
+                    conn.execute(
+                        "ALTER TABLE occupancy_daily_summary DROP CONSTRAINT IF EXISTS occupancy_daily_summary_pkey"
+                    )
+                conn.execute(
+                    "ALTER TABLE occupancy_daily_summary ADD PRIMARY KEY (date, site_id)"
+                )
+
+    def _migrate_summary_sqlite(self, cols):
+        """SQLite cannot alter a primary key; rebuild the table inside one transaction."""
+        select_cols = [c for c in (
+            "date", "site_id", "total_entries", "total_exits", "peak_occupancy",
+            "current_occupancy", "known_inside", "unknown_inside", "last_updated",
+        ) if c in cols]
+        insert_cols = list(select_cols)
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                CREATE TABLE occupancy_daily_summary_new (
+                    date TEXT NOT NULL,
+                    site_id TEXT NOT NULL DEFAULT 'local',
+                    total_entries INTEGER DEFAULT 0,
+                    total_exits INTEGER DEFAULT 0,
+                    peak_occupancy INTEGER DEFAULT 0,
+                    current_occupancy INTEGER DEFAULT 0,
+                    known_inside INTEGER DEFAULT 0,
+                    unknown_inside INTEGER DEFAULT 0,
+                    last_updated DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (date, site_id)
+                )
+                """
+            )
+            conn.execute(
+                f"""
+                INSERT INTO occupancy_daily_summary_new ({", ".join(select_cols)})
+                SELECT {", ".join(insert_cols)} FROM occupancy_daily_summary
+                """
+            )
+            conn.execute("DROP TABLE occupancy_daily_summary")
+            conn.execute(
+                "ALTER TABLE occupancy_daily_summary_new RENAME TO occupancy_daily_summary"
+            )
+
+
+    def get_employee(self, employee_id, include_inactive=False):
         """Look up employee by ID."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM employees WHERE employee_id = ?", (employee_id,))
+            if include_inactive:
+                cursor.execute("SELECT * FROM employees WHERE employee_id = ?", (employee_id,))
+            else:
+                cursor.execute(
+                    "SELECT * FROM employees WHERE employee_id = ? AND COALESCE(is_active, 1) = 1",
+                    (employee_id,),
+                )
             row = cursor.fetchone()
             if row:
                 return dict(row)
             return None
 
-    def employee_exists(self, employee_id):
+    def employee_exists(self, employee_id, include_inactive=False):
         """Return True if an employee ID already exists (case-insensitive)."""
         if not employee_id:
             return False
         with self.get_connection() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM employees WHERE LOWER(employee_id) = LOWER(?)",
-                (employee_id.strip(),)
-            ).fetchone()
+            sql = "SELECT 1 FROM employees WHERE LOWER(employee_id) = LOWER(?)"
+            if not include_inactive:
+                sql += " AND COALESCE(is_active, 1) = 1"
+            row = conn.execute(sql, (employee_id.strip(),)).fetchone()
             return row is not None
 
     def _next_employee_id_from_conn(self, conn, prefix="Emp", width=3, face_db_dir=None):
@@ -481,7 +805,9 @@ class DatabaseManager:
         norm_pos = self._normalize_text(position)
 
         with self.get_connection() as conn:
-            rows = conn.execute("SELECT * FROM employees ORDER BY employee_id ASC").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM employees WHERE COALESCE(is_active, 1) = 1 ORDER BY employee_id ASC"
+            ).fetchall()
 
         matches = []
         for row in rows:
@@ -570,7 +896,7 @@ class DatabaseManager:
             conn.execute("BEGIN IMMEDIATE")
 
             existing_rows = conn.execute(
-                "SELECT * FROM employees ORDER BY employee_id ASC"
+                "SELECT * FROM employees WHERE COALESCE(is_active, 1) = 1 ORDER BY employee_id ASC"
             ).fetchall()
             same_name_matches = []
             exact_matches = []
@@ -624,8 +950,8 @@ class DatabaseManager:
 
             conn.execute(
                 """
-                INSERT INTO employees (employee_id, name, department, position)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO employees (employee_id, name, department, position, is_active)
+                VALUES (?, ?, ?, ?, 1)
                 """,
                 (assigned_id, clean_name, clean_dept, clean_pos)
             )
@@ -641,11 +967,73 @@ class DatabaseManager:
             "face_folder": face_folder,
         }
 
-    def mark_attendance(self, employee_id, date_str=None, time_str=None):
-        """Record attendance for an employee if not already marked today."""
+    def upsert_employee(self, employee_id, name, department="", position="", is_active=1):
+        """Insert or update an employee record idempotently by employee_id (used by edge sync)."""
+        clean_id = str(employee_id or "").strip()
+        clean_name = " ".join(str(name or "").split()) or clean_id
+        clean_dept = str(department or "").strip()
+        clean_pos = str(position or "").strip()
+        if not clean_id:
+            raise ValueError("Employee ID is required.")
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO employees (employee_id, name, department, position, is_active)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(employee_id) DO UPDATE SET
+                    name = excluded.name,
+                    department = excluded.department,
+                    position = excluded.position,
+                    is_active = excluded.is_active
+                """,
+                (clean_id, clean_name, clean_dept, clean_pos, int(is_active)),
+            )
+
+    def soft_delete_employee(self, employee_id):
+        """Mark an employee inactive while preserving historical attendance/occupancy records."""
+        clean_id = (employee_id or "").strip()
+        if not clean_id:
+            return None
+        deleted_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self.get_connection() as conn:
+            existing = conn.execute(
+                "SELECT employee_id, name FROM employees WHERE LOWER(employee_id) = LOWER(?) AND COALESCE(is_active, 1) = 1",
+                (clean_id,),
+            ).fetchone()
+            if not existing:
+                return None
+            conn.execute(
+                "UPDATE employees SET is_active = 0, deleted_at = ? WHERE employee_id = ?",
+                (deleted_at, existing["employee_id"]),
+            )
+            return {"employee_id": existing["employee_id"], "name": existing["name"], "deleted_at": deleted_at}
+
+    def purge_employee(self, employee_id):
+        """Permanently remove an employee and all associated attendance/occupancy records (privacy erasure)."""
+        clean_id = (employee_id or "").strip()
+        if not clean_id:
+            return None
+        with self.get_connection() as conn:
+            existing = conn.execute(
+                "SELECT employee_id, name FROM employees WHERE LOWER(employee_id) = LOWER(?)",
+                (clean_id,),
+            ).fetchone()
+            if not existing:
+                return None
+            canonical_id = existing["employee_id"]
+            conn.execute("DELETE FROM attendance WHERE employee_id = ?", (canonical_id,))
+            conn.execute("DELETE FROM occupancy_events WHERE person_id = ?", (canonical_id,))
+            conn.execute("DELETE FROM face_embeddings WHERE employee_id = ?", (canonical_id,))
+            conn.execute("DELETE FROM employees WHERE employee_id = ?", (canonical_id,))
+            return {"employee_id": canonical_id, "name": existing["name"]}
+
+    def mark_attendance(self, employee_id, date_str=None, time_str=None, camera_id=None, site_id=None):
+        """Record attendance for an employee if not already marked today (global per employee/date)."""
         now = datetime.now()
         date_str = date_str or now.strftime("%Y-%m-%d")
         time_str = time_str or now.strftime("%H:%M:%S")
+        cam_val = str(camera_id).strip()[:80] if camera_id else None
+        site_val = str(site_id).strip()[:100] if site_id else "local"
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
@@ -659,44 +1047,80 @@ class DatabaseManager:
                 return False, existing["id"]
 
             cursor.execute(
-                "INSERT INTO attendance (employee_id, date, time) VALUES (?, ?, ?)",
-                (employee_id, date_str, time_str)
+                "INSERT INTO attendance (employee_id, date, time, camera_id, site_id) VALUES (?, ?, ?, ?, ?)",
+                (employee_id, date_str, time_str, cam_val, site_val)
             )
             conn.commit()
             return True, cursor.lastrowid
 
     def record_occupancy_event(self, track_id, person_type, person_id, person_name,
                                event_type, current_occupancy, confidence=0.0,
-                               date_str=None, time_str=None):
+                               date_str=None, time_str=None,
+                               edge_site_id=None, edge_row_id=None,
+                               camera_id=None, camera_name=None):
         """
         Record an occupancy event (ENTRY or EXIT) and update daily summary.
         Also marks attendance if an identified employee enters.
+        When edge_site_id and edge_row_id are supplied, deduplicates via ON CONFLICT DO NOTHING.
         """
         now = datetime.now()
         date_str = date_str or now.strftime("%Y-%m-%d")
         time_str = time_str or now.strftime("%H:%M:%S")
+        site_val = str(edge_site_id).strip()[:100] if edge_site_id else None
+        row_val = int(edge_row_id) if edge_row_id is not None else None
+        cam_id_val = str(camera_id).strip()[:80] if camera_id else None
+        cam_name_val = str(camera_name).strip()[:120] if camera_name else None
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
 
-            # Insert occupancy event
-            cursor.execute("""
-            INSERT INTO occupancy_events (
-                track_id, person_type, person_id, person_name,
-                event_type, date, time, current_occupancy, confidence
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                int(track_id),
-                str(person_type).upper(),
-                str(person_id),
-                str(person_name),
-                str(event_type).upper(),
-                date_str,
-                time_str,
-                int(current_occupancy),
-                float(confidence or 0.0)
-            ))
-            event_id = cursor.lastrowid
+            if site_val and row_val is not None:
+                cursor.execute("""
+                INSERT INTO occupancy_events (
+                    track_id, person_type, person_id, person_name,
+                    event_type, date, time, current_occupancy, confidence,
+                    edge_site_id, edge_row_id, camera_id, camera_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(edge_site_id, edge_row_id) DO NOTHING
+                """, (
+                    int(track_id),
+                    str(person_type).upper(),
+                    str(person_id),
+                    str(person_name),
+                    str(event_type).upper(),
+                    date_str,
+                    time_str,
+                    int(current_occupancy),
+                    float(confidence or 0.0),
+                    site_val,
+                    row_val,
+                    cam_id_val,
+                    cam_name_val,
+                ))
+                if cursor.rowcount == 0:
+                    return None
+                event_id = cursor.lastrowid
+            else:
+                cursor.execute("""
+                INSERT INTO occupancy_events (
+                    track_id, person_type, person_id, person_name,
+                    event_type, date, time, current_occupancy, confidence,
+                    camera_id, camera_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    int(track_id),
+                    str(person_type).upper(),
+                    str(person_id),
+                    str(person_name),
+                    str(event_type).upper(),
+                    date_str,
+                    time_str,
+                    int(current_occupancy),
+                    float(confidence or 0.0),
+                    cam_id_val,
+                    cam_name_val,
+                ))
+                event_id = cursor.lastrowid
 
             # If known employee entered, record attendance if not marked today
             if str(event_type).upper() == "ENTRY" and str(person_type).upper() == "KNOWN" and person_id and person_id != "UNKNOWN":
@@ -706,27 +1130,29 @@ class DatabaseManager:
                 )
                 if not cursor.fetchone():
                     cursor.execute(
-                        "INSERT INTO attendance (employee_id, date, time) VALUES (?, ?, ?)",
-                        (person_id, date_str, time_str)
+                        "INSERT INTO attendance (employee_id, date, time, camera_id, site_id) VALUES (?, ?, ?, ?, ?)",
+                        (person_id, date_str, time_str, cam_id_val, site_val or "local")
                     )
 
             conn.commit()
             return event_id
 
     def update_daily_summary(self, total_entries, total_exits, peak_occupancy,
-                             current_occupancy, known_inside, unknown_inside, date_str=None):
-        """Upsert today's cumulative occupancy summary."""
+                             current_occupancy, known_inside, unknown_inside,
+                             date_str=None, site_id="local"):
+        """Upsert one site's cumulative occupancy summary for a date."""
         now = datetime.now()
         date_str = date_str or now.strftime("%Y-%m-%d")
+        site_val = str(site_id).strip()[:100] if site_id else "local"
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
             INSERT INTO occupancy_daily_summary (
-                date, total_entries, total_exits, peak_occupancy,
+                date, site_id, total_entries, total_exits, peak_occupancy,
                 current_occupancy, known_inside, unknown_inside, last_updated
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(date) DO UPDATE SET
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(date, site_id) DO UPDATE SET
                 total_entries = excluded.total_entries,
                 total_exits = excluded.total_exits,
                 peak_occupancy = excluded.peak_occupancy,
@@ -736,6 +1162,7 @@ class DatabaseManager:
                 last_updated = excluded.last_updated
             """, (
                 date_str,
+                site_val,
                 int(total_entries),
                 int(total_exits),
                 int(peak_occupancy),
@@ -746,24 +1173,193 @@ class DatabaseManager:
             ))
             conn.commit()
 
-    def get_daily_summary(self, date_str=None):
-        """Fetch the summary for a specific date (defaults to today)."""
+    @staticmethod
+    def _empty_daily_summary(date_str):
+        return {
+            "date": date_str,
+            "site_id": "local",
+            "total_entries": 0,
+            "total_exits": 0,
+            "peak_occupancy": 0,
+            "current_occupancy": 0,
+            "known_inside": 0,
+            "unknown_inside": 0,
+        }
+
+    @staticmethod
+    def _parse_summary_timestamp(value):
+        try:
+            return datetime.strptime(str(value).split(".")[0], "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            return None
+
+    def _aggregate_summary_rows(self, rows, date_str, fresh_within_sec=None):
+        """Combine per-site rows into the legacy dict shape used by dashboards and KPIs."""
+        total_entries = sum(int(r.get("total_entries", 0) or 0) for r in rows)
+        total_exits = sum(int(r.get("total_exits", 0) or 0) for r in rows)
+        # MAX(peak) is a lower bound on the true global peak; SUM would be an upper bound.
+        peak = max((int(r.get("peak_occupancy", 0) or 0) for r in rows), default=0)
+        cutoff = None
+        if fresh_within_sec is not None:
+            cutoff = datetime.now() - timedelta(seconds=int(fresh_within_sec))
+        current = known = unknown = 0
+        last_updated = None
+        for r in rows:
+            stamp = self._parse_summary_timestamp(r.get("last_updated"))
+            if last_updated is None or (stamp and stamp > last_updated):
+                last_updated = stamp
+            if cutoff is not None and (stamp is None or stamp < cutoff):
+                continue  # stale site: its occupancy is not live
+            current += int(r.get("current_occupancy", 0) or 0)
+            known += int(r.get("known_inside", 0) or 0)
+            unknown += int(r.get("unknown_inside", 0) or 0)
+        return {
+            "date": date_str,
+            "site_id": "ALL",
+            "total_entries": total_entries,
+            "total_exits": total_exits,
+            "peak_occupancy": peak,
+            "current_occupancy": current,
+            "known_inside": known,
+            "unknown_inside": unknown,
+            "last_updated": last_updated.strftime("%Y-%m-%d %H:%M:%S") if last_updated else None,
+        }
+
+    def get_daily_summary(self, date_str=None, site_id=None, fresh_within_sec=900):
+        """
+        Fetch the summary for a date.
+
+        - ``site_id`` given: return that site's row.
+        - ``site_id`` omitted: aggregate every site for the date (single-site databases
+          are returned unchanged). Current occupancy only counts rows updated within
+          ``fresh_within_sec``; pass ``None`` to sum regardless of freshness.
+        """
         date_str = date_str or datetime.now().strftime("%Y-%m-%d")
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM occupancy_daily_summary WHERE date = ?", (date_str,))
-            row = cursor.fetchone()
-            if row:
-                return dict(row)
-            return {
-                "date": date_str,
-                "total_entries": 0,
-                "total_exits": 0,
-                "peak_occupancy": 0,
-                "current_occupancy": 0,
-                "known_inside": 0,
-                "unknown_inside": 0
-            }
+            if site_id is not None:
+                cursor.execute(
+                    "SELECT * FROM occupancy_daily_summary WHERE date = ? AND site_id = ?",
+                    (date_str, str(site_id)),
+                )
+                row = cursor.fetchone()
+                return dict(row) if row else self._empty_daily_summary(date_str)
+            cursor.execute(
+                "SELECT * FROM occupancy_daily_summary WHERE date = ? ORDER BY site_id ASC",
+                (date_str,),
+            )
+            rows = [dict(r) for r in cursor.fetchall()]
+        if not rows:
+            return self._empty_daily_summary(date_str)
+        if len(rows) == 1:
+            return rows[0]
+        return self._aggregate_summary_rows(rows, date_str, fresh_within_sec=fresh_within_sec)
+
+    def get_site_daily_summaries(self, date_str=None):
+        """Return every raw per-site summary row for a date (used by per-site views/tests)."""
+        date_str = date_str or datetime.now().strftime("%Y-%m-%d")
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM occupancy_daily_summary WHERE date = ? ORDER BY site_id ASC",
+                (date_str,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def save_occupancy_checkpoint(self, known_inside, unknown_inside=0, site_id="local",
+                                  date_str=None, last_event_id=None, seeded_known=0):
+        """Persist the identity set currently inside so a restart does not drift occupancy."""
+        now = datetime.now()
+        date_str = date_str or now.strftime("%Y-%m-%d")
+        site_val = str(site_id).strip()[:100] if site_id else "local"
+        payload = json.dumps(sorted({str(pid) for pid in (known_inside or [])}))
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO occupancy_checkpoint (
+                    site_id, date, known_inside, seeded_known, unknown_inside, last_event_id, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(site_id, date) DO UPDATE SET
+                    known_inside = excluded.known_inside,
+                    seeded_known = excluded.seeded_known,
+                    unknown_inside = excluded.unknown_inside,
+                    last_event_id = excluded.last_event_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    site_val,
+                    date_str,
+                    payload,
+                    max(0, int(seeded_known or 0)),
+                    max(0, int(unknown_inside or 0)),
+                    int(last_event_id) if last_event_id is not None else None,
+                    now.strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+            )
+
+    def get_occupancy_checkpoint(self, site_id="local", date_str=None):
+        """Load a persisted occupancy checkpoint for today, or None if it is absent/stale."""
+        date_str = date_str or datetime.now().strftime("%Y-%m-%d")
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM occupancy_checkpoint WHERE site_id = ? AND date = ?",
+                (str(site_id), date_str),
+            ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        try:
+            known = json.loads(item.get("known_inside") or "[]")
+        except (TypeError, ValueError):
+            known = []
+        item["known_inside"] = [str(pid) for pid in known if pid]
+        item["seeded_known"] = max(0, int(item.get("seeded_known", 0) or 0))
+        item["unknown_inside"] = max(0, int(item.get("unknown_inside", 0) or 0))
+        return item
+
+    def clear_occupancy_checkpoint(self, site_id="local", date_str=None):
+        """Remove the checkpoint for a site/date (used by a manual/global reset)."""
+        date_str = date_str or datetime.now().strftime("%Y-%m-%d")
+        with self.get_connection() as conn:
+            conn.execute(
+                "DELETE FROM occupancy_checkpoint WHERE site_id = ? AND date = ?",
+                (str(site_id), date_str),
+            )
+
+    def reset_today_counts(self, date_str=None, site_id=None):
+        """
+        Reset occupancy counters for a date.
+
+        ``site_id`` resets only that site; omitting it performs a global reset of every
+        site row for the date (cloud dashboard behaviour) and clears checkpoints.
+        """
+        date_str = date_str or datetime.now().strftime("%Y-%m-%d")
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if site_id is not None:
+            self.update_daily_summary(0, 0, 0, 0, 0, 0, date_str=date_str, site_id=site_id)
+            self.clear_occupancy_checkpoint(site_id, date_str=date_str)
+            return
+        with self.get_connection() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE occupancy_daily_summary
+                SET total_entries = 0, total_exits = 0, peak_occupancy = 0,
+                    current_occupancy = 0, known_inside = 0, unknown_inside = 0,
+                    last_updated = ?
+                WHERE date = ?
+                """,
+                (now_str, date_str),
+            )
+            if cursor.rowcount == 0:
+                conn.execute(
+                    """
+                    INSERT INTO occupancy_daily_summary (
+                        date, site_id, total_entries, total_exits, peak_occupancy,
+                        current_occupancy, known_inside, unknown_inside, last_updated
+                    ) VALUES (?, 'local', 0, 0, 0, 0, 0, 0, ?)
+                    """,
+                    (date_str, now_str),
+                )
+            conn.execute("DELETE FROM occupancy_checkpoint WHERE date = ?", (date_str,))
 
     def get_recent_events(self, limit=50, date_str=None):
         """Retrieve recent occupancy events."""
@@ -782,12 +1378,7 @@ class DatabaseManager:
                 """, (limit,))
             return [dict(r) for r in cursor.fetchall()]
 
-    def reset_today_counts(self, date_str=None):
-        """Reset today's occupancy counters to zero."""
-        date_str = date_str or datetime.now().strftime("%Y-%m-%d")
-        self.update_daily_summary(0, 0, 0, 0, 0, 0, date_str=date_str)
-
-    def upgrade_entry_event_identity(self, track_id, person_id, person_name, confidence=0.0, date_str=None):
+    def upgrade_entry_event_identity(self, track_id, person_id, person_name, confidence=0.0, date_str=None, camera_id=None):
         """
         Retroactively update a track's latest UNKNOWN ENTRY event to KNOWN
         and mark daily attendance for the recognized employee.
@@ -795,18 +1386,29 @@ class DatabaseManager:
         now = datetime.now()
         date_str = date_str or now.strftime("%Y-%m-%d")
         time_str = now.strftime("%H:%M:%S")
+        cam_id_val = str(camera_id).strip()[:80] if camera_id else None
         updated = False
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute(
-                """
-                SELECT id FROM occupancy_events
-                WHERE track_id = ? AND date = ? AND event_type = 'ENTRY' AND person_type = 'UNKNOWN'
-                ORDER BY id DESC LIMIT 1
-                """,
-                (int(track_id), date_str)
-            )
+            if cam_id_val:
+                cursor.execute(
+                    """
+                    SELECT id FROM occupancy_events
+                    WHERE track_id = ? AND date = ? AND camera_id = ? AND event_type = 'ENTRY' AND person_type = 'UNKNOWN'
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (int(track_id), date_str, cam_id_val)
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT id FROM occupancy_events
+                    WHERE track_id = ? AND date = ? AND event_type = 'ENTRY' AND person_type = 'UNKNOWN'
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (int(track_id), date_str)
+                )
             row = cursor.fetchone()
             if row:
                 cursor.execute(
@@ -829,8 +1431,8 @@ class DatabaseManager:
                 )
                 if not cursor.fetchone():
                     cursor.execute(
-                        "INSERT INTO attendance (employee_id, date, time) VALUES (?, ?, ?)",
-                        (str(person_id), date_str, time_str)
+                        "INSERT INTO attendance (employee_id, date, time, camera_id, site_id) VALUES (?, ?, ?, ?, ?)",
+                        (str(person_id), date_str, time_str, cam_id_val, "local")
                     )
 
         return updated
@@ -838,10 +1440,14 @@ class DatabaseManager:
     # -------------------------------------------------------------------------
     # PHASE 2: ATTENDANCE ANALYTICS & REPORTING QUERIES
     # -------------------------------------------------------------------------
-    def get_all_employees(self):
-        """Retrieve list of all registered employees ordered by employee_id."""
+    def get_all_employees(self, include_inactive=False):
+        """Retrieve list of registered employees ordered by employee_id."""
         with self.get_connection() as conn:
-            rows = conn.execute("SELECT * FROM employees ORDER BY employee_id ASC").fetchall()
+            sql = "SELECT * FROM employees"
+            if not include_inactive:
+                sql += " WHERE COALESCE(is_active, 1) = 1"
+            sql += " ORDER BY employee_id ASC"
+            rows = conn.execute(sql).fetchall()
             return [dict(r) for r in rows]
 
     @staticmethod
@@ -879,12 +1485,18 @@ class DatabaseManager:
         if status_norm != "ABSENT":
             sql = """
             SELECT a.id, a.employee_id, a.date, a.time,
+                   COALESCE(a.site_id, 'local') AS site_id,
+                   a.camera_id,
                    COALESCE(e.name, a.employee_id) AS name,
                    COALESCE(e.department, '') AS department,
                    COALESCE(e.position, '') AS position
             FROM attendance a
             LEFT JOIN employees e ON a.employee_id = e.employee_id
             WHERE 1=1
+              AND a.id = (
+                  SELECT MIN(a2.id) FROM attendance a2
+                  WHERE a2.employee_id = a.employee_id AND a2.date = a.date
+              )
             """
             params = []
             if target_date:
@@ -946,7 +1558,8 @@ class DatabaseManager:
                 """
                 SELECT e.*
                 FROM employees e
-                WHERE e.employee_id NOT IN (
+                WHERE COALESCE(e.is_active, 1) = 1
+                  AND e.employee_id NOT IN (
                     SELECT DISTINCT employee_id FROM attendance WHERE date = ?
                 )
                 ORDER BY e.employee_id ASC
@@ -1000,7 +1613,7 @@ class DatabaseManager:
     # -------------------------------------------------------------------------
     # PHASE 2: PENDING SNAPSHOTS & SECURITY ALERTS
     # -------------------------------------------------------------------------
-    def record_pending_snapshot(self, track_id, snapshot_path, date_str=None, time_str=None):
+    def record_pending_snapshot(self, track_id, snapshot_path, date_str=None, time_str=None, camera_id=None, camera_name=None):
         """Record an unverified person snapshot in the pending queue."""
         snap_str = str(snapshot_path).strip()
         if ".." in snap_str:
@@ -1009,14 +1622,16 @@ class DatabaseManager:
         now = datetime.now()
         date_str = date_str or now.strftime("%Y-%m-%d")
         time_str = time_str or now.strftime("%H:%M:%S")
+        cam_id_val = str(camera_id).strip()[:80] if camera_id else None
+        cam_name_val = str(camera_name).strip()[:120] if camera_name else None
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """
-                INSERT INTO pending_snapshots (track_id, snapshot_path, status, date, time)
-                VALUES (?, ?, 'PENDING', ?, ?)
+                INSERT INTO pending_snapshots (track_id, snapshot_path, status, date, time, camera_id, camera_name)
+                VALUES (?, ?, 'PENDING', ?, ?, ?, ?)
                 """,
-                (int(track_id), snap_str, date_str, time_str),
+                (int(track_id), snap_str, date_str, time_str, cam_id_val, cam_name_val),
             )
             return cursor.lastrowid
 
@@ -1050,8 +1665,12 @@ class DatabaseManager:
         snapshot_path=None,
         date_str=None,
         time_str=None,
+        edge_site_id=None,
+        edge_row_id=None,
+        camera_id=None,
+        camera_name=None,
     ):
-        """Record a security alert or capacity/unknown-visitor incident."""
+        """Record a security alert or capacity/unknown-visitor incident (idempotent for edge sync)."""
         snap_str = str(snapshot_path).strip() if snapshot_path else None
         if snap_str and ".." in snap_str:
             raise ValueError("Unsafe snapshot path in alert.")
@@ -1059,15 +1678,48 @@ class DatabaseManager:
         now = datetime.now()
         date_str = date_str or now.strftime("%Y-%m-%d")
         time_str = time_str or now.strftime("%H:%M:%S")
+        site_val = str(edge_site_id).strip()[:100] if edge_site_id else None
+        row_val = int(edge_row_id) if edge_row_id is not None else None
+        cam_id_val = str(camera_id).strip()[:80] if camera_id else None
+        cam_name_val = str(camera_name).strip()[:120] if camera_name else None
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            if site_val and row_val is not None:
+                cursor.execute(
+                    """
+                    INSERT INTO security_alerts (
+                        alert_type, severity, message, track_id, details,
+                        snapshot_path, status, date, time, edge_site_id, edge_row_id,
+                        camera_id, camera_name
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(edge_site_id, edge_row_id) DO NOTHING
+                    """,
+                    (
+                        str(alert_type).upper(),
+                        str(severity).upper(),
+                        str(message).strip()[:200],
+                        int(track_id) if track_id is not None else None,
+                        str(details or "").strip()[:500],
+                        snap_str,
+                        date_str,
+                        time_str,
+                        site_val,
+                        row_val,
+                        cam_id_val,
+                        cam_name_val,
+                    ),
+                )
+                if cursor.rowcount == 0:
+                    return None
+                return cursor.lastrowid
+
             cursor.execute(
                 """
                 INSERT INTO security_alerts (
                     alert_type, severity, message, track_id, details,
-                    snapshot_path, status, date, time
-                ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+                    snapshot_path, status, date, time, camera_id, camera_name
+                ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?)
                 """,
                 (
                     str(alert_type).upper(),
@@ -1078,6 +1730,8 @@ class DatabaseManager:
                     snap_str,
                     date_str,
                     time_str,
+                    cam_id_val,
+                    cam_name_val,
                 ),
             )
             return cursor.lastrowid
@@ -1102,6 +1756,15 @@ class DatabaseManager:
             rows = conn.execute(query, params).fetchall()
             return [dict(r) for r in rows]
 
+    def get_security_alert(self, alert_id):
+        """Retrieve a single security alert by ID."""
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM security_alerts WHERE id = ?",
+                (int(alert_id),),
+            ).fetchone()
+            return dict(row) if row else None
+
     def acknowledge_security_alert(self, alert_id, acknowledged_by="Security Admin", new_status="ACKNOWLEDGED"):
         """Acknowledge or update the status of a security alert."""
         ack_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1115,6 +1778,74 @@ class DatabaseManager:
                 (str(new_status).upper(), str(acknowledged_by).strip(), ack_time, int(alert_id)),
             )
             return cursor.rowcount > 0
+
+    def mark_alert_and_snapshot_assigned(
+        self,
+        alert_id=None,
+        snapshot_id=None,
+        snapshot_path=None,
+        acknowledged_by="Security Admin",
+        assignment_note="",
+    ):
+        """Mark originating alert(s) as ACKNOWLEDGED and matching pending snapshot(s) as ENROLLED."""
+        ack_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        actor = str(acknowledged_by or "Security Admin").strip()
+        note = str(assignment_note or "").strip()[:300]
+        snap_str = str(snapshot_path).strip() if snapshot_path else None
+
+        with self.get_connection() as conn:
+            if snapshot_id is not None:
+                conn.execute(
+                    "UPDATE pending_snapshots SET status = 'ENROLLED' WHERE id = ?",
+                    (int(snapshot_id),),
+                )
+            elif snap_str:
+                conn.execute(
+                    "UPDATE pending_snapshots SET status = 'ENROLLED' WHERE snapshot_path = ? AND status = 'PENDING'",
+                    (snap_str,),
+                )
+
+            target_alert_ids = []
+            if alert_id is not None:
+                target_alert_ids.append(int(alert_id))
+            elif snap_str:
+                rows = conn.execute(
+                    "SELECT id FROM security_alerts WHERE snapshot_path = ? AND status = 'ACTIVE'",
+                    (snap_str,),
+                ).fetchall()
+                target_alert_ids.extend(int(r["id"]) for r in rows)
+
+            updated = 0
+            for aid in target_alert_ids:
+                row = conn.execute("SELECT details FROM security_alerts WHERE id = ?", (aid,)).fetchone()
+                if not row:
+                    continue
+                existing_details = (row["details"] or "").strip()
+                if note:
+                    merged_details = f"{existing_details} | {note}".strip(" |") if existing_details else note
+                else:
+                    merged_details = existing_details
+                cur = conn.execute(
+                    """
+                    UPDATE security_alerts
+                    SET status = 'ACKNOWLEDGED', acknowledged_by = ?, acknowledged_at = ?, details = ?
+                    WHERE id = ?
+                    """,
+                    (actor, ack_time, merged_details[:500], aid),
+                )
+                updated += cur.rowcount
+
+            if snap_str and alert_id is not None:
+                # Also resolve sibling ACTIVE alerts pointing at the same snapshot file
+                conn.execute(
+                    """
+                    UPDATE security_alerts
+                    SET status = 'ACKNOWLEDGED', acknowledged_by = ?, acknowledged_at = ?
+                    WHERE snapshot_path = ? AND id != ? AND status = 'ACTIVE'
+                    """,
+                    (actor, ack_time, snap_str, int(alert_id)),
+                )
+            return updated > 0
 
     def dismiss_security_alert(self, alert_id, acknowledged_by="Security Admin", new_status="DISMISSED"):
         """Dismiss a security alert."""
@@ -1202,7 +1933,7 @@ class DatabaseManager:
             else:
                 dept_stats[dept]["absent"] += 1
 
-        for dept, st in dept_stats.items():
+        for _dept, st in dept_stats.items():
             st["attendance_rate"] = round((st["present"] / st["total"]) * 100.0, 2) if st["total"] > 0 else 0.0
 
         return {
@@ -1223,6 +1954,55 @@ class DatabaseManager:
             "pending_snapshots": pending_snaps,
             "department_stats": dept_stats,
         }
+
+    # -------------------------------------------------------------------------
+    # FACE EMBEDDINGS GALLERY STORAGE (STAGED RECOGNITION)
+    # -------------------------------------------------------------------------
+    def save_face_embedding(self, employee_id, model_name, model_version, embedding_bytes, quality_score=1.0, source_file=""):
+        created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self.get_connection() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO face_embeddings (
+                    employee_id, model_name, model_version, embedding, quality_score, source_file, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(employee_id),
+                    str(model_name),
+                    str(model_version),
+                    bytes(embedding_bytes),
+                    float(quality_score or 0.0),
+                    str(source_file or ""),
+                    created_at,
+                ),
+            )
+            return cursor.lastrowid
+
+    def get_face_embeddings(self, model_name=None, employee_id=None):
+        sql = "SELECT * FROM face_embeddings WHERE 1=1"
+        params = []
+        if model_name:
+            sql += " AND model_name = ?"
+            params.append(str(model_name))
+        if employee_id:
+            sql += " AND employee_id = ?"
+            params.append(str(employee_id))
+        sql += " ORDER BY id ASC"
+        with self.get_connection() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def clear_face_embeddings(self, model_name=None, employee_id=None):
+        sql = "DELETE FROM face_embeddings WHERE 1=1"
+        params = []
+        if model_name:
+            sql += " AND model_name = ?"
+            params.append(str(model_name))
+        if employee_id:
+            sql += " AND employee_id = ?"
+            params.append(str(employee_id))
+        with self.get_connection() as conn:
+            conn.execute(sql, params)
 
     # -------------------------------------------------------------------------
     # PRODUCTION HARDENING: AUDIT LOGGING & SYSTEM TABLE METRICS

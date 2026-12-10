@@ -45,10 +45,8 @@ New-NetFirewallRule -DisplayName "AI Human Recognition System (TCP 5000)" -Direc
 | **Android Phone** | Chrome Mobile (same Wi-Fi) | `http://<LAN_IP>:5000` |
 | **Tablet (Android / iPad)** | Chrome / Safari (same Wi-Fi) | `http://<LAN_IP>:5000` |
 
-### Login Credentials
-- **Administrator**: `sysadmin` / `VisionGuard#2026`
-- **Security Officer**: `sec_officer` / `SecOfficer#2026`
-- **Viewer**: `viewer_user` / `ViewerPass#2026`
+### Login Provisioning
+- No hardcoded default credentials exist. On first launch, visit `http://127.0.0.1:5000/setup` to create the initial **Administrator** account, or run `python scripts/seed_demo.py` to generate one-time demo accounts with random passwords.
 
 ---
 

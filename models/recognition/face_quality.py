@@ -12,7 +12,6 @@ Validates uploaded face images before enrollment into the biometric dataset:
 import cv2
 import numpy as np
 
-
 _DEFAULT_CASCADE = None
 _ALT2_CASCADE = None
 

@@ -10,6 +10,16 @@
   const THEME_STORAGE_KEY = "ahr_ui_theme";
   const SIDEBAR_STORAGE_KEY = "ahr_sidebar_collapsed";
 
+  function getCsrfToken() {
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    return meta ? meta.getAttribute("content") || "" : "";
+  }
+
+  function isCloudDashboardOnly() {
+    const meta = document.querySelector('meta[name="cloud-dashboard-only"]');
+    return meta ? meta.getAttribute("content") === "1" : false;
+  }
+
   /* ------------------------------------------------------------------------
      1. Theme Management (Light / Dark Mode)
      ------------------------------------------------------------------------ */
@@ -264,6 +274,11 @@
         });
       }
 
+      const emptyResetBtn = tbody.querySelector("[data-empty-reset]");
+      if (emptyResetBtn && resetBtn) {
+        emptyResetBtn.addEventListener("click", () => resetBtn.click());
+      }
+
       applyFilters();
     });
   }
@@ -435,15 +450,45 @@
 
     const deleteModalEl = document.getElementById("deleteEmployeeModal");
     if (deleteModalEl) {
+      let currentDeleteUrl = "";
+      let currentPurgeUrl = "";
+
+      const form = document.getElementById("deleteEmployeeForm");
+      const permCheck = document.getElementById("deletePermanentCheck");
+      const modeHelp = document.getElementById("deleteModeHelp");
+      const confirmBtn = document.getElementById("deleteConfirmBtn");
+
+      const syncDeleteMode = () => {
+        const isPurge = Boolean(permCheck && permCheck.checked && currentPurgeUrl);
+        if (form) {
+          form.action = isPurge ? currentPurgeUrl : currentDeleteUrl || form.action;
+        }
+        if (modeHelp) {
+          modeHelp.textContent = isPurge
+            ? "Warning: Permanently deletes employee profile, attendance logs, and saved face photos."
+            : "By default, archiving keeps historical attendance records intact.";
+        }
+        if (confirmBtn) {
+          confirmBtn.innerHTML = isPurge
+            ? '<i class="fa-solid fa-trash-can me-1"></i>Permanently Purge'
+            : '<i class="fa-solid fa-box-archive me-1"></i>Archive Employee';
+        }
+      };
+
+      if (permCheck) {
+        permCheck.addEventListener("change", syncDeleteMode);
+      }
+
       deleteModalEl.addEventListener("show.bs.modal", (event) => {
         const trigger = event.relatedTarget;
         if (!trigger) return;
         const empId = trigger.getAttribute("data-emp-id") || "";
         const empName = trigger.getAttribute("data-emp-name") || "";
-        const deleteUrl = trigger.getAttribute("data-delete-url") || "";
+        currentDeleteUrl = trigger.getAttribute("data-delete-url") || "";
+        currentPurgeUrl = trigger.getAttribute("data-purge-url") || "";
 
-        const form = document.getElementById("deleteEmployeeForm");
-        if (form && deleteUrl) form.action = deleteUrl;
+        if (permCheck) permCheck.checked = false;
+        syncDeleteMode();
 
         const idInput = document.getElementById("deleteEmpId");
         const label = document.getElementById("deleteEmpLabel");
@@ -454,26 +499,135 @@
 
     const uploadModalEl = document.getElementById("uploadFaceModal");
     if (uploadModalEl) {
+      const form = document.getElementById("uploadFaceForm");
+      const defaultUploadAction = form
+        ? form.getAttribute("data-default-action") || form.getAttribute("action") || ""
+        : "";
+      const targetSelect = document.getElementById("uploadEmpSelect");
+      const badge = document.getElementById("uploadTargetEmployeeBadge");
+
+      const syncUploadBadgeFromSelect = () => {
+        if (!badge || !targetSelect) return;
+        const selectedOption = targetSelect.options[targetSelect.selectedIndex];
+        badge.textContent =
+          targetSelect.value && selectedOption ? selectedOption.textContent.trim() : "Select Employee";
+      };
+
+      if (targetSelect) {
+        targetSelect.addEventListener("change", () => {
+          // Changing target manually must post to the default route reading form[name=employee_id]
+          if (form && defaultUploadAction) {
+            form.action = defaultUploadAction;
+          }
+          syncUploadBadgeFromSelect();
+        });
+      }
+
       uploadModalEl.addEventListener("show.bs.modal", (event) => {
         const trigger = event.relatedTarget;
-        if (!trigger) return;
-        const empId = trigger.getAttribute("data-emp-id") || "";
-        const empName = trigger.getAttribute("data-emp-name") || "";
-        const uploadUrl = trigger.getAttribute("data-upload-url") || "";
+        const empId = trigger ? trigger.getAttribute("data-emp-id") || "" : "";
+        const empName = trigger ? trigger.getAttribute("data-emp-name") || "" : "";
+        const uploadUrl = trigger ? trigger.getAttribute("data-upload-url") || "" : "";
 
-        const form = document.getElementById("uploadFaceForm");
-        if (form && uploadUrl) form.action = uploadUrl;
-
-        const targetSelect = document.getElementById("uploadEmpSelect");
-        if (targetSelect && empId) {
+        if (form) {
+          form.action = uploadUrl || defaultUploadAction;
+        }
+        if (targetSelect) {
           targetSelect.value = empId;
         }
-        const badge = document.getElementById("uploadTargetEmployeeBadge");
         if (badge) {
           badge.textContent = empId ? `${empName} (${empId})` : "Select Employee";
         }
       });
+
+      uploadModalEl.addEventListener("hidden.bs.modal", () => {
+        const zone = uploadModalEl.querySelector("[data-face-dropzone]");
+        if (zone) zone.dispatchEvent(new CustomEvent("dropzone:reset"));
+      });
+
+      if (form) {
+        form.addEventListener("submit", (ev) => {
+          const input = document.getElementById("uploadFaceInput");
+          if (input && (!input.files || input.files.length === 0)) {
+            ev.preventDefault();
+            showToast("Please select at least one face photo before uploading.", "warning");
+            const zone = uploadModalEl.querySelector("[data-face-dropzone]");
+            if (zone) zone.focus();
+          }
+        });
+      }
     }
+
+    const photoModalEl = document.getElementById("employeePhotoModal");
+    if (photoModalEl) {
+      let currentPhotoEmp = null;
+      photoModalEl.addEventListener("show.bs.modal", (event) => {
+        const trigger = event.relatedTarget;
+        if (!trigger) return;
+        const photoUrl = trigger.getAttribute("data-photo-url") || "";
+        const empId = trigger.getAttribute("data-emp-id") || "";
+        const empName = trigger.getAttribute("data-emp-name") || "";
+        const empDept = trigger.getAttribute("data-emp-dept") || "Unassigned";
+        const empPos = trigger.getAttribute("data-emp-pos") || "Staff";
+        const faceCnt = trigger.getAttribute("data-face-count") || "0";
+        currentPhotoEmp = { empId, empName };
+
+        const titleEl = document.getElementById("employeePhotoModalLabel");
+        const subEl = document.getElementById("photoModalSub");
+        const imgEl = document.getElementById("photoModalImg");
+        const deptEl = document.getElementById("photoModalDept");
+        const countEl = document.getElementById("photoModalCount");
+
+        if (titleEl) titleEl.textContent = empName || "Reference Photo";
+        if (subEl) subEl.textContent = `${empId} · ${empPos}`;
+        if (imgEl) {
+          imgEl.src = photoUrl;
+          imgEl.alt = empName ? `Reference photo of ${empName}` : "Reference photo";
+        }
+        if (deptEl) deptEl.textContent = empDept;
+        if (countEl) countEl.textContent = `${faceCnt} photo(s)`;
+      });
+
+      const quickUploadBtn = document.getElementById("photoModalUploadBtn");
+      if (quickUploadBtn && uploadModalEl) {
+        quickUploadBtn.addEventListener("click", () => {
+          const photoModal = bootstrap.Modal.getInstance(photoModalEl);
+          if (photoModal) photoModal.hide();
+          if (currentPhotoEmp && currentPhotoEmp.empId) {
+            const targetSelect = document.getElementById("uploadEmpSelect");
+            const badge = document.getElementById("uploadTargetEmployeeBadge");
+            const form = document.getElementById("uploadFaceForm");
+            if (form && form.getAttribute("data-default-action")) {
+              form.action = form.getAttribute("data-default-action");
+            }
+            if (targetSelect) targetSelect.value = currentPhotoEmp.empId;
+            if (badge) badge.textContent = `${currentPhotoEmp.empName} (${currentPhotoEmp.empId})`;
+          }
+          bootstrap.Modal.getOrCreateInstance(uploadModalEl).show();
+        });
+      }
+    }
+
+    document.querySelectorAll("[data-emp-quick-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const targetVal = btn.getAttribute("data-emp-quick-filter") || "ALL";
+        const sel = document.getElementById("employeeEnrolledFilter");
+        if (!sel) return;
+        sel.value = sel.value === targetVal ? "ALL" : targetVal;
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    });
+
+    document.querySelectorAll("form[data-submit-loading]").forEach((formEl) => {
+      formEl.addEventListener("submit", (ev) => {
+        if (ev.defaultPrevented) return;
+        const submitBtn = formEl.querySelector('button[type="submit"]');
+        if (!submitBtn || submitBtn.disabled) return;
+        const label = formEl.getAttribute("data-submit-loading") || "Saving…";
+        submitBtn.disabled = true;
+        submitBtn.innerHTML = `<span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span>${label}`;
+      });
+    });
 
     // Drag & Drop Face Image Previewer (supports multiple upload widgets)
     document.querySelectorAll("[data-face-dropzone]").forEach((zone) => {
@@ -538,6 +692,17 @@
       };
 
       zone.addEventListener("click", () => fileInput.click());
+      zone.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          fileInput.click();
+        }
+      });
+      zone.addEventListener("dropzone:reset", () => {
+        selectedFiles = [];
+        syncInputFiles();
+        renderPreviews();
+      });
       zone.addEventListener("dragover", (e) => {
         e.preventDefault();
         zone.classList.add("dragover");
@@ -573,7 +738,15 @@
     const snapshotBtn = document.getElementById("captureSnapshotBtn");
     const statusPill = document.getElementById("cameraFeedStatusPill");
     let localStream = null;
+    let browserAnalyzeTimer = null;
     let feedPaused = false;
+
+    const stopBrowserAnalyzer = () => {
+      if (browserAnalyzeTimer) {
+        clearInterval(browserAnalyzeTimer);
+        browserAnalyzeTimer = null;
+      }
+    };
 
     const setStatusPill = (online, text) => {
       if (!statusPill) return;
@@ -630,6 +803,7 @@
     if (browserCamBtn && webcamVideo) {
       browserCamBtn.addEventListener("click", async () => {
         if (localStream) {
+          stopBrowserAnalyzer();
           localStream.getTracks().forEach((t) => t.stop());
           localStream = null;
           webcamVideo.classList.add("d-none");
@@ -649,8 +823,47 @@
           if (streamImg) streamImg.classList.add("d-none");
           if (camPlaceholder) camPlaceholder.classList.add("d-none");
           browserCamBtn.innerHTML = '<i class="fa-solid fa-stop me-1"></i>Stop Cam';
-          setStatusPill(true, "Local Browser Webcam Active");
-          showToast("Local browser camera connected.", "success");
+          if (isCloudDashboardOnly()) {
+            setStatusPill(true, "Browser Cam (Preview Only)");
+            showToast("Browser camera active (preview only in Cloud Dashboard mode).", "info");
+          } else {
+            setStatusPill(true, "Browser Cam + AI Analysis");
+            showToast("Local browser camera connected with live AI frame analysis.", "success");
+            const sendCanvas = document.createElement("canvas");
+            let busy = false;
+            browserAnalyzeTimer = setInterval(async () => {
+              if (busy || !localStream || webcamVideo.readyState < 2) return;
+              busy = true;
+              try {
+                sendCanvas.width = webcamVideo.videoWidth || 640;
+                sendCanvas.height = webcamVideo.videoHeight || 480;
+                sendCanvas.getContext("2d").drawImage(webcamVideo, 0, 0, sendCanvas.width, sendCanvas.height);
+                const blob = await new Promise((res) => sendCanvas.toBlob(res, "image/jpeg", 0.8));
+                if (blob) {
+                  const fd = new FormData();
+                  fd.append("frame", blob, "browser_frame.jpg");
+                  const resp = await fetch("/api/recognition/analyze-frame", {
+                    method: "POST",
+                    headers: { "X-CSRFToken": getCsrfToken() },
+                    body: fd,
+                  });
+                  if (resp.ok) {
+                    const data = await resp.json();
+                    if (data.latest_detection && data.latest_detection.employee_id) {
+                      const nameEl = document.getElementById("detectedPersonName");
+                      const idEl = document.getElementById("detectedPersonId");
+                      if (nameEl) nameEl.textContent = data.latest_detection.name || data.latest_detection.employee_id;
+                      if (idEl) idEl.textContent = data.latest_detection.employee_id;
+                    }
+                  }
+                }
+              } catch (_) {
+                /* ignore transient frame errors */
+              } finally {
+                busy = false;
+              }
+            }, 550);
+          }
         } catch (err) {
           showToast("Unable to access webcam: " + err.message, "danger");
         }
@@ -762,38 +975,138 @@
       });
     }
 
+    const applyRowAlertStatus = (row, action, newStatus) => {
+      if (!row) return;
+      row.setAttribute("data-status", newStatus);
+      const statusCell = row.querySelector("[data-alert-status-badge]");
+      if (statusCell) {
+        statusCell.className =
+          action === "acknowledge"
+            ? "badge rounded-pill badge-soft-success"
+            : "badge rounded-pill badge-soft-secondary";
+        statusCell.textContent = newStatus;
+      }
+      row
+        .querySelectorAll('[data-alert-action], [data-bs-target="#enrollSnapshotModal"]')
+        .forEach((b) => {
+          b.disabled = true;
+        });
+      showToast(`Alert marked as ${newStatus}.`, action === "acknowledge" ? "success" : "secondary");
+    };
+
+    const postAlertStateChange = async (url, row, action) => {
+      if (url && !url.startsWith("#")) {
+        try {
+          const resp = await fetch(url, {
+            method: "POST",
+            headers: {
+              "X-Requested-With": "XMLHttpRequest",
+              "X-CSRFToken": getCsrfToken(),
+            },
+          });
+          if (!resp.ok) throw new Error("Request failed");
+        } catch (err) {
+          showToast("Failed to update alert on server.", "danger");
+          return false;
+        }
+      }
+      const newStatus = action === "acknowledge" ? "ACKNOWLEDGED" : "DISMISSED";
+      applyRowAlertStatus(row, action, newStatus);
+      return true;
+    };
+
+    const enrollSnapModal = document.getElementById("enrollSnapshotModal");
+    if (enrollSnapModal) {
+      const form = document.getElementById("enrollSnapshotForm");
+      const img = document.getElementById("enrollSnapshotPreview");
+      const missingBox = document.getElementById("enrollSnapshotMissing");
+      const titleEl = document.getElementById("enrollSnapshotModalTitle");
+      const metaEl = document.getElementById("enrollSnapshotMeta");
+      const modeInput = document.getElementById("enrollAssignModeInput");
+      const modeExisting = document.getElementById("enrollModeExisting");
+      const modeNew = document.getElementById("enrollModeNew");
+      const existingWrap = document.getElementById("enrollExistingFields");
+      const newWrap = document.getElementById("enrollNewFields");
+      const existingSel = document.getElementById("enrollExistingEmpSelect");
+      const snapNameInput = document.getElementById("enrollSnapName");
+      const ackOnlyBtn = document.getElementById("enrollAcknowledgeOnlyBtn");
+
+      let activeAlertRow = null;
+      let currentAckUrl = "";
+
+      const syncAssignMode = (mode) => {
+        const chosen = mode === "existing" && modeExisting && !modeExisting.disabled ? "existing" : "new";
+        if (modeInput) modeInput.value = chosen;
+        if (existingWrap) existingWrap.classList.toggle("d-none", chosen !== "existing");
+        if (newWrap) newWrap.classList.toggle("d-none", chosen !== "new");
+        if (existingSel) existingSel.required = chosen === "existing";
+        if (snapNameInput) snapNameInput.required = chosen === "new";
+      };
+
+      [modeExisting, modeNew].forEach((radio) => {
+        if (!radio) return;
+        radio.addEventListener("change", () => {
+          if (radio.checked) syncAssignMode(radio.value);
+        });
+      });
+
+      enrollSnapModal.addEventListener("show.bs.modal", (event) => {
+        const trigger = event.relatedTarget;
+        if (!trigger) return;
+        const enrollUrl = trigger.getAttribute("data-enroll-url") || "";
+        const ackUrl = trigger.getAttribute("data-acknowledge-url") || "";
+        const snapUrl = trigger.getAttribute("data-snap-url") || "";
+        const modalTitle = trigger.getAttribute("data-modal-title") || "Approve & Assign Person";
+        const modalMeta =
+          trigger.getAttribute("data-modal-meta") ||
+          "Select who this person is to approve and update recognition.";
+
+        activeAlertRow = trigger.closest("tr");
+        currentAckUrl = ackUrl;
+
+        if (form && enrollUrl) form.action = enrollUrl;
+        if (titleEl) titleEl.textContent = modalTitle;
+        if (metaEl) metaEl.textContent = modalMeta;
+
+        if (img) {
+          img.src = snapUrl;
+          img.classList.toggle("d-none", !snapUrl);
+        }
+        if (missingBox) {
+          missingBox.classList.toggle("d-none", Boolean(snapUrl));
+        }
+        if (ackOnlyBtn) {
+          ackOnlyBtn.classList.toggle("d-none", !ackUrl || ackUrl === "#");
+        }
+        if (existingSel) existingSel.value = "";
+        if (snapNameInput) snapNameInput.value = "";
+
+        const defaultMode = modeExisting && !modeExisting.disabled ? "existing" : "new";
+        if (modeExisting) modeExisting.checked = defaultMode === "existing";
+        if (modeNew) modeNew.checked = defaultMode === "new";
+        syncAssignMode(defaultMode);
+      });
+
+      if (ackOnlyBtn) {
+        ackOnlyBtn.addEventListener("click", async () => {
+          if (!currentAckUrl) return;
+          ackOnlyBtn.disabled = true;
+          const ok = await postAlertStateChange(currentAckUrl, activeAlertRow, "acknowledge");
+          ackOnlyBtn.disabled = false;
+          if (ok) {
+            const modalInst = bootstrap.Modal.getInstance(enrollSnapModal);
+            if (modalInst) modalInst.hide();
+          }
+        });
+      }
+    }
+
     document.querySelectorAll("[data-alert-action]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const action = btn.getAttribute("data-alert-action");
         const url = btn.getAttribute("data-action-url");
         const row = btn.closest("tr");
-
-        if (url && !url.startsWith("#")) {
-          try {
-            const resp = await fetch(url, {
-              method: "POST",
-              headers: { "X-Requested-With": "XMLHttpRequest" },
-            });
-            if (!resp.ok) throw new Error("Request failed");
-          } catch (err) {
-            showToast("Action queued locally; connect Flask endpoint to persist.", "info");
-          }
-        }
-
-        if (row) {
-          const newStatus = action === "acknowledge" ? "ACKNOWLEDGED" : "DISMISSED";
-          row.setAttribute("data-status", newStatus);
-          const statusCell = row.querySelector("[data-alert-status-badge]");
-          if (statusCell) {
-            statusCell.className =
-              action === "acknowledge"
-                ? "badge rounded-pill badge-soft-success"
-                : "badge rounded-pill badge-soft-secondary";
-            statusCell.textContent = newStatus;
-          }
-          row.querySelectorAll("[data-alert-action]").forEach((b) => (b.disabled = true));
-          showToast(`Alert marked as ${newStatus}.`, action === "acknowledge" ? "success" : "secondary");
-        }
+        await postAlertStateChange(url, row, action);
       });
     });
   }
@@ -887,6 +1200,673 @@
   }
 
   /* ------------------------------------------------------------------------
+     11. Automatic Face Capture & End-of-Capture Naming Modal
+     ------------------------------------------------------------------------ */
+  function initAutoFaceCapture() {
+    const modalEl = document.getElementById("autoCaptureModal");
+    if (!modalEl) return;
+
+    const step1El = document.getElementById("autoCaptureStep1");
+    const step2El = document.getElementById("autoCaptureStep2");
+    const sourceSel = document.getElementById("autoCaptureSourceSelect");
+    const targetSel = document.getElementById("autoCaptureTargetCount");
+    const startBtn = document.getElementById("startAutoCaptureBtn");
+    const stopBtn = document.getElementById("stopAutoCaptureBtn");
+    const serverImg = document.getElementById("autoCaptureServerPreview");
+    const browserVid = document.getElementById("autoCaptureBrowserVideo");
+    const statusBadge = document.getElementById("autoCaptureStatusBadge");
+    const counterBadge = document.getElementById("autoCaptureCounterBadge");
+    const progressBar = document.getElementById("autoCaptureProgressBar");
+    const feedbackEl = document.getElementById("autoCaptureFeedback");
+    const thumbGrid = document.getElementById("autoCaptureThumbGrid");
+    const nextStepBtn = document.getElementById("autoCaptureNextStepBtn");
+    const backBtn = document.getElementById("autoCaptureBackBtn");
+    const saveBtn = document.getElementById("autoCaptureSaveBtn");
+    const finalCountEl = document.getElementById("autoCaptureFinalCount");
+    const modeSel = document.getElementById("autoEnrollModeSelect");
+    const newWrap = document.getElementById("autoEnrollNewWrap");
+    const existingWrap = document.getElementById("autoEnrollExistingWrap");
+    const nameInput = document.getElementById("autoEnrollName");
+
+    let captureSessionId = "";
+    let captureCount = 0;
+    let captureTimer = null;
+    let browserStream = null;
+    let requestBusy = false;
+
+    const setStatus = (online, text) => {
+      if (statusBadge) {
+        statusBadge.innerHTML = `<span class="status-dot ${online ? "online" : "offline"}"></span><span>${text}</span>`;
+      }
+    };
+
+    const updateProgress = (count, target) => {
+      captureCount = count;
+      const pct = Math.min(100, Math.round((count / Math.max(1, target)) * 100));
+      if (counterBadge) counterBadge.textContent = `${count} / ${target} captured`;
+      if (progressBar) progressBar.style.width = `${pct}%`;
+      if (finalCountEl) finalCountEl.textContent = String(count);
+      if (nextStepBtn && step1El && !step1El.classList.contains("d-none")) {
+        nextStepBtn.classList.toggle("d-none", count < 1);
+      }
+    };
+
+    const stopCaptureLoop = () => {
+      if (captureTimer) {
+        clearInterval(captureTimer);
+        captureTimer = null;
+      }
+      if (startBtn) startBtn.classList.remove("d-none");
+      if (stopBtn) stopBtn.classList.add("d-none");
+    };
+
+    const stopBrowserCam = () => {
+      if (browserStream) {
+        browserStream.getTracks().forEach((t) => t.stop());
+        browserStream = null;
+      }
+      if (browserVid) {
+        browserVid.srcObject = null;
+        browserVid.classList.add("d-none");
+      }
+    };
+
+    const showStep1 = () => {
+      step1El.classList.remove("d-none");
+      step2El.classList.add("d-none");
+      backBtn.classList.add("d-none");
+      saveBtn.classList.add("d-none");
+      nextStepBtn.classList.toggle("d-none", captureCount < 1);
+    };
+
+    const showStep2 = () => {
+      stopCaptureLoop();
+      step1El.classList.add("d-none");
+      step2El.classList.remove("d-none");
+      nextStepBtn.classList.add("d-none");
+      backBtn.classList.remove("d-none");
+      saveBtn.classList.remove("d-none");
+      if (nameInput && modeSel && modeSel.value === "new") {
+        setTimeout(() => nameInput.focus(), 120);
+      }
+    };
+
+    const parseSourceMode = (rawVal) => {
+      if (!rawVal || rawVal === "server") return { kind: "server", cameraId: null };
+      if (rawVal === "browser") return { kind: "browser", cameraId: null };
+      if (rawVal.startsWith("server:")) {
+        return { kind: "server", cameraId: rawVal.slice(7) || null };
+      }
+      return { kind: "server", cameraId: null };
+    };
+
+    const setupCameraSource = async () => {
+      stopCaptureLoop();
+      stopBrowserCam();
+      const parsed = parseSourceMode(sourceSel ? sourceSel.value : "server");
+      if (parsed.kind === "browser") {
+        if (serverImg) {
+          serverImg.src = "";
+          serverImg.classList.add("d-none");
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          setStatus(false, "Browser webcam unavailable");
+          return false;
+        }
+        try {
+          browserStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+          browserVid.srcObject = browserStream;
+          browserVid.classList.remove("d-none");
+          setStatus(true, "Browser Webcam Ready");
+          return true;
+        } catch (err) {
+          setStatus(false, "Webcam error: " + err.message);
+          return false;
+        }
+      } else {
+        if (browserVid) browserVid.classList.add("d-none");
+        if (serverImg) {
+          const base = serverImg.getAttribute("data-stream-url") || "/video_feed";
+          const camParam = parsed.cameraId ? `camera=${encodeURIComponent(parsed.cameraId)}&` : "";
+          serverImg.src = `${base.split("?")[0]}?${camParam}t=${Date.now()}`;
+          serverImg.classList.remove("d-none");
+        }
+        setStatus(true, parsed.cameraId === "cam_video" ? "Imported Video Replay Ready" : "Server Camera Ready");
+        return true;
+      }
+    };
+
+    const captureSingleAttempt = async () => {
+      if (requestBusy) return;
+      requestBusy = true;
+      const parsed = parseSourceMode(sourceSel ? sourceSel.value : "server");
+      const mode = parsed.kind;
+      const target = parseInt(targetSel ? targetSel.value : "10", 10) || 10;
+
+      try {
+        const fd = new FormData();
+        fd.append("capture_session_id", captureSessionId);
+        fd.append("target_count", String(target));
+        fd.append("source", mode);
+        if (parsed.cameraId) {
+          fd.append("camera_index", parsed.cameraId);
+        }
+
+        if (mode === "browser") {
+          if (!browserStream || browserVid.readyState < 2) {
+            requestBusy = false;
+            return;
+          }
+          const c = document.createElement("canvas");
+          c.width = browserVid.videoWidth || 640;
+          c.height = browserVid.videoHeight || 480;
+          c.getContext("2d").drawImage(browserVid, 0, 0, c.width, c.height);
+          const blob = await new Promise((res) => c.toBlob(res, "image/jpeg", 0.9));
+          if (!blob) {
+            requestBusy = false;
+            return;
+          }
+          fd.append("frame", blob, "webcam_auto.jpg");
+        }
+
+        const resp = await fetch("/api/employees/auto-capture-frame", {
+          method: "POST",
+          headers: { "X-CSRFToken": getCsrfToken() },
+          body: fd,
+        });
+        const data = await resp.json();
+        if (data.capture_session_id) captureSessionId = data.capture_session_id;
+
+        if (data.accepted) {
+          updateProgress(data.count, data.target || target);
+          if (feedbackEl) feedbackEl.textContent = data.reason || `Captured ${data.count}/${target}`;
+          setStatus(true, `Auto-Capturing (${data.count}/${target})`);
+          if (data.preview_data_url && thumbGrid) {
+            const box = document.createElement("div");
+            box.className = "face-preview-item";
+            const im = document.createElement("img");
+            im.src = data.preview_data_url;
+            im.alt = `Capture ${data.count}`;
+            box.appendChild(im);
+            thumbGrid.appendChild(box);
+          }
+          if (data.completed) {
+            showToast(`Captured ${data.count} face images. Set name to finish!`, "success");
+            showStep2();
+          }
+        } else {
+          if (feedbackEl && data.reason) feedbackEl.textContent = data.reason;
+          if (data.completed) {
+            showStep2();
+          }
+        }
+      } catch (err) {
+        if (feedbackEl) feedbackEl.textContent = "Capture error: " + err.message;
+      } finally {
+        requestBusy = false;
+      }
+    };
+
+    modalEl.addEventListener("show.bs.modal", async (event) => {
+      captureSessionId = "cap_" + Date.now() + "_" + Math.random().toString(16).slice(2, 8);
+      if (thumbGrid) thumbGrid.innerHTML = "";
+
+      const trigger = event.relatedTarget;
+      const presetEmpId = trigger ? trigger.getAttribute("data-auto-emp-id") || "" : "";
+      const existingSel = document.getElementById("autoEnrollExistingSelect");
+      if (modeSel) {
+        modeSel.value = presetEmpId ? "existing" : "new";
+        modeSel.dispatchEvent(new Event("change"));
+      }
+      if (existingSel && presetEmpId) {
+        existingSel.value = presetEmpId;
+      }
+
+      updateProgress(0, parseInt(targetSel ? targetSel.value : "10", 10) || 10);
+      showStep1();
+      await setupCameraSource();
+    });
+
+    modalEl.addEventListener("hidden.bs.modal", () => {
+      stopCaptureLoop();
+      stopBrowserCam();
+      if (serverImg) serverImg.src = "";
+    });
+
+    if (sourceSel) {
+      sourceSel.addEventListener("change", setupCameraSource);
+    }
+
+    if (startBtn) {
+      startBtn.addEventListener("click", async () => {
+        if (sourceSel && sourceSel.value === "browser" && !browserStream) {
+          const ok = await setupCameraSource();
+          if (!ok) return;
+        }
+        startBtn.classList.add("d-none");
+        if (stopBtn) stopBtn.classList.remove("d-none");
+        setStatus(true, "Auto-Capturing Active...");
+        captureSingleAttempt();
+        captureTimer = setInterval(captureSingleAttempt, 480);
+      });
+    }
+
+    if (stopBtn) {
+      stopBtn.addEventListener("click", () => {
+        stopCaptureLoop();
+        setStatus(true, "Capture Paused");
+      });
+    }
+
+    if (nextStepBtn) nextStepBtn.addEventListener("click", showStep2);
+    if (backBtn) backBtn.addEventListener("click", showStep1);
+
+    if (modeSel) {
+      modeSel.addEventListener("change", () => {
+        const isExisting = modeSel.value === "existing";
+        if (newWrap) newWrap.classList.toggle("d-none", isExisting);
+        if (existingWrap) existingWrap.classList.toggle("d-none", !isExisting);
+      });
+    }
+
+    if (saveBtn) {
+      saveBtn.addEventListener("click", async () => {
+        const isExisting = modeSel && modeSel.value === "existing";
+        const existingId = isExisting ? (document.getElementById("autoEnrollExistingSelect")?.value || "") : "";
+        const fullName = (nameInput?.value || "").trim();
+        if (!isExisting && !fullName) {
+          showToast("Please enter the person's Full Name.", "warning");
+          nameInput?.focus();
+          return;
+        }
+        if (isExisting && !existingId) {
+          showToast("Please choose an existing employee.", "warning");
+          return;
+        }
+
+        saveBtn.disabled = true;
+        saveBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Saving & Training...';
+        try {
+          const resp = await fetch("/api/employees/complete-auto-capture", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-CSRFToken": getCsrfToken(),
+            },
+            body: JSON.stringify({
+              capture_session_id: captureSessionId,
+              existing_employee_id: existingId,
+              name: fullName,
+              employee_id: document.getElementById("autoEnrollId")?.value || "",
+              department: document.getElementById("autoEnrollDept")?.value || "",
+              position: document.getElementById("autoEnrollPos")?.value || "",
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok || !data.ok) {
+            showToast(data.error || "Failed to save enrollment.", "danger");
+            saveBtn.disabled = false;
+            saveBtn.innerHTML = '<i class="fa-solid fa-floppy-disk me-1"></i>Save Name &amp; Train Model';
+            return;
+          }
+          window.location.href = data.redirect || "/employees";
+        } catch (err) {
+          showToast("Enrollment failed: " + err.message, "danger");
+          saveBtn.disabled = false;
+          saveBtn.innerHTML = '<i class="fa-solid fa-floppy-disk me-1"></i>Save Name &amp; Train Model';
+        }
+      });
+    }
+  }
+
+  /* ------------------------------------------------------------------------
+     12. Multi-Camera Grid Polling & Live Telemetry
+     ------------------------------------------------------------------------ */
+  function initMultiCameraGrid() {
+    const grid = document.getElementById("multiCameraGrid");
+    const focusBox = document.getElementById("singleFocusViewport");
+    const toggleBtn = document.getElementById("toggleGridModeBtn");
+    const streamImg = document.getElementById("liveCameraStream");
+    const camSelector = document.getElementById("cameraSourceSelect");
+    if (!grid || !focusBox) return;
+
+    const showGrid = () => {
+      grid.classList.remove("d-none");
+      focusBox.classList.add("d-none");
+      if (streamImg) {
+        streamImg.setAttribute("data-paused-src", streamImg.src);
+        streamImg.removeAttribute("src");
+      }
+      if (toggleBtn) toggleBtn.innerHTML = '<i class="fa-solid fa-expand me-1"></i>Focus';
+    };
+
+    const showFocus = (camId) => {
+      grid.classList.add("d-none");
+      focusBox.classList.remove("d-none");
+      if (camSelector && camId) camSelector.value = camId;
+      if (streamImg) {
+        const base = streamImg.getAttribute("data-stream-base") || "/video_feed";
+        const targetCam = camId || (camSelector ? camSelector.value : "cam_0");
+        streamImg.src = `${base.split("?")[0]}?camera=${encodeURIComponent(targetCam)}&t=${Date.now()}`;
+      }
+      if (toggleBtn) toggleBtn.innerHTML = '<i class="fa-solid fa-table-cells-large me-1"></i>Grid';
+    };
+
+    grid.querySelectorAll(".cam-grid-tile").forEach((tile) => {
+      tile.addEventListener("click", () => {
+        showFocus(tile.getAttribute("data-cam-id"));
+      });
+    });
+
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", () => {
+        if (grid.classList.contains("d-none")) {
+          showGrid();
+        } else {
+          showFocus(camSelector ? camSelector.value : null);
+        }
+      });
+    }
+
+    // Sequential snapshot polling per tile (~350ms) so requests never pile up or pin Waitress threads
+    const snapTemplate = grid.getAttribute("data-snapshot-base") || "/api/cameras/__CAM__/snapshot.jpg";
+    grid.querySelectorAll("img.cam-grid-img").forEach((imgEl) => {
+      const camId = imgEl.getAttribute("data-cam-id");
+      if (!camId) return;
+      const pollNext = () => {
+        if (document.hidden || grid.classList.contains("d-none")) {
+          setTimeout(pollNext, 500);
+          return;
+        }
+        const url = `${snapTemplate.replace("__CAM__", encodeURIComponent(camId))}?t=${Date.now()}`;
+        const loader = new Image();
+        loader.onload = () => {
+          imgEl.src = url;
+          setTimeout(pollNext, 350);
+        };
+        loader.onerror = () => {
+          setTimeout(pollNext, 1000);
+        };
+        loader.src = url;
+      };
+      setTimeout(pollNext, 400);
+    });
+  }
+
+  function initLiveTelemetryPolling() {
+    const hasDash = Boolean(document.getElementById("kpiTotalEmp"));
+    const hasOcc = Boolean(document.getElementById("occCurrentVal"));
+    const hasGrid = Boolean(document.getElementById("multiCameraGrid"));
+    if (!hasDash && !hasOcc && !hasGrid) return;
+
+    const setText = (id, val) => {
+      const el = document.getElementById(id);
+      if (el && val !== undefined && val !== null) el.textContent = String(val);
+    };
+
+    setInterval(async () => {
+      if (document.hidden) return;
+      try {
+        const resp = await fetch("/api/live-status");
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (!data.ok || !data.kpis) return;
+        const k = data.kpis;
+        if (hasDash) {
+          setText("kpiTotalEmp", k.total_employees);
+          setText("kpiPresentToday", k.present_today);
+          setText("kpiAbsentToday", k.absent_today);
+          setText("kpiAttRate", k.attendance_rate);
+          setText("kpiUnknownFaces", k.unknown_inside);
+          setText("kpiActiveAlerts", k.active_alerts);
+          setText("kpiInsideNow", k.current_occupancy);
+          setText("kpiKnownInside", k.known_inside);
+          setText("kpiPeakToday", k.peak_occupancy);
+          setText("hudOccText", k.current_occupancy);
+          setText("hudFlowText", `Entries: ${k.total_entries} \u00b7 Exits: ${k.total_exits}`);
+        }
+        if (hasOcc) {
+          setText("occCurrentVal", k.current_occupancy);
+          setText("occEntriesVal", k.total_entries);
+          setText("occExitsVal", k.total_exits);
+          setText("occPeakVal", k.peak_occupancy);
+          setText("occKnownVal", k.known_inside);
+          setText("occUnknownVal", k.unknown_inside);
+        }
+        if (Array.isArray(data.cameras)) {
+          data.cameras.forEach((cam) => {
+            const cid = cam.id || cam.index;
+            const badge = document.querySelector(`[data-cam-badge="${cid}"]`);
+            if (badge) {
+              badge.textContent = cam.status || (cam.online ? "ONLINE" : "OFFLINE");
+              badge.className = `badge rounded-pill ${cam.online ? "bg-success" : "bg-secondary"}`;
+            }
+            const fpsEl = document.querySelector(`[data-cam-fps="${cid}"]`);
+            if (fpsEl) fpsEl.textContent = `${cam.pipeline_fps ?? 0} FPS`;
+            const msEl = document.querySelector(`[data-cam-ms="${cid}"]`);
+            if (msEl) msEl.textContent = `${cam.inference_ms ?? 0} ms`;
+          });
+        }
+      } catch (_) {
+        /* silent polling fallback */
+      }
+    }, 4000);
+  }
+
+  /* ------------------------------------------------------------------------
+     13. Video File Import & Live AI Replay
+     ------------------------------------------------------------------------ */
+  function initVideoImport() {
+    const modalEl = document.getElementById("importVideoModal");
+    const form = document.getElementById("importVideoForm");
+    const fileInput = document.getElementById("importVideoFileInput");
+    const existingSel = document.getElementById("existingVideoSelect");
+    const submitBtn = document.getElementById("importVideoSubmitBtn");
+    const stopBtn = document.getElementById("stopVideoReplayBtn");
+    const statusMsg = document.getElementById("importVideoStatusMsg");
+    const camSelector = document.getElementById("cameraSourceSelect");
+    const streamImg = document.getElementById("liveCameraStream");
+    const grid = document.getElementById("multiCameraGrid");
+    const focusBox = document.getElementById("singleFocusViewport");
+    const toggleGridBtn = document.getElementById("toggleGridModeBtn");
+
+    if (!modalEl && !stopBtn) return;
+
+    const syncCameraDropdown = (cameras, selectId) => {
+      if (!camSelector || !Array.isArray(cameras)) return;
+      camSelector.innerHTML = "";
+      cameras.forEach((cam) => {
+        const cid = cam.id || cam.index;
+        const opt = document.createElement("option");
+        opt.value = String(cid);
+        opt.textContent = cam.name || `Camera ${cid}`;
+        if (selectId && String(cid) === String(selectId)) {
+          opt.selected = true;
+        }
+        camSelector.appendChild(opt);
+      });
+    };
+
+    const focusCameraStream = (camId, streamUrl) => {
+      if (grid) grid.classList.add("d-none");
+      if (focusBox) focusBox.classList.remove("d-none");
+      if (toggleGridBtn) toggleGridBtn.innerHTML = '<i class="fa-solid fa-table-cells-large me-1"></i>Grid';
+      if (streamImg) {
+        const base = streamUrl || streamImg.getAttribute("data-stream-base") || "/video_feed";
+        const sep = base.includes("?") ? "&" : "?";
+        const targetSrc = streamUrl
+          ? `${streamUrl}${sep}t=${Date.now()}`
+          : `${base.split("?")[0]}?camera=${encodeURIComponent(camId)}&t=${Date.now()}`;
+        streamImg.src = targetSrc;
+        streamImg.classList.remove("d-none");
+      }
+      const placeholder = document.getElementById("cameraOfflinePlaceholder");
+      if (placeholder) placeholder.classList.add("d-none");
+    };
+
+    if (modalEl) {
+      modalEl.addEventListener("show.bs.modal", async () => {
+        if (statusMsg) {
+          statusMsg.classList.add("d-none");
+          statusMsg.textContent = "";
+        }
+        if (fileInput) fileInput.value = "";
+        if (existingSel) {
+          existingSel.innerHTML = '<option value="">Loading available videos...</option>';
+          try {
+            const resp = await fetch("/api/videos");
+            const data = await resp.json();
+            existingSel.innerHTML = '<option value="">-- Select a saved video in videos/ --</option>';
+            if (Array.isArray(data.videos)) {
+              data.videos.forEach((v) => {
+                const opt = document.createElement("option");
+                opt.value = v.path_rel;
+                opt.textContent = `${v.path_rel} (${v.size_mb} MB)`;
+                existingSel.appendChild(opt);
+              });
+            }
+          } catch (_) {
+            existingSel.innerHTML = '<option value="">-- No saved videos found --</option>';
+          }
+        }
+      });
+    }
+
+    if (form) {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const hasFile = fileInput && fileInput.files && fileInput.files.length > 0;
+        const hasExisting = existingSel && existingSel.value;
+        if (!hasFile && !hasExisting) {
+          showToast("Choose a video file to upload or pick an existing saved video.", "warning");
+          return;
+        }
+
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin me-1"></i>Uploading & Starting AI...';
+        }
+        if (statusMsg) {
+          statusMsg.classList.remove("d-none");
+          statusMsg.textContent = "Uploading and validating video frames...";
+        }
+
+        try {
+          const fd = new FormData(form);
+          const resp = await fetch("/api/videos/import", {
+            method: "POST",
+            headers: { "X-CSRFToken": getCsrfToken() },
+            body: fd,
+          });
+          const data = await resp.json();
+          if (!resp.ok || !data.ok) {
+            throw new Error(data.error || "Video import failed.");
+          }
+          syncCameraDropdown(data.cameras, data.camera_id || "cam_video");
+          focusCameraStream(data.camera_id || "cam_video", data.stream_url);
+          if (stopBtn) stopBtn.classList.remove("d-none");
+          if (window.bootstrap && modalEl) {
+            const inst = window.bootstrap.Modal.getInstance(modalEl);
+            if (inst) inst.hide();
+          }
+          showToast(`Video replay started: ${data.video?.filename || "cam_video"}`, "success");
+        } catch (err) {
+          if (statusMsg) {
+            statusMsg.classList.remove("d-none");
+            statusMsg.textContent = err.message;
+          }
+          showToast(err.message || "Unable to import video.", "danger");
+        } finally {
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = '<i class="fa-solid fa-play me-1"></i>Start AI Video Replay';
+          }
+        }
+      });
+    }
+
+    if (stopBtn) {
+      stopBtn.addEventListener("click", async () => {
+        stopBtn.disabled = true;
+        try {
+          const resp = await fetch("/api/videos/stop", {
+            method: "POST",
+            headers: { "X-CSRFToken": getCsrfToken() },
+          });
+          const data = await resp.json();
+          if (!resp.ok || !data.ok) {
+            throw new Error(data.error || "Failed to stop video replay.");
+          }
+          stopBtn.classList.add("d-none");
+          const firstCam = Array.isArray(data.cameras) && data.cameras.length > 0
+            ? (data.cameras[0].id || data.cameras[0].index)
+            : "cam_0";
+          syncCameraDropdown(data.cameras, firstCam);
+          focusCameraStream(firstCam, null);
+          showToast("Stopped video replay and switched back to live camera.", "info");
+        } catch (err) {
+          showToast(err.message || "Error stopping video replay.", "danger");
+        } finally {
+          stopBtn.disabled = false;
+        }
+      });
+    }
+  }
+
+  /* ------------------------------------------------------------------------
+     14. Inflow / Outflow Toggle Control
+     ------------------------------------------------------------------------ */
+  function initFlowCountingToggles() {
+    const toggles = document.querySelectorAll("[data-flow-toggle]");
+    if (!toggles.length) return;
+
+    const applyFlowUiState = (enabled) => {
+      document.querySelectorAll("[data-flow-toggle]").forEach((el) => {
+        el.checked = Boolean(enabled);
+      });
+      document.querySelectorAll("[data-flow-ui]").forEach((el) => {
+        el.classList.toggle("d-none", !enabled);
+      });
+      document.querySelectorAll("[data-flow-status-badge]").forEach((badge) => {
+        badge.textContent = enabled ? "ENABLED" : "PAUSED";
+        badge.className = `badge rounded-pill ${enabled ? "badge-soft-success" : "badge-soft-secondary"}`;
+      });
+    };
+
+    toggles.forEach((toggleEl) => {
+      toggleEl.addEventListener("change", async () => {
+        const targetState = Boolean(toggleEl.checked);
+        toggleEl.disabled = true;
+        try {
+          const resp = await fetch("/api/settings/flow-counting", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-CSRFToken": getCsrfToken(),
+            },
+            body: JSON.stringify({ enabled: targetState }),
+          });
+          const data = await resp.json();
+          if (!resp.ok || !data.ok) {
+            throw new Error(data.error || "Failed to update inflow/outflow setting.");
+          }
+          const finalState = Boolean(data.flow_counting_enabled);
+          applyFlowUiState(finalState);
+          showToast(
+            `Inflow / Outflow monitoring turned ${finalState ? "ON" : "OFF"}.`,
+            finalState ? "success" : "info"
+          );
+        } catch (err) {
+          toggleEl.checked = !targetState;
+          showToast(err.message || "Unable to toggle Inflow/Outflow setting.", "danger");
+        } finally {
+          toggleEl.disabled = false;
+        }
+      });
+    });
+  }
+
+  /* ------------------------------------------------------------------------
      Bootstrap Initialization
      ------------------------------------------------------------------------ */
   document.addEventListener("DOMContentLoaded", () => {
@@ -899,6 +1879,11 @@
     initEmployeeManagement();
     initCameraAndRecognition();
     initSecurityAlerts();
+    initAutoFaceCapture();
+    initMultiCameraGrid();
+    initVideoImport();
+    initFlowCountingToggles();
+    initLiveTelemetryPolling();
     renderOccupancyChart();
 
     document.addEventListener("ahr:themechange", () => {

@@ -68,7 +68,7 @@ All authenticated and denied (`ACCESS_DENIED`) actions are persisted in the SQLi
 ---
 
 ## 6. Biometric Security Features
-- **Face Enrollment Quality Gate** (`models/recognition/face_quality.py`): Rejects unreadable images, resolution `< 120x120px`, 0 or multiple faces, faces `< 60x60px`, blurry frames (`Laplacian variance < 45.0`), and under/over-exposed frames (`mean luma < 35` or `> 230`).
+- **Face Enrollment Quality Gate** (`models/recognition/face_quality.py`): Rejects unreadable images, resolution `< 120x120px`, 0 or multiple faces, faces `< 48x48px`, blurry frames (`Laplacian variance < 30.0`), and under/over-exposed frames (`mean luma < 15.0` or `> 235.0`).
 - **Passive Anti-Spoofing** (`models/recognition/anti_spoofing.py`): Evaluates texture sharpness, FFT frequency profile, specular screen glare, and track micro-motion; blocks spoofed identifications from marking attendance and raises a `CRITICAL` `SPOOF_ATTEMPT` security alert with snapshot capture.
 
 ---

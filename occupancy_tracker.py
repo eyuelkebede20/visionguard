@@ -7,20 +7,25 @@ CLAHE/low-light LBPH face recognition with multi-frame majority voting,
 retroactive attendance logging, occupancy reconciliation, and HUD rendering.
 """
 
-from collections import Counter, deque
-from datetime import datetime
-import json
+import logging
 import os
 import time
+from collections import Counter, deque
+from datetime import datetime
+
 import cv2
 import numpy as np
+
+log = logging.getLogger("visionguard.occupancy_tracker")
 
 # Ensure Ultralytics doesn't attempt to write to protected AppData paths in sandboxed environments
 os.environ.setdefault("YOLO_CONFIG_DIR", os.path.abspath(os.path.join(os.path.dirname(__file__), "config")))
 
-from ultralytics import YOLO
-from database.db_manager import DatabaseManager, get_label_map_path
+from database.db_manager import ROOT_DB_PATH, DatabaseManager, get_face_database_dir, load_settings
+from inference.engine import InferenceEngine
+from inference.face_recognizer import StagedFaceRecognizer
 from models.recognition.anti_spoofing import check_face_liveness
+from models.recognition.face_quality import evaluate_face_image_quality
 
 
 def ccw(A, B, C):
@@ -97,6 +102,9 @@ class TrackState:
         self.snapshot_saved = False
         self.multiple_id_alerted = False
         self.spoof_alerted = False
+        self.attendance_marked = False
+        self.collected_photos = 0
+        self.last_photo_collect_ts = 0.0
         self.liveness_score = 1.0
 
     def update_position(self, pos, bbox=None, timestamp=None):
@@ -113,11 +121,110 @@ class OccupancyTracker:
     retroactive attendance updates, occupancy reconciliation, and HUD rendering.
     """
 
-    def __init__(self, yolo_model_path=None, db_path=None, enable_face_recognition=True, capacity_limit=50):
+    def __init__(
+        self,
+        yolo_model_path=None,
+        db_path=None,
+        enable_face_recognition=True,
+        capacity_limit=None,
+        camera_id="cam_0",
+        camera_name="Main Entrance",
+        role="entry_exit",
+        direction_mode="bidirectional",
+        entry_line_ratio=None,
+        exit_line_ratio=None,
+        hysteresis_ratio=None,
+        min_displacement_ratio=None,
+        device=None,
+        half_precision=None,
+        coordinator=None,
+        db_writer=None,
+        flow_counting_enabled=None,
+        captured_photos_dir=None,
+        face_db_dir=None,
+    ):
+        # 0. Load Runtime Settings (with safe fallbacks)
+        settings = load_settings()
+        yolo_cfg = settings.get("yolo", {})
+        inf_cfg = settings.get("inference", {})
+        occ_cfg = settings.get("occupancy", {})
+        trk_cfg = settings.get("tracking", {})
+        rec_cfg = settings.get("recognition", {})
+        cap_cfg = settings.get("capacity", {})
+        sec_cfg = settings.get("security", {})
+
+        self.camera_id = str(camera_id or "cam_0")
+        self.camera_name = str(camera_name or self.camera_id)
+        self.role = str(role or "entry_exit").lower()
+        self.direction_mode = str(direction_mode or "bidirectional").lower()
+        self.coordinator = coordinator
+        self.db_writer = db_writer
+
+        self.yolo_conf = float(inf_cfg.get("conf", yolo_cfg.get("conf", occ_cfg.get("yolo_conf", 0.35))))
+        self.yolo_iou = float(inf_cfg.get("iou", yolo_cfg.get("iou", occ_cfg.get("yolo_iou", 0.50))))
+        self.yolo_imgsz = int(inf_cfg.get("imgsz", yolo_cfg.get("imgsz", occ_cfg.get("yolo_imgsz", 480))))
+        req_device = inf_cfg.get("device", "auto") if device is None else device
+        req_half = bool(inf_cfg.get("half_precision", True)) if half_precision is None else bool(half_precision)
+
+        self.entry_line_ratio = float(
+            entry_line_ratio if entry_line_ratio is not None else trk_cfg.get("entry_line_ratio", occ_cfg.get("entry_line_ratio", 0.42))
+        )
+        self.exit_line_ratio = float(
+            exit_line_ratio if exit_line_ratio is not None else trk_cfg.get("exit_line_ratio", occ_cfg.get("exit_line_ratio", 0.58))
+        )
+        self.hysteresis_ratio = float(hysteresis_ratio) if hysteresis_ratio is not None else (
+            float(trk_cfg["hysteresis_ratio"]) if "hysteresis_ratio" in trk_cfg else None
+        )
+        self.min_displacement_ratio = float(min_displacement_ratio) if min_displacement_ratio is not None else (
+            float(trk_cfg["min_displacement_ratio"]) if "min_displacement_ratio" in trk_cfg else None
+        )
+        self.hysteresis_px = int(trk_cfg.get("hysteresis_px", occ_cfg.get("hysteresis_px", 6)))
+        self.min_displacement_px = int(trk_cfg.get("min_displacement_px", occ_cfg.get("min_displacement_px", 4)))
+        self.crossing_cooldown_seconds = float(
+            trk_cfg.get("crossing_cooldown_sec", occ_cfg.get("crossing_cooldown_sec", 2.0))
+        )
+        self.flow_counting_enabled = (
+            bool(trk_cfg.get("flow_counting_enabled", False))
+            if flow_counting_enabled is None
+            else bool(flow_counting_enabled)
+        )
+
+        self.recognition_conf_threshold = float(rec_cfg.get("confidence_threshold", 150.0))
+        self.direct_fallback_threshold = float(rec_cfg.get("direct_fallback_threshold", 105.0))
+        self.recognition_vote_threshold = int(rec_cfg.get("vote_threshold", 2))
+        self.max_face_attempts = int(rec_cfg.get("max_face_attempts", 15))
+        self.clahe_clip_limit = float(rec_cfg.get("clahe_clip_limit", 2.0))
+        self.low_light_luma_threshold = float(rec_cfg.get("low_light_luma_threshold", 75.0))
+        self.auto_collect_enabled = bool(rec_cfg.get("auto_collect_enabled", True))
+        self.auto_collect_min_similarity = float(rec_cfg.get("auto_collect_min_similarity", 0.48))
+        self.auto_collect_max_lbph_dist = float(rec_cfg.get("auto_collect_max_lbph_dist", 65.0))
+        self.auto_collect_cooldown_sec = float(rec_cfg.get("auto_collect_cooldown_sec", 8.0))
+        self.auto_collect_max_photos = int(rec_cfg.get("auto_collect_max_photos", 25))
+        self._last_auto_collect_ts = {}
+
+        resolved_cap = capacity_limit if capacity_limit is not None else cap_cfg.get("limit", sec_cfg.get("capacity_limit", 50))
+        self.capacity_limit = int(resolved_cap)
+        self.capacity_warning_ratio = float(cap_cfg.get("warning_ratio", sec_cfg.get("capacity_warning_ratio", 0.80)))
+        self._unknown_emp_warned = set()
+
         # 1. Database Manager
         self.db = DatabaseManager(db_path=db_path)
+        _is_prod_db = (db_path is None) or (os.path.abspath(str(db_path)) == os.path.abspath(ROOT_DB_PATH))
+        if captured_photos_dir is not None:
+            self.captured_photos_dir = captured_photos_dir
+        elif _is_prod_db:
+            self.captured_photos_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captured_photos")
+        else:
+            self.captured_photos_dir = None
 
-        # 2. YOLO Model
+        if face_db_dir is not None:
+            self.face_db_dir = face_db_dir
+        elif _is_prod_db:
+            self.face_db_dir = get_face_database_dir()
+        else:
+            self.face_db_dir = None
+
+        # 2. Inference Engine (YOLO + CUDA/CPU device selection + OOM recovery)
         if yolo_model_path is None:
             candidate = os.path.join(os.path.dirname(os.path.abspath(__file__)), "yolov8n.pt")
             if os.path.exists(candidate):
@@ -125,16 +232,23 @@ class OccupancyTracker:
             else:
                 yolo_model_path = "yolov8n.pt"
         self.yolo_model_path = yolo_model_path
-        self.model = YOLO(self.yolo_model_path)
+        self.engine = InferenceEngine(
+            model_path=self.yolo_model_path,
+            device=req_device,
+            half=req_half,
+            imgsz=self.yolo_imgsz,
+            conf=self.yolo_conf,
+            iou=self.yolo_iou,
+        )
+        self.model = self.engine.model
 
-        # 3. Optional Face Recognizer & Dynamic Label Map
+        # 3. Optional Face Recognizer & Dynamic Label Map (Staged: LBPH / SFace / ArcFace)
         self.enable_face_recognition = enable_face_recognition
+        self.staged_recognizer = None
         self.face_recognizer = None
         self.face_cascade = None
         self.label_map = {}
-        self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        self.recognition_vote_threshold = 2
-        self.recognition_conf_threshold = 150.0
+        self.clahe = cv2.createCLAHE(clipLimit=self.clahe_clip_limit, tileGridSize=(8, 8))
         if self.enable_face_recognition:
             self._init_face_recognizer()
 
@@ -157,6 +271,30 @@ class OccupancyTracker:
         self.total_entries = today_summary.get("total_entries", 0)
         self.total_exits = today_summary.get("total_exits", 0)
         self.peak_occupancy = today_summary.get("peak_occupancy", 0)
+
+        # Restart continuity (standalone mode only; with a coordinator the checkpoint is shared).
+        self._inside_identities = set()
+        self._seeded_known = 0
+        self._checkpoint_loaded = False
+        self._unknown_reconcile_deadline = time.time() + 15.0
+        self._unknown_reconciled = False
+        if self.coordinator is None:
+            try:
+                checkpoint = self.db.get_occupancy_checkpoint(site_id="local")
+            except Exception:
+                checkpoint = None
+            if checkpoint:
+                self._inside_identities = set(checkpoint.get("known_inside") or [])
+                self._seeded_known = max(0, int(checkpoint.get("seeded_known", 0) or 0))
+                self.known_inside = len(self._inside_identities) + self._seeded_known
+                self.unknown_inside = max(0, int(checkpoint.get("unknown_inside", 0) or 0))
+                self.current_occupancy = self.known_inside + self.unknown_inside
+                self._checkpoint_loaded = True
+                log.info(
+                    "[%s] Occupancy checkpoint restored: known=%d seeded=%d unknown=%d",
+                    self.camera_id, len(self._inside_identities), self._seeded_known,
+                    self.unknown_inside,
+                )
         self.reconcile_occupancy(persist=False)
 
         # 7. Recent Crossing Notifications (for visual banner on video)
@@ -164,68 +302,77 @@ class OccupancyTracker:
         self.latest_crossing_banner = None
         self.banner_expiry_time = 0.0
 
-        # 8. Debounce, Hysteresis, Capacity & Anti-Jitter Thresholds
-        self.crossing_cooldown_seconds = 2.0
-        self.hysteresis_px = 6
-        self.min_displacement_px = 4
-        self.capacity_limit = int(capacity_limit)
+        # 8. Capacity Alert State
         self._last_capacity_alert_occ = -1
 
+        print(
+            f"[OccupancyTracker:{self.camera_id}] Config: device={self.engine.device}(half={self.engine.half}), "
+            f"yolo(conf={self.yolo_conf}, iou={self.yolo_iou}, imgsz={self.yolo_imgsz}), "
+            f"role={self.role}, dir={self.direction_mode}, "
+            f"lines=({self.entry_line_ratio}, {self.exit_line_ratio}), hysteresis={self.hysteresis_px}px, "
+            f"min_disp={self.min_displacement_px}px, cooldown={self.crossing_cooldown_seconds}s, "
+            f"rec_backend={self.staged_recognizer.active_backend if self.staged_recognizer else 'disabled'}, "
+            f"votes={self.recognition_vote_threshold}, capacity={self.capacity_limit} (warn@{self.capacity_warning_ratio:.0%})"
+        )
+
     def _init_face_recognizer(self):
-        """Initialize LBPH Face Recognizer, Haar cascade detector, and dynamic label_map.json."""
+        """Initialize StagedFaceRecognizer while keeping legacy LBPH attributes synced."""
         try:
-            if hasattr(cv2, "face"):
-                self.face_recognizer = cv2.face.LBPHFaceRecognizer_create()
-                base_dir = os.path.dirname(os.path.abspath(__file__))
-                trainer_path = os.path.join(base_dir, "models", "face_trainer.yml")
-                if not os.path.exists(trainer_path):
-                    trainer_path = None
-
-                # Load dynamic label map from models/label_map.json
-                label_map_candidates = []
-                if trainer_path:
-                    label_map_candidates.append(os.path.join(os.path.dirname(trainer_path), "label_map.json"))
-                label_map_candidates.extend([
-                    get_label_map_path(),
-                    os.path.join(base_dir, "models", "label_map.json"),
-                ])
-                for lm_path in label_map_candidates:
-                    if lm_path and os.path.exists(lm_path):
-                        try:
-                            with open(lm_path, "r", encoding="utf-8") as f:
-                                raw_map = json.load(f)
-                            self.label_map = {str(k): str(v) for k, v in raw_map.items()}
-                            break
-                        except Exception:
-                            pass
-
-                if trainer_path and os.path.exists(trainer_path):
-                    self.face_recognizer.read(trainer_path)
-                    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-                    self.face_cascade = cv2.CascadeClassifier(cascade_path)
-                    print(f"Face Recognizer successfully loaded from: {trainer_path}")
-                else:
-                    self.face_recognizer = None
+            settings = load_settings()
+            self.staged_recognizer = StagedFaceRecognizer(self.db, settings=settings)
+            self.face_recognizer = self.staged_recognizer.lbph_recognizer
+            self.face_cascade = self.staged_recognizer.face_cascade
+            self.label_map = dict(self.staged_recognizer.label_map)
         except Exception as e:
             print(f"Face Recognizer initialization warning: {e}")
             self.face_recognizer = None
 
     def set_default_boundaries(self, width, height):
-        """Set standard horizontal entry and exit boundaries."""
+        """Set standard horizontal entry and exit boundaries and scale ratio thresholds."""
         self.frame_width = width
         self.frame_height = height
-        entry_y = int(height * 0.42)
-        exit_y = int(height * 0.58)
+        entry_y = int(height * self.entry_line_ratio)
+        exit_y = int(height * self.exit_line_ratio)
         self.entry_line = ((0, entry_y), (width, entry_y))
         self.exit_line = ((0, exit_y), (width, exit_y))
+        if self.hysteresis_ratio is not None:
+            self.hysteresis_px = max(2, int(round(height * self.hysteresis_ratio)))
+        if self.min_displacement_ratio is not None:
+            self.min_displacement_px = max(1, int(round(height * self.min_displacement_ratio)))
 
     def set_custom_boundaries(self, entry_p1, entry_p2, exit_p1, exit_p2):
         """Allow setting custom coordinate boundaries."""
         self.entry_line = (entry_p1, entry_p2)
         self.exit_line = (exit_p1, exit_p2)
 
+    def _db_call(self, method_name, *args, critical=False, **kwargs):
+        if self.db_writer is not None:
+            if critical and hasattr(self.db_writer, "enqueue_critical"):
+                self.db_writer.enqueue_critical(method_name, *args, **kwargs)
+            else:
+                self.db_writer.enqueue(method_name, *args, **kwargs)
+        elif hasattr(self.db, method_name):
+            getattr(self.db, method_name)(*args, **kwargs)
+
+    def set_flow_counting_enabled(self, enabled):
+        """Toggle boundary inflow/outflow counting and overlay rendering at runtime."""
+        self.flow_counting_enabled = bool(enabled)
+
+    def _sync_from_coordinator(self):
+        if self.coordinator is None:
+            return
+        m = self.coordinator.get_metrics()
+        self.current_occupancy = m["current_occupancy"]
+        self.known_inside = m["known_inside"]
+        self.unknown_inside = m["unknown_inside"]
+        self.total_entries = m["total_entries"]
+        self.total_exits = m["total_exits"]
+        self.peak_occupancy = m["peak_occupancy"]
+
     def get_metrics(self):
         """Return dict of all 6 required dashboard metrics."""
+        if self.coordinator is not None:
+            return self.coordinator.get_metrics()
         return {
             "current_occupancy": self.current_occupancy,
             "known_inside": self.known_inside,
@@ -273,20 +420,31 @@ class OccupancyTracker:
         self.peak_occupancy = max(int(self.peak_occupancy), self.current_occupancy)
 
         if persist:
-            self.db.update_daily_summary(
+            self._db_call(
+                "update_daily_summary",
                 total_entries=self.total_entries,
                 total_exits=self.total_exits,
                 peak_occupancy=self.peak_occupancy,
                 current_occupancy=self.current_occupancy,
                 known_inside=self.known_inside,
                 unknown_inside=self.unknown_inside,
+                critical=True,
             )
+            if self.coordinator is None:
+                self._db_call(
+                    "save_occupancy_checkpoint",
+                    known_inside=sorted(self._inside_identities),
+                    seeded_known=self._seeded_known,
+                    unknown_inside=self.unknown_inside,
+                    site_id="local",
+                    critical=True,
+                )
         return self.get_metrics()
 
     def _preprocess_gray_for_recognition(self, bgr_crop):
         """Convert crop to grayscale and apply low-light gamma + CLAHE normalization."""
         gray_raw = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2GRAY)
-        is_low_light = float(np.mean(gray_raw)) < 75.0
+        is_low_light = float(np.mean(gray_raw)) < self.low_light_luma_threshold
         if is_low_light:
             inv_gamma = 1.0 / 1.6
             lut = np.array([((i / 255.0) ** inv_gamma) * 255 for i in range(256)], dtype=np.uint8)
@@ -295,7 +453,7 @@ class OccupancyTracker:
         return gray_enhanced, is_low_light
 
     def _resolve_predicted_label(self, label, conf, max_conf=None):
-        """Map an LBPH integer label via label_map.json to an employee record without hardcoding."""
+        """Map an LBPH integer label via label_map.json to an active employee record."""
         threshold = self.recognition_conf_threshold if max_conf is None else max_conf
         if conf >= threshold:
             return None
@@ -303,8 +461,15 @@ class OccupancyTracker:
         if not emp_id:
             return None
         emp = self.db.get_employee(emp_id)
-        emp_name = emp["name"] if emp else emp_id
-        return "KNOWN", emp_id, emp_name, float(conf)
+        if not emp:
+            if emp_id not in self._unknown_emp_warned:
+                self._unknown_emp_warned.add(emp_id)
+                print(
+                    f"[OccupancyTracker] WARNING: LBPH label {label} -> '{emp_id}' "
+                    f"has no active employee record in database; treating as UNKNOWN."
+                )
+            return None
+        return "KNOWN", emp_id, emp["name"], float(conf)
 
     def _attempt_face_recognition(self, frame, bbox):
         """
@@ -314,9 +479,6 @@ class OccupancyTracker:
         CLAHE preprocessing, and dynamic label_map.json.
         Returns (person_type, person_id, person_name, confidence).
         """
-        if self.face_recognizer is None or self.face_cascade is None:
-            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
-
         try:
             x1, y1, x2, y2 = map(int, bbox)
             fh_frame, fw_frame = frame.shape[:2]
@@ -327,6 +489,12 @@ class OccupancyTracker:
             crop = frame[cy1:cy2, cx1:cx2]
 
             if crop.size == 0:
+                return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
+
+            if self.staged_recognizer is not None and self.staged_recognizer.active_backend in ("sface", "arcface_onnx"):
+                return self.staged_recognizer.recognize_crop(crop)
+
+            if self.face_recognizer is None or self.face_cascade is None:
                 return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
 
             crop_h, crop_w = crop.shape[:2]
@@ -371,7 +539,7 @@ class OccupancyTracker:
                 direct_roi = cv2.resize(fallback_gray, (200, 200))
                 direct_roi = self.clahe.apply(direct_roi)
                 label, conf = self.face_recognizer.predict(direct_roi)
-                resolved = self._resolve_predicted_label(label, conf, max_conf=105.0)
+                resolved = self._resolve_predicted_label(label, conf, max_conf=self.direct_fallback_threshold)
                 if resolved:
                     return resolved
 
@@ -443,26 +611,124 @@ class OccupancyTracker:
                     pass
 
             primary_path = saved_paths[0] if saved_paths else filename
-            if hasattr(self.db, "record_pending_snapshot"):
-                self.db.record_pending_snapshot(track_id, primary_path)
-            if hasattr(self.db, "record_security_alert"):
-                self.db.record_security_alert(
-                    alert_type="UNKNOWN_PERSON",
-                    severity="MEDIUM",
-                    message=f"Unknown visitor detected in premises (Track #{track_id})",
-                    track_id=track_id,
-                    snapshot_path=primary_path,
-                )
+            self._db_call(
+                "record_pending_snapshot",
+                track_id,
+                primary_path,
+                camera_id=self.camera_id,
+                camera_name=self.camera_name,
+            )
+            self._db_call(
+                "record_security_alert",
+                alert_type="UNKNOWN_PERSON",
+                severity="MEDIUM",
+                message=f"Unknown visitor detected on {self.camera_name} (Track #{track_id})",
+                track_id=track_id,
+                snapshot_path=primary_path,
+                camera_id=self.camera_id,
+                camera_name=self.camera_name,
+            )
             return primary_path
         except Exception:
             return None
+
+    def _maybe_collect_verified_photo(self, frame, bbox, track):
+        """
+        Save verified multi-angle photographs of an already-identified person into their
+        dedicated captured_photos/<emp_id>/ and face_database/<emp_id>/ folders when strict
+        certainty, liveness, quality, and cooldown checks pass.
+        """
+        if not (self.enable_face_recognition and self.auto_collect_enabled):
+            return False
+        if not self.captured_photos_dir and not self.face_db_dir:
+            return False
+        emp_id = track.person_id
+        if not emp_id or emp_id == "UNKNOWN" or getattr(track, "collected_photos", 0) >= 3:
+            return False
+
+        now = time.time()
+        if (now - getattr(track, "last_photo_collect_ts", 0.0)) < 1.5:
+            return False
+        if (now - self._last_auto_collect_ts.get(emp_id, 0.0)) < self.auto_collect_cooldown_sec:
+            return False
+
+        if frame is None or getattr(frame, "size", 0) == 0 or bbox is None:
+            return False
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+        fh_f, fw_f = frame.shape[:2]
+        crop = frame[max(0, y1) : min(fh_f, y2), max(0, x1) : min(fw_f, x2)]
+        if crop.size == 0:
+            return False
+
+        # Re-verify identity and strict high-certainty score on this exact frame
+        p_type, match_id, _, conf = self._attempt_face_recognition(frame, bbox)
+        if p_type != "KNOWN" or match_id != emp_id:
+            return False
+        backend = self.staged_recognizer.active_backend if self.staged_recognizer else "lbph"
+        if backend in ("sface", "arcface_onnx"):
+            if float(conf or 0.0) < self.auto_collect_min_similarity:
+                return False
+        else:
+            if float(conf or 999.0) > self.auto_collect_max_lbph_dist:
+                return False
+
+        is_live, _, _ = check_face_liveness(crop, motion_history=track.history)
+        if not is_live:
+            return False
+
+        ok_enc, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        if not ok_enc:
+            return False
+        q_ok, q_info = evaluate_face_image_quality(buf.tobytes())
+        if not q_ok or "face_box" not in q_info:
+            return False
+
+        ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        fx, fy, fw, fh = q_info["face_box"]
+        pad = max(16, int(max(fw, fh) * 0.25))
+        ch, cw = crop.shape[:2]
+        face_crop = crop[max(0, fy - pad) : min(ch, fy + fh + pad), max(0, fx - pad) : min(cw, fx + fw + pad)]
+        if face_crop.size == 0:
+            face_crop = crop
+
+        saved_any = False
+        if self.captured_photos_dir:
+            cap_folder = os.path.join(self.captured_photos_dir, emp_id)
+            os.makedirs(cap_folder, exist_ok=True)
+            existing_cap = [f for f in os.listdir(cap_folder) if os.path.splitext(f)[1].lower() in (".jpg", ".jpeg", ".png")]
+            if len(existing_cap) < self.auto_collect_max_photos:
+                cv2.imwrite(os.path.join(cap_folder, f"{emp_id}_{ts_tag}.jpg"), crop)
+                saved_any = True
+
+        if self.face_db_dir:
+            train_folder = os.path.join(self.face_db_dir, emp_id)
+            os.makedirs(train_folder, exist_ok=True)
+            existing_train = [f for f in os.listdir(train_folder) if os.path.splitext(f)[1].lower() in (".jpg", ".jpeg", ".png")]
+            if len(existing_train) < self.auto_collect_max_photos:
+                fname = f"auto_{ts_tag}.jpg"
+                cv2.imwrite(os.path.join(train_folder, fname), face_crop)
+                if self.staged_recognizer is not None and backend in ("sface", "arcface_onnx"):
+                    self.staged_recognizer.add_gallery_embedding(
+                        emp_id, face_crop, source_file=fname, db_writer=self.db_writer
+                    )
+                saved_any = True
+
+        if saved_any:
+            track.collected_photos = getattr(track, "collected_photos", 0) + 1
+            track.last_photo_collect_ts = now
+            self._last_auto_collect_ts[emp_id] = now
+        return saved_any
 
     def _update_track_recognition(self, track, frame, bbox):
         """
         Perform multi-frame rolling recognition voting until vote threshold or max attempts.
         Upgrades occupancy & retroactively records attendance if confirmed after entry.
+        Once KNOWN, safely collects diverse high-certainty photos into captured_photos/ and face_database/.
         """
-        if track.person_type != "UNKNOWN" or track.face_attempts >= track.max_face_attempts:
+        if track.person_type == "KNOWN":
+            self._maybe_collect_verified_photo(frame, bbox, track)
+            return
+        if track.face_attempts >= track.max_face_attempts:
             return
 
         track.face_attempts += 1
@@ -482,13 +748,16 @@ class OccupancyTracker:
                         snap_path = self.save_pending_snapshot(frame, bbox, track.track_id)
                         if hasattr(self.db, "record_security_alert"):
                             try:
-                                self.db.record_security_alert(
+                                self._db_call(
+                                    "record_security_alert",
                                     alert_type="SPOOF_ATTEMPT",
                                     severity="CRITICAL",
                                     message=f"Potential spoofing attack blocked for {p_id} (Track #{track.track_id})",
                                     track_id=track.track_id,
                                     details=f"Liveness score {liveness_score:.2f}: {liveness_reason}",
                                     snapshot_path=snap_path,
+                                    camera_id=self.camera_id,
+                                    camera_name=self.camera_name,
                                 )
                             except Exception:
                                 pass
@@ -501,12 +770,15 @@ class OccupancyTracker:
                 track.multiple_id_alerted = True
                 if hasattr(self.db, "record_security_alert"):
                     try:
-                        self.db.record_security_alert(
+                        self._db_call(
+                            "record_security_alert",
                             alert_type="MULTIPLE_ID",
                             severity="HIGH",
                             message=f"Conflicting face identities detected on Track #{track.track_id}",
                             track_id=track.track_id,
                             details=f"Candidate IDs: {', '.join(sorted(vote_counts.keys()))}",
+                            camera_id=self.camera_id,
+                            camera_name=self.camera_name,
                         )
                     except Exception:
                         pass
@@ -530,12 +802,15 @@ class OccupancyTracker:
                     if dup_tracks and hasattr(self.db, "record_security_alert"):
                         track.multiple_id_alerted = True
                         try:
-                            self.db.record_security_alert(
+                            self._db_call(
+                                "record_security_alert",
                                 alert_type="MULTIPLE_ID",
                                 severity="HIGH",
                                 message=f"Duplicate identity {best_id} ({best_name}) on multiple tracks",
                                 track_id=track.track_id,
                                 details=f"Tracks claiming {best_id}: #{track.track_id}, " + ", ".join(f"#{tid}" for tid in dup_tracks),
+                                camera_id=self.camera_id,
+                                camera_name=self.camera_name,
                             )
                         except Exception:
                             pass
@@ -548,30 +823,41 @@ class OccupancyTracker:
                 track.face_checked = True
 
                 if was_inside:
-                    self.unknown_inside = max(0, self.unknown_inside - 1)
-                    self.known_inside += 1
-                    self.reconcile_occupancy(persist=True)
-                    try:
-                        self.db.upgrade_entry_event_identity(
+                    if self.coordinator is not None:
+                        self.coordinator.upgrade_identity(
+                            camera_id=self.camera_id,
                             track_id=track.track_id,
                             person_id=best_id,
                             person_name=best_name,
                             confidence=avg_conf,
                         )
-                    except Exception:
-                        pass
+                        self._sync_from_coordinator()
+                    else:
+                        self.unknown_inside = max(0, self.unknown_inside - 1)
+                        self.known_inside += 1
+                        self.reconcile_occupancy(persist=True)
+                        try:
+                            self.db.upgrade_entry_event_identity(
+                                track_id=track.track_id,
+                                person_id=best_id,
+                                person_name=best_name,
+                                confidence=avg_conf,
+                                camera_id=self.camera_id,
+                            )
+                        except Exception:
+                            pass
         elif track.face_attempts >= track.max_face_attempts:
             track.face_checked = True
 
-    def process_frame(self, frame, custom_timestamp=None):
+    def process_frame(self, frame, custom_timestamp=None, annotate=True):
         """
         Process a single video/camera frame:
-        1. Run YOLOv8 detection + ByteTrack tracking.
+        1. Run YOLOv8 detection + ByteTrack tracking on GPU/CPU.
         2. Recover unassigned boxes (box.id is None) via IoU association.
         3. Update trajectories and run multi-frame face recognition voting.
         4. Detect boundary line crossings (supporting simultaneous multi-person crossings).
         5. Update occupancy counters, reconcile state, and persist events to the database.
-        6. Return annotated frame with overlay HUD and bounding boxes.
+        6. Return annotated frame (if annotate=True) and crossing events.
         """
         h, w = frame.shape[:2]
         if self.entry_line is None or self.frame_width != w or self.frame_height != h:
@@ -579,15 +865,14 @@ class OccupancyTracker:
 
         curr_time = custom_timestamp or time.time()
 
-        results = self.model.track(
-            source=frame,
+        results = self.engine.track(
+            frame=frame,
             persist=True,
             tracker="bytetrack.yaml",
-            classes=[0],
-            conf=0.35,
-            iou=0.5,
-            imgsz=480,
-            verbose=False,
+            classes=(0,),
+            conf=self.yolo_conf,
+            iou=self.yolo_iou,
+            imgsz=self.yolo_imgsz,
         )
 
         crossing_events_this_frame = []
@@ -614,7 +899,9 @@ class OccupancyTracker:
             pos = ((x1 + x2) // 2, (y1 + y2) // 2)
 
             if track_id not in self.tracks:
-                self.tracks[track_id] = TrackState(track_id, pos, timestamp=curr_time)
+                ts = TrackState(track_id, pos, timestamp=curr_time)
+                ts.max_face_attempts = self.max_face_attempts
+                self.tracks[track_id] = ts
 
             track = self.tracks[track_id]
             prev_pos = track.anchor_pos if hasattr(track, "anchor_pos") else (track.history[-1] if len(track.history) > 0 else pos)
@@ -622,12 +909,26 @@ class OccupancyTracker:
 
             self._update_track_recognition(track, frame, (x1, y1, x2, y2))
 
-            event = self._evaluate_crossing(track, prev_pos, pos, curr_time)
-            if event:
-                crossing_events_this_frame.append(event)
-                track.anchor_pos = pos
-            elif self._should_advance_anchor(track, pos):
-                track.anchor_pos = pos
+            if self.flow_counting_enabled:
+                event = self._evaluate_crossing(track, prev_pos, pos, curr_time)
+                if event:
+                    crossing_events_this_frame.append(event)
+                    track.anchor_pos = pos
+                elif self._should_advance_anchor(track, pos):
+                    track.anchor_pos = pos
+            else:
+                event = None
+                if (
+                    track.person_type == "KNOWN"
+                    and track.person_id
+                    and track.person_id != "UNKNOWN"
+                    and not getattr(track, "attendance_marked", False)
+                ):
+                    track.attendance_marked = True
+                    try:
+                        self._db_call("mark_attendance", track.person_id, camera_id=self.camera_id)
+                    except Exception:
+                        pass
 
             # Only flag UNKNOWN_PERSON after giving multi-frame voting a chance to confirm KNOWN
             # (or immediately if they already crossed a boundary while still UNKNOWN).
@@ -650,8 +951,40 @@ class OccupancyTracker:
         for tid in stale_ids:
             del self.tracks[tid]
 
-        annotated_frame = self.draw_dashboard_overlay(frame, crossing_events_this_frame, curr_time)
+        if self.flow_counting_enabled:
+            self._report_live_occupancy()
+
+        annotated_frame = self.draw_dashboard_overlay(frame, crossing_events_this_frame, curr_time) if annotate else frame
         return annotated_frame, crossing_events_this_frame
+
+    def _active_inside_tracks(self):
+        return [
+            (t.track_id, t.person_type, t.person_id)
+            for t in self.tracks.values()
+            if t.state == "INSIDE" and t.has_entered
+        ]
+
+    def _report_live_occupancy(self):
+        """Report visible inside tracks so the coordinator can reconcile the unknown count once."""
+        now = time.time()
+        tracks = self._active_inside_tracks()
+        if self.coordinator is not None:
+            try:
+                self.coordinator.report_live_tracks(self.camera_id, tracks)
+            except Exception:
+                pass
+            return
+        if self._unknown_reconciled or now < self._unknown_reconcile_deadline:
+            return
+        live_unknown = sum(1 for _tid, ptype, _pid in tracks if ptype != "KNOWN")
+        if live_unknown != self.unknown_inside:
+            log.info(
+                "[%s] occupancy reconciled: unknown %d -> %d (live tracks)",
+                self.camera_id, self.unknown_inside, live_unknown,
+            )
+            self.unknown_inside = live_unknown
+            self.reconcile_occupancy(persist=True)
+        self._unknown_reconciled = True
 
     def _should_advance_anchor(self, track, pos):
         """
@@ -694,7 +1027,7 @@ class OccupancyTracker:
         # -------------------------------------------------------------
         # 1. EVALUATE ENTRY BOUNDARY CROSSING (with hysteresis)
         # -------------------------------------------------------------
-        if intersect(prev_pos, curr_pos, self.entry_line[0], self.entry_line[1]):
+        if self.direction_mode != "exit_only" and intersect(prev_pos, curr_pos, self.entry_line[0], self.entry_line[1]):
             entry_y = self.entry_line[0][1]
             if prev_pos[1] <= entry_y and curr_pos[1] >= entry_y + self.hysteresis_px:
                 if not track.has_entered:
@@ -703,14 +1036,45 @@ class OccupancyTracker:
                     track.has_exited = False
                     track.last_crossing_time = curr_time
 
+                    if self.coordinator is not None:
+                        event_info = self.coordinator.handle_entry(
+                            camera_id=self.camera_id,
+                            camera_name=self.camera_name,
+                            role=self.role,
+                            track_id=track.track_id,
+                            person_type=track.person_type,
+                            person_id=track.person_id,
+                            person_name=track.person_name,
+                            confidence=track.confidence,
+                        )
+                        self._sync_from_coordinator()
+                        if event_info is not None:
+                            self.recent_events.append(event_info)
+                            self.latest_crossing_banner = f"+1 ENTRY: #{track.track_id} ({track.person_name})"
+                            self.banner_expiry_time = curr_time + 2.5
+                        return event_info
+
                     self.total_entries += 1
-                    if track.person_type == "KNOWN":
-                        self.known_inside += 1
+                    is_known_pid = (
+                        track.person_type == "KNOWN"
+                        and track.person_id
+                        and track.person_id != "UNKNOWN"
+                    )
+                    if is_known_pid:
+                        if track.person_id in self._inside_identities:
+                            # Idempotent re-entry after a restart: do not double-increment.
+                            log.info(
+                                "[%s] Re-entry for %s already inside; occupancy unchanged",
+                                self.camera_id, track.person_id,
+                            )
+                        else:
+                            self._inside_identities.add(track.person_id)
+                            self.known_inside += 1
                     else:
                         self.unknown_inside += 1
                     self.reconcile_occupancy(persist=False)
 
-                    warn_threshold = max(1, int(self.capacity_limit * 0.8))
+                    warn_threshold = max(1, int(self.capacity_limit * self.capacity_warning_ratio))
                     if self.current_occupancy >= warn_threshold and self.current_occupancy > self._last_capacity_alert_occ:
                         self._last_capacity_alert_occ = self.current_occupancy
                         if hasattr(self.db, "record_security_alert"):
@@ -720,15 +1084,20 @@ class OccupancyTracker:
                                 sev = "HIGH"
                             else:
                                 sev = "MEDIUM"
-                            self.db.record_security_alert(
+                            self._db_call(
+                                "record_security_alert",
                                 alert_type="CAPACITY_WARNING",
                                 severity=sev,
                                 message=f"Occupancy threshold alert: {self.current_occupancy}/{self.capacity_limit}",
                                 track_id=track.track_id,
                                 details=f"Current occupancy {self.current_occupancy} against capacity limit {self.capacity_limit}",
+                                camera_id=self.camera_id,
+                                camera_name=self.camera_name,
+                                critical=True,
                             )
 
-                    self.db.record_occupancy_event(
+                    self._db_call(
+                        "record_occupancy_event",
                         track_id=track.track_id,
                         person_type=track.person_type,
                         person_id=track.person_id,
@@ -736,16 +1105,17 @@ class OccupancyTracker:
                         event_type="ENTRY",
                         current_occupancy=self.current_occupancy,
                         confidence=track.confidence,
+                        camera_id=self.camera_id,
+                        camera_name=self.camera_name,
+                        critical=True,
                     )
                     if track.person_type == "KNOWN" and track.person_id and track.person_id != "UNKNOWN":
-                        try:
-                            self.db.mark_attendance(track.person_id)
-                        except Exception:
-                            pass
+                        self._db_call("mark_attendance", track.person_id, camera_id=self.camera_id)
                     self.reconcile_occupancy(persist=True)
 
                     event_info = {
                         "track_id": track.track_id,
+                        "camera_id": self.camera_id,
                         "event_type": "ENTRY",
                         "person_type": track.person_type,
                         "person_id": track.person_id,
@@ -761,7 +1131,7 @@ class OccupancyTracker:
         # -------------------------------------------------------------
         # 2. EVALUATE EXIT BOUNDARY CROSSING (with hysteresis)
         # -------------------------------------------------------------
-        if intersect(prev_pos, curr_pos, self.exit_line[0], self.exit_line[1]):
+        if self.direction_mode != "entry_only" and intersect(prev_pos, curr_pos, self.exit_line[0], self.exit_line[1]):
             exit_y = self.exit_line[0][1]
             is_exit_direction = prev_pos[1] >= exit_y and curr_pos[1] <= exit_y - self.hysteresis_px
 
@@ -771,14 +1141,43 @@ class OccupancyTracker:
                 track.has_entered = False
                 track.last_crossing_time = curr_time
 
+                if self.coordinator is not None:
+                    event_info = self.coordinator.handle_exit(
+                        camera_id=self.camera_id,
+                        camera_name=self.camera_name,
+                        role=self.role,
+                        track_id=track.track_id,
+                        person_type=track.person_type,
+                        person_id=track.person_id,
+                        person_name=track.person_name,
+                        confidence=track.confidence,
+                    )
+                    self._sync_from_coordinator()
+                    if event_info is not None:
+                        self.recent_events.append(event_info)
+                        self.latest_crossing_banner = f"-1 EXIT: #{track.track_id} ({track.person_name})"
+                        self.banner_expiry_time = curr_time + 2.5
+                    return event_info
+
                 self.total_exits += 1
-                if track.person_type == "KNOWN":
-                    self.known_inside = max(0, self.known_inside - 1)
+                is_known_pid = (
+                    track.person_type == "KNOWN"
+                    and track.person_id
+                    and track.person_id != "UNKNOWN"
+                )
+                if is_known_pid:
+                    if track.person_id in self._inside_identities:
+                        self._inside_identities.discard(track.person_id)
+                        self.known_inside = max(0, self.known_inside - 1)
+                    elif not self._checkpoint_loaded:
+                        # Legacy summary seed has no identities, so keep the old decrement.
+                        self.known_inside = max(0, self.known_inside - 1)
                 else:
                     self.unknown_inside = max(0, self.unknown_inside - 1)
                 self.reconcile_occupancy(persist=False)
 
-                self.db.record_occupancy_event(
+                self._db_call(
+                    "record_occupancy_event",
                     track_id=track.track_id,
                     person_type=track.person_type,
                     person_id=track.person_id,
@@ -786,11 +1185,15 @@ class OccupancyTracker:
                     event_type="EXIT",
                     current_occupancy=self.current_occupancy,
                     confidence=track.confidence,
+                    camera_id=self.camera_id,
+                    camera_name=self.camera_name,
+                    critical=True,
                 )
                 self.reconcile_occupancy(persist=True)
 
                 event_info = {
                     "track_id": track.track_id,
+                    "camera_id": self.camera_id,
                     "event_type": "EXIT",
                     "person_type": track.person_type,
                     "person_id": track.person_id,
@@ -813,42 +1216,44 @@ class OccupancyTracker:
         annotated = frame.copy()
         h, w = annotated.shape[:2]
 
-        # 1. Draw Entry Boundary Line (Vibrant Green)
-        p1_entry, p2_entry = self.entry_line
-        cv2.line(annotated, p1_entry, p2_entry, (0, 220, 0), 3)
-        cv2.putText(
-            annotated,
-            "--- ENTRY BOUNDARY (INFLOW) --->",
-            (20, p1_entry[1] - 8),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (0, 255, 0),
-            2,
-            cv2.LINE_AA,
-        )
+        if self.flow_counting_enabled:
+            # 1. Draw Entry Boundary Line (Vibrant Green)
+            p1_entry, p2_entry = self.entry_line
+            cv2.line(annotated, p1_entry, p2_entry, (0, 220, 0), 3)
+            cv2.putText(
+                annotated,
+                "--- ENTRY BOUNDARY (INFLOW) --->",
+                (20, p1_entry[1] - 8),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (0, 255, 0),
+                2,
+                cv2.LINE_AA,
+            )
 
-        # 2. Draw Exit Boundary Line (Vibrant Red/Crimson)
-        p1_exit, p2_exit = self.exit_line
-        cv2.line(annotated, p1_exit, p2_exit, (0, 0, 230), 3)
-        cv2.putText(
-            annotated,
-            "<--- EXIT BOUNDARY (OUTFLOW) ---",
-            (20, p1_exit[1] + 24),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (0, 0, 255),
-            2,
-            cv2.LINE_AA,
-        )
+            # 2. Draw Exit Boundary Line (Vibrant Red/Crimson)
+            p1_exit, p2_exit = self.exit_line
+            cv2.line(annotated, p1_exit, p2_exit, (0, 0, 230), 3)
+            cv2.putText(
+                annotated,
+                "<--- EXIT BOUNDARY (OUTFLOW) ---",
+                (20, p1_exit[1] + 24),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (0, 0, 255),
+                2,
+                cv2.LINE_AA,
+            )
 
         # 3. Draw Trajectories and Track Bounding Boxes
         for tid, track in self.tracks.items():
             if curr_time - track.last_seen > 1.5:
                 continue
 
-            pts = list(track.history)
-            for i in range(1, len(pts)):
-                cv2.line(annotated, pts[i - 1], pts[i], (0, 255, 255), 2)
+            if self.flow_counting_enabled:
+                pts = list(track.history)
+                for i in range(1, len(pts)):
+                    cv2.line(annotated, pts[i - 1], pts[i], (0, 255, 255), 2)
 
             if track.bbox is not None:
                 x1, y1, x2, y2 = track.bbox
@@ -857,8 +1262,11 @@ class OccupancyTracker:
 
                 cv2.rectangle(annotated, (x1, y1), (x2, y2), box_color, 2)
 
-                status_tag = "INSIDE" if track.state == "INSIDE" else "OUTSIDE"
-                label = f"#{tid} {track.person_name} [{status_tag}]"
+                if self.flow_counting_enabled:
+                    status_tag = "INSIDE" if track.state == "INSIDE" else "OUTSIDE"
+                    label = f"#{tid} {track.person_name} [{status_tag}]"
+                else:
+                    label = f"#{tid} {track.person_name}"
 
                 (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
                 cv2.rectangle(
@@ -881,47 +1289,59 @@ class OccupancyTracker:
 
         # 4. Top Real-Time HUD Overlay (Semi-transparent banner)
         hud_overlay = annotated.copy()
-        hud_h = 55
+        hud_h = 55 if self.flow_counting_enabled else 42
         cv2.rectangle(hud_overlay, (0, 0), (w, hud_h), (20, 24, 30), -1)
         cv2.addWeighted(hud_overlay, 0.75, annotated, 0.25, 0, annotated)
 
-        hud_text = (
-            f"OCCUPANCY: {self.current_occupancy}   |   "
-            f"KNOWN: {self.known_inside}   |   "
-            f"UNKNOWN: {self.unknown_inside}   |   "
-            f"ENTRIES: {self.total_entries}   |   "
-            f"EXITS: {self.total_exits}   |   "
-            f"PEAK: {self.peak_occupancy}"
-        )
-        cv2.putText(
-            annotated,
-            hud_text,
-            (15, 35),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
-
-        # 5. Crossing Event Notification Banner (if recent)
-        if self.latest_crossing_banner and curr_time < self.banner_expiry_time:
-            banner_text = self.latest_crossing_banner
-            is_entry_banner = "+1" in banner_text
-            banner_bg = (0, 160, 0) if is_entry_banner else (0, 0, 200)
-
-            (bw, bh), _ = cv2.getTextSize(banner_text, cv2.FONT_HERSHEY_SIMPLEX, 0.75, 2)
-            bx = (w - bw) // 2
-            by = h - 35
-            cv2.rectangle(annotated, (bx - 12, by - bh - 8), (bx + bw + 12, by + 8), banner_bg, -1)
+        if self.flow_counting_enabled:
+            hud_text = (
+                f"OCCUPANCY: {self.current_occupancy}   |   "
+                f"KNOWN: {self.known_inside}   |   "
+                f"UNKNOWN: {self.unknown_inside}   |   "
+                f"ENTRIES: {self.total_entries}   |   "
+                f"EXITS: {self.total_exits}   |   "
+                f"PEAK: {self.peak_occupancy}"
+            )
             cv2.putText(
                 annotated,
-                banner_text,
-                (bx, by),
+                hud_text,
+                (15, 35),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.75,
+                0.62,
                 (255, 255, 255),
                 2,
+                cv2.LINE_AA,
+            )
+
+            # 5. Crossing Event Notification Banner (if recent)
+            if self.latest_crossing_banner and curr_time < self.banner_expiry_time:
+                banner_text = self.latest_crossing_banner
+                is_entry_banner = "+1" in banner_text
+                banner_bg = (0, 160, 0) if is_entry_banner else (0, 0, 200)
+
+                (bw, bh), _ = cv2.getTextSize(banner_text, cv2.FONT_HERSHEY_SIMPLEX, 0.75, 2)
+                bx = (w - bw) // 2
+                by = h - 35
+                cv2.rectangle(annotated, (bx - 12, by - bh - 8), (bx + bw + 12, by + 8), banner_bg, -1)
+                cv2.putText(
+                    annotated,
+                    banner_text,
+                    (bx, by),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.75,
+                    (255, 255, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+        else:
+            cv2.putText(
+                annotated,
+                f"VISIONGUARD AI - FACE RECOGNITION ACTIVE ({self.camera_name})",
+                (15, 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.56,
+                (226, 232, 240),
+                1,
                 cv2.LINE_AA,
             )
 
@@ -935,6 +1355,12 @@ class OccupancyTracker:
         self.total_entries = 0
         self.total_exits = 0
         self.peak_occupancy = 0
+        self._inside_identities.clear()
+        self._seeded_known = 0
+        self._unknown_reconciled = True
         self.tracks.clear()
         self.recent_events.clear()
-        self.db.reset_today_counts()
+        if self.coordinator is not None:
+            self.coordinator.reset_counts()
+        else:
+            self.db.reset_today_counts(site_id="local")

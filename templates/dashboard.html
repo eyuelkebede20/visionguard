@@ -25,7 +25,7 @@
         <div class="d-flex justify-content-between align-items-start gap-2">
           <div>
             <div class="kpi-label">Total Employees</div>
-            <div class="kpi-value">{{ total_emp }}</div>
+            <div class="kpi-value" id="kpiTotalEmp">{{ total_emp }}</div>
             <div class="kpi-sub">Registered workforce</div>
           </div>
           <div class="kpi-icon-box badge-soft-primary">
@@ -40,8 +40,8 @@
         <div class="d-flex justify-content-between align-items-start gap-2">
           <div>
             <div class="kpi-label">Present Today</div>
-            <div class="kpi-value text-success">{{ present_today }}</div>
-            <div class="kpi-sub">{{ att_rate }}% attendance rate</div>
+            <div class="kpi-value text-success" id="kpiPresentToday">{{ present_today }}</div>
+            <div class="kpi-sub"><span id="kpiAttRate">{{ att_rate }}</span>% attendance rate</div>
           </div>
           <div class="kpi-icon-box badge-soft-success">
             <i class="fa-solid fa-user-check"></i>
@@ -55,7 +55,7 @@
         <div class="d-flex justify-content-between align-items-start gap-2">
           <div>
             <div class="kpi-label">Absent Today</div>
-            <div class="kpi-value text-danger">{{ absent_today }}</div>
+            <div class="kpi-value text-danger" id="kpiAbsentToday">{{ absent_today }}</div>
             <div class="kpi-sub">No check-in logged</div>
           </div>
           <div class="kpi-icon-box badge-soft-danger">
@@ -70,7 +70,7 @@
         <div class="d-flex justify-content-between align-items-start gap-2">
           <div>
             <div class="kpi-label">Unknown Faces</div>
-            <div class="kpi-value text-warning">{{ unknown_faces }}</div>
+            <div class="kpi-value text-warning" id="kpiUnknownFaces">{{ unknown_faces }}</div>
             <div class="kpi-sub">Unrecognized detections</div>
           </div>
           <div class="kpi-icon-box badge-soft-warning">
@@ -85,7 +85,7 @@
         <div class="d-flex justify-content-between align-items-start gap-2">
           <div>
             <div class="kpi-label">Active Cameras</div>
-            <div class="kpi-value">{{ active_cams }}<span class="fs-6 fw-normal text-body-secondary">/{{ total_cams }}</span></div>
+            <div class="kpi-value" id="kpiActiveCams">{{ active_cams }}<span class="fs-6 fw-normal text-body-secondary">/{{ total_cams }}</span></div>
             <div class="kpi-sub">Primary &amp; fallback feed</div>
           </div>
           <div class="kpi-icon-box badge-soft-info">
@@ -100,7 +100,7 @@
         <div class="d-flex justify-content-between align-items-start gap-2">
           <div>
             <div class="kpi-label">Security Alerts</div>
-            <div class="kpi-value {{ 'text-danger' if alert_count|int > 0 else '' }}">{{ alert_count }}</div>
+            <div class="kpi-value {{ 'text-danger' if alert_count|int > 0 else '' }}" id="kpiActiveAlerts">{{ alert_count }}</div>
             <div class="kpi-sub">
               <a href="{{ url_for('security_alerts') }}" class="text-decoration-none">Review incidents &rarr;</a>
             </div>
@@ -191,12 +191,17 @@
         <div class="surface-card-header">
           <h2 class="surface-card-title">
             <i class="fa-solid fa-video text-info"></i>
-            <span>Live Camera Preview</span>
+            <span>Live Camera Feeds</span>
           </h2>
           <div class="d-flex align-items-center gap-2">
+            {% if cameras|default([])|length > 1 %}
+              <button type="button" id="toggleGridModeBtn" class="btn btn-sm btn-outline-info" title="Switch between all-feeds grid and single focus">
+                <i class="fa-solid fa-table-cells-large me-1"></i>Grid
+              </button>
+            {% endif %}
             <select id="cameraSourceSelect" class="form-select form-select-sm" style="width: auto;" aria-label="Select Camera">
-              {% for cam in cameras|default([{'index': 0, 'name': 'Cam #0 - Main Entrance'}, {'index': 1, 'name': 'Cam #1 - Fallback Gate'}]) %}
-                <option value="{{ cam.index }}">{{ cam.name }}</option>
+              {% for cam in cameras|default([{'id': 'cam_0', 'index': 'cam_0', 'name': 'Cam #0 - Main Entrance'}]) %}
+                <option value="{{ cam.id|default(cam.index) }}">{{ cam.name }}</option>
               {% endfor %}
             </select>
             <a href="{{ url_for('recognition') }}" class="btn btn-sm btn-primary">
@@ -206,7 +211,33 @@
         </div>
 
         <div class="p-3 flex-grow-1 d-flex flex-column justify-content-between gap-3">
-          <div class="camera-viewport">
+          {% set multi_cam = (cameras|default([])|length > 1) %}
+          <div id="multiCameraGrid" class="row g-2 {{ '' if multi_cam else 'd-none' }}" data-snapshot-base="/api/cameras/__CAM__/snapshot.jpg">
+            {% for cam in cameras|default([]) %}
+              {% set cid = cam.id|default(cam.index) %}
+              <div class="col-6">
+                <div class="border rounded-3 overflow-hidden bg-dark position-relative cam-grid-tile" style="cursor: pointer;" data-cam-id="{{ cid }}" title="Click to focus {{ cam.name }}">
+                  <div class="d-flex justify-content-between align-items-center px-2 py-1 bg-dark bg-opacity-75 text-light small" style="font-size: 0.72rem;">
+                    <span class="text-truncate fw-semibold">{{ cam.name }}</span>
+                    <span class="badge rounded-pill {{ 'bg-success' if cam.online else 'bg-secondary' }}" data-cam-badge="{{ cid }}">{{ cam.status|default('ONLINE' if cam.online else 'OFFLINE') }}</span>
+                  </div>
+                  <img
+                    class="w-100 d-block cam-grid-img"
+                    style="aspect-ratio: 16 / 9; object-fit: cover;"
+                    data-cam-id="{{ cid }}"
+                    src="{{ url_for('api_camera_snapshot', camera_id=cid) }}"
+                    alt="{{ cam.name }}"
+                  />
+                  <div class="px-2 py-1 bg-dark bg-opacity-75 text-light d-flex justify-content-between" style="font-size: 0.68rem;">
+                    <span data-cam-fps="{{ cid }}">{{ cam.pipeline_fps|default(0) }} FPS</span>
+                    <span data-cam-ms="{{ cid }}">{{ cam.inference_ms|default(0) }} ms</span>
+                  </div>
+                </div>
+              </div>
+            {% endfor %}
+          </div>
+
+          <div id="singleFocusViewport" class="camera-viewport {{ 'd-none' if multi_cam else '' }}">
             <div class="camera-hud-top">
               <span id="cameraFeedStatusPill" class="hud-pill">
                 <span class="status-dot online"></span>
@@ -214,13 +245,13 @@
               </span>
               <span class="hud-pill">
                 <i class="fa-solid fa-microchip text-info"></i>
-                <span>YOLOv8 + CLAHE</span>
+                <span>YOLOv8 + GPU/CPU</span>
               </span>
             </div>
 
             <img
               id="liveCameraStream"
-              src="{{ camera_stream_url|default(url_for('video_feed')) }}"
+              src="{{ '' if multi_cam else camera_stream_url|default(url_for('video_feed')) }}"
               data-stream-base="{{ camera_stream_url|default(url_for('video_feed')) }}"
               alt="Live AI Surveillance Stream"
             />
@@ -237,29 +268,29 @@
               </button>
             </div>
 
-            <div class="camera-hud-bottom">
-              <span class="hud-pill">Occupancy: {{ kpi.get('current_occupancy', 0) }}</span>
-              <span class="hud-pill">Entries: {{ kpi.get('total_entries', 0) }} &middot; Exits: {{ kpi.get('total_exits', 0) }}</span>
+            <div class="camera-hud-bottom {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui>
+              <span class="hud-pill">Occupancy: <span id="hudOccText">{{ kpi.get('current_occupancy', 0) }}</span></span>
+              <span class="hud-pill" id="hudFlowText">Entries: {{ kpi.get('total_entries', 0) }} &middot; Exits: {{ kpi.get('total_exits', 0) }}</span>
             </div>
           </div>
 
-          <div class="row g-2 text-center">
+          <div class="row g-2 text-center {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui>
             <div class="col-4">
               <div class="p-2 rounded-3 border bg-body-tertiary">
                 <div class="small text-body-secondary">Inside Now</div>
-                <div class="fw-bold fs-5 fw-semibold-num">{{ kpi.get('current_occupancy', 0) }}</div>
+                <div class="fw-bold fs-5 fw-semibold-num" id="kpiInsideNow">{{ kpi.get('current_occupancy', 0) }}</div>
               </div>
             </div>
             <div class="col-4">
               <div class="p-2 rounded-3 border bg-body-tertiary">
                 <div class="small text-body-secondary">Known Inside</div>
-                <div class="fw-bold fs-5 text-success fw-semibold-num">{{ kpi.get('known_inside', 0) }}</div>
+                <div class="fw-bold fs-5 text-success fw-semibold-num" id="kpiKnownInside">{{ kpi.get('known_inside', 0) }}</div>
               </div>
             </div>
             <div class="col-4">
               <div class="p-2 rounded-3 border bg-body-tertiary">
                 <div class="small text-body-secondary">Peak Today</div>
-                <div class="fw-bold fs-5 text-primary fw-semibold-num">{{ kpi.get('peak_occupancy', 0) }}</div>
+                <div class="fw-bold fs-5 text-primary fw-semibold-num" id="kpiPeakToday">{{ kpi.get('peak_occupancy', 0) }}</div>
               </div>
             </div>
           </div>

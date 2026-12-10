@@ -45,6 +45,81 @@
     </div>
   </div>
 
+  <!-- GPU & Multi-Camera Pipeline Telemetry -->
+  {% set gpu = hm.get('gpu', {}) %}
+  <div class="surface-card mb-4">
+    <div class="surface-card-header">
+      <h2 class="surface-card-title">
+        <i class="fa-solid fa-bolt text-warning"></i>
+        <span>GPU Compute &amp; Multi-Camera Pipeline Health</span>
+      </h2>
+      <div class="d-flex flex-wrap align-items-center gap-2">
+        {% if current_role in ('Administrator', 'Security Officer') %}
+          <div class="form-check form-switch mb-0 me-2" title="Toggle Inflow/Outflow boundary lines and occupancy counting">
+            <input class="form-check-input" type="checkbox" role="switch" id="systemHealthFlowToggle" data-flow-toggle {% if flow_counting_enabled|default(False) %}checked{% endif %} />
+            <label class="form-check-label small fw-semibold" for="systemHealthFlowToggle">Inflow / Outflow</label>
+          </div>
+        {% endif %}
+        <span class="badge rounded-pill {{ 'badge-soft-success' if gpu.get('cuda_available') else 'badge-soft-warning' }} px-3 py-2">
+          {{ 'CUDA ACTIVE: ' ~ gpu.get('device_name', 'GPU') if gpu.get('cuda_available') else 'CPU MODE' }}
+        </span>
+        <span class="badge rounded-pill badge-soft-info px-3 py-2">
+          PyTorch {{ gpu.get('torch_version', 'unknown') }}
+          {% if gpu.get('cuda_version') %}&middot; CUDA {{ gpu.get('cuda_version') }}{% endif %}
+        </span>
+        {% if gpu.get('vram_total_mb') %}
+          <span class="badge rounded-pill badge-soft-primary px-3 py-2">
+            VRAM: {{ gpu.get('vram_used_mb', 0) }} / {{ gpu.get('vram_total_mb', 0) }} MB
+            {% if gpu.get('gpu_util_pct') is not none %}&middot; Util {{ gpu.get('gpu_util_pct') }}%{% endif %}
+          </span>
+        {% endif %}
+      </div>
+    </div>
+    <div class="table-responsive">
+      <table class="table corporate-table table-sm align-middle mb-0">
+        <thead>
+          <tr>
+            <th>Camera</th>
+            <th>Status</th>
+            <th>Role / Mode</th>
+            <th>Source</th>
+            <th>Capture / AI FPS</th>
+            <th>Latency</th>
+            <th>Dropped</th>
+            <th>Reconnects</th>
+            <th>Device</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for cam in hm.get('cameras', []) %}
+            <tr>
+              <td class="fw-semibold">{{ cam.name }} <div class="small text-body-secondary"><code>{{ cam.id|default(cam.index) }}</code></div></td>
+              <td>
+                <span class="badge rounded-pill {{ 'badge-soft-success' if cam.online else 'badge-soft-warning' }}">
+                  {{ cam.status|default('ONLINE' if cam.online else 'OFFLINE') }}
+                </span>
+                {% if cam.last_error %}
+                  <div class="small text-warning">{{ cam.last_error }}</div>
+                {% endif %}
+              </td>
+              <td class="small">{{ cam.role|default('entry_exit') }} / {{ cam.direction_mode|default('bidirectional') }}</td>
+              <td class="small"><code>{{ cam.masked_source|default(cam.index) }}</code></td>
+              <td class="small fw-semibold-num">{{ cam.capture_fps|default(0) }} / {{ cam.pipeline_fps|default(0) }} FPS</td>
+              <td class="small fw-semibold-num">{{ cam.inference_ms|default(0) }} ms</td>
+              <td class="small fw-semibold-num">{{ cam.dropped_frames|default(0) }}</td>
+              <td class="small fw-semibold-num">{{ cam.reconnect_count|default(0) }}</td>
+              <td class="small"><code>{{ cam.device|default('auto') }}{% if cam.half %} (FP16){% endif %}</code></td>
+            </tr>
+          {% else %}
+            <tr>
+              <td colspan="9" class="text-center py-3 text-body-secondary small">No cameras active (standby or cloud dashboard mode).</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
   <!-- AI Engine Readiness & Database Backup Scheduler -->
   <div class="row g-4 mb-4">
     <div class="col-12 col-xl-5">
@@ -104,6 +179,7 @@
             </span>
             {% if can_admin_system|default(False) %}
               <form method="POST" action="{{ url_for('trigger_backup') }}" class="d-inline">
+                {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
                 <button type="submit" class="btn btn-sm btn-success fw-semibold">
                   <i class="fa-solid fa-floppy-disk me-1"></i>Backup Now
                 </button>
@@ -139,6 +215,7 @@
                           <i class="fa-solid fa-download"></i>
                         </a>
                         <form method="POST" action="{{ url_for('restore_backup') }}" class="d-inline" onsubmit="return confirm('Restore database from {{ b.filename }}? A pre-restore snapshot will be saved automatically.');">
+                          {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
                           <input type="hidden" name="backup_filename" value="{{ b.filename }}" />
                           <button type="submit" class="btn btn-sm btn-outline-warning" title="Restore">
                             <i class="fa-solid fa-rotate-left"></i>
@@ -180,32 +257,59 @@
             <tr>
               <th>Username</th>
               <th>Role</th>
-              <th>Password Status</th>
+              <th>Status</th>
               <th>Last Login</th>
-              <th class="text-end">Reset Password</th>
+              <th>Reset Password</th>
+              <th class="text-end">Lifecycle</th>
             </tr>
           </thead>
           <tbody>
             {% for u in users|default([]) %}
+              {% set u_active = u.get('is_active', 1)|int == 1 %}
               <tr>
                 <td class="fw-semibold">{{ u.username }}</td>
                 <td>
-                  <span class="badge rounded-pill {{ 'badge-soft-danger' if u.role == 'Administrator' else ('badge-soft-warning' if u.role == 'Security Officer' else 'badge-soft-info') }}">
-                    {{ u.role }}
-                  </span>
+                  <form method="POST" action="{{ url_for('update_user_role', user_id=u.id) }}" class="d-inline-flex align-items-center gap-1">
+                    {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
+                    <select name="role" class="form-select form-select-sm" style="width: auto;" aria-label="Role for {{ u.username }}">
+                      {% for r in valid_roles|default(['Administrator', 'Security Officer', 'Viewer']) %}
+                        <option value="{{ r }}" {% if u.role == r %}selected{% endif %}>{{ r }}</option>
+                      {% endfor %}
+                    </select>
+                    <button type="submit" class="btn btn-sm btn-outline-primary" title="Save Role">
+                      <i class="fa-solid fa-check"></i>
+                    </button>
+                  </form>
                 </td>
                 <td>
-                  {% if u.must_change_password %}
+                  {% if not u_active %}
+                    <span class="badge badge-soft-danger rounded-pill">Inactive</span>
+                  {% elif u.must_change_password %}
                     <span class="badge badge-soft-warning rounded-pill">Change Required</span>
                   {% else %}
                     <span class="badge badge-soft-success rounded-pill">Active</span>
                   {% endif %}
                 </td>
                 <td class="small fw-semibold-num">{{ u.last_login or 'Never' }}</td>
-                <td class="text-end">
-                  <form method="POST" action="{{ url_for('reset_user_password', user_id=u.id) }}" class="d-inline-flex gap-1 justify-content-end">
-                    <input type="password" name="temp_password" class="form-control form-control-sm" style="width: 170px;" placeholder="Temp strong password" minlength="8" required />
+                <td>
+                  <form method="POST" action="{{ url_for('reset_user_password', user_id=u.id) }}" class="d-inline-flex gap-1">
+                    {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
+                    <input type="password" name="temp_password" class="form-control form-control-sm" style="width: 150px;" placeholder="Temp password" minlength="8" required />
                     <button type="submit" class="btn btn-sm btn-outline-secondary">Reset</button>
+                  </form>
+                </td>
+                <td class="text-end text-nowrap">
+                  <form method="POST" action="{{ url_for('toggle_user_active', user_id=u.id) }}" class="d-inline">
+                    {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
+                    <button type="submit" class="btn btn-sm {{ 'btn-outline-warning' if u_active else 'btn-outline-success' }}" title="{{ 'Deactivate' if u_active else 'Activate' }}">
+                      <i class="fa-solid {{ 'fa-user-slash' if u_active else 'fa-user-check' }}"></i>
+                    </button>
+                  </form>
+                  <form method="POST" action="{{ url_for('delete_user_account', user_id=u.id) }}" class="d-inline" onsubmit="return confirm('Delete user account {{ u.username }}?');">
+                    {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
+                    <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete User">
+                      <i class="fa-solid fa-trash"></i>
+                    </button>
                   </form>
                 </td>
               </tr>
@@ -276,6 +380,7 @@
       <div class="modal-dialog modal-dialog-centered">
         <div class="modal-content">
           <form method="POST" action="{{ url_for('create_user') }}">
+            {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
             <div class="modal-header">
               <h5 class="modal-title fw-bold">Create Console Account</h5>
               <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>

@@ -1,0 +1,471 @@
+"""
+Staged Face Recognition Backends (LBPH, OpenCV YuNet+SFace, ArcFace ONNX)
+=========================================================================
+Preserves face_quality.py, anti_spoofing.py, and multi-frame voting while
+providing a unified `recognize_in_person_crop()` and embedding gallery pipeline.
+"""
+
+import json
+import logging
+import os
+
+import cv2
+import numpy as np
+
+from database.db_manager import get_face_database_dir, get_face_trainer_path, get_label_map_path
+
+log = logging.getLogger("visionguard.recognition")
+
+ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+def _default_onnx_dir():
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "onnx")
+
+
+def _cosine_similarity(vec_a, vec_b):
+    a = np.asarray(vec_a, dtype=np.float32).reshape(-1)
+    b = np.asarray(vec_b, dtype=np.float32).reshape(-1)
+    na = float(np.linalg.norm(a))
+    nb = float(np.linalg.norm(b))
+    if na <= 1e-8 or nb <= 1e-8:
+        return 0.0
+    return float(np.dot(a, b) / (na * nb))
+
+
+class StagedFaceRecognizer:
+    """
+    Unified face recognizer supporting:
+      - 'lbph'         (Stage A: Haar + CLAHE + OpenCV LBPH, always available fallback)
+      - 'sface'        (Stage B: OpenCV YuNet + SFace ONNX, CPU, permissive license)
+      - 'arcface_onnx' (Stage C: ONNX Runtime CUDA/CPU ArcFace embeddings)
+    """
+
+    def __init__(self, db, settings=None):
+        self.db = db
+        cfg = (settings or {}).get("recognition", {})
+        self.requested_backend = str(cfg.get("backend", "lbph")).strip().lower() or "lbph"
+        self.conf_threshold = float(cfg.get("confidence_threshold", 150.0))
+        self.direct_fallback_threshold = float(cfg.get("direct_fallback_threshold", 105.0))
+        self.clahe_clip_limit = float(cfg.get("clahe_clip_limit", 2.0))
+        self.low_light_luma_threshold = float(cfg.get("low_light_luma_threshold", 75.0))
+
+        self.similarity_threshold = float(cfg.get("similarity_threshold", 0.38))
+        self.margin_threshold = float(cfg.get("margin_threshold", 0.05))
+        self.onnx_dir = cfg.get("onnx_dir") or _default_onnx_dir()
+
+        self.clahe = cv2.createCLAHE(clipLimit=self.clahe_clip_limit, tileGridSize=(8, 8))
+        self.active_backend = "lbph"
+
+        # Stage A state
+        self.lbph_recognizer = None
+        self.face_cascade = None
+        self.label_map = {}
+        self._unknown_emp_warned = set()
+
+        # Stage B / C state
+        self._yunet = None
+        self._sface = None
+        self._ort_session = None
+        self._ort_input_name = None
+        self._ort_provider = None
+        self._gallery = {}  # employee_id -> list[np.ndarray]
+
+        self.reload()
+
+    def reload(self):
+        """Initialize the requested backend (and always load LBPH as fallback)."""
+        self._init_lbph()
+        self.active_backend = "lbph"
+
+        if self.requested_backend == "sface":
+            if self._init_sface():
+                self.active_backend = "sface"
+                self._load_gallery("sface")
+            else:
+                log.warning("Requested 'sface' backend unavailable; falling back to 'lbph'")
+        elif self.requested_backend == "arcface_onnx":
+            if self._init_arcface_onnx():
+                self.active_backend = "arcface_onnx"
+                self._load_gallery("arcface_onnx")
+            else:
+                log.warning("Requested 'arcface_onnx' backend unavailable; falling back to 'lbph'")
+
+        return self.active_backend
+
+    # ------------------------------------------------------------------
+    # Stage A: LBPH (Baseline & Fallback)
+    # ------------------------------------------------------------------
+    def _init_lbph(self):
+        self.lbph_recognizer = None
+        self.face_cascade = None
+        self.label_map = {}
+        try:
+            if not hasattr(cv2, "face"):
+                return False
+            rec = cv2.face.LBPHFaceRecognizer_create()
+            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            trainer_path = get_face_trainer_path()
+            if not os.path.exists(trainer_path):
+                alt_trainer = os.path.join(base_dir, "models", "face_trainer.yml")
+                trainer_path = alt_trainer if os.path.exists(alt_trainer) else None
+
+            lm_candidates = []
+            if trainer_path:
+                lm_candidates.append(os.path.join(os.path.dirname(trainer_path), "label_map.json"))
+            lm_candidates.extend([get_label_map_path(), os.path.join(base_dir, "models", "label_map.json")])
+            for lm_path in lm_candidates:
+                if lm_path and os.path.exists(lm_path):
+                    try:
+                        with open(lm_path, "r", encoding="utf-8") as f:
+                            raw = json.load(f)
+                        self.label_map = {str(k): str(v) for k, v in raw.items()}
+                        break
+                    except Exception:
+                        pass
+
+            if trainer_path and os.path.exists(trainer_path):
+                rec.read(trainer_path)
+                self.lbph_recognizer = rec
+                self.face_cascade = cv2.CascadeClassifier(
+                    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+                )
+                return True
+        except Exception as exc:
+            log.warning("LBPH init warning: %s", exc)
+        return False
+
+    def _preprocess_gray(self, bgr_crop):
+        gray_raw = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2GRAY)
+        is_low_light = float(np.mean(gray_raw)) < self.low_light_luma_threshold
+        if is_low_light:
+            inv_gamma = 1.0 / 1.6
+            lut = np.array([((i / 255.0) ** inv_gamma) * 255 for i in range(256)], dtype=np.uint8)
+            gray_raw = cv2.LUT(gray_raw, lut)
+        return self.clahe.apply(gray_raw), is_low_light
+
+    def _resolve_lbph_label(self, label, conf, max_conf=None):
+        threshold = self.conf_threshold if max_conf is None else max_conf
+        if conf >= threshold:
+            return None
+        emp_id = self.label_map.get(str(label))
+        if not emp_id:
+            return None
+        emp = self.db.get_employee(emp_id)
+        if emp is None:
+            if emp_id not in self._unknown_emp_warned:
+                self._unknown_emp_warned.add(emp_id)
+                log.warning("Ignoring LBPH match for non-existent employee '%s'", emp_id)
+            return None
+        return "KNOWN", emp_id, emp["name"], float(conf)
+
+    def _recognize_lbph(self, crop):
+        if self.lbph_recognizer is None or self.face_cascade is None:
+            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
+
+        crop_h, crop_w = crop.shape[:2]
+        gray, is_low_light = self._preprocess_gray(crop)
+        min_neighbors = 3 if is_low_light else 4
+        faces = self.face_cascade.detectMultiScale(
+            gray, scaleFactor=1.1, minNeighbors=min_neighbors, minSize=(30, 30)
+        )
+        if len(faces) == 0 and min_neighbors > 3:
+            faces = self.face_cascade.detectMultiScale(
+                gray, scaleFactor=1.1, minNeighbors=3, minSize=(30, 30)
+            )
+
+        if len(faces) > 0:
+            sorted_faces = sorted(
+                faces,
+                key=lambda f: (0 if (f[1] + f[3] * 0.5) <= crop_h * 0.70 else 1, -(f[2] * f[3])),
+            )
+            best_resolved = None
+            for (fx, fy, fw, fh) in sorted_faces:
+                face_roi = cv2.resize(gray[fy : fy + fh, fx : fx + fw], (200, 200))
+                face_roi = self.clahe.apply(face_roi)
+                label, conf = self.lbph_recognizer.predict(face_roi)
+                resolved = self._resolve_lbph_label(label, conf)
+                if resolved and (best_resolved is None or resolved[3] < best_resolved[3]):
+                    best_resolved = resolved
+            if best_resolved is not None:
+                return best_resolved
+        else:
+            if crop_h > crop_w * 1.4:
+                upper_h = min(crop_h, max(int(crop_h * 0.55), int(crop_w * 1.1)))
+                fallback_gray = gray[:upper_h, :]
+            else:
+                fallback_gray = gray
+            direct_roi = cv2.resize(fallback_gray, (200, 200))
+            direct_roi = self.clahe.apply(direct_roi)
+            label, conf = self.lbph_recognizer.predict(direct_roi)
+            resolved = self._resolve_lbph_label(label, conf, max_conf=self.direct_fallback_threshold)
+            if resolved:
+                return resolved
+
+        return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
+
+    # ------------------------------------------------------------------
+    # Stage B: OpenCV YuNet + SFace
+    # ------------------------------------------------------------------
+    def _init_yunet(self):
+        if not hasattr(cv2, "FaceDetectorYN"):
+            return False
+        det_path = os.path.join(self.onnx_dir, "face_detection_yunet_2023mar.onnx")
+        if not os.path.isfile(det_path):
+            return False
+        try:
+            self._yunet = cv2.FaceDetectorYN.create(det_path, "", (320, 320), 0.55, 0.3, 5000)
+            return True
+        except Exception as exc:
+            log.warning("YuNet init failed: %s", exc)
+            self._yunet = None
+            return False
+
+    def _init_sface(self):
+        if not hasattr(cv2, "FaceRecognizerSF") or not self._init_yunet():
+            return False
+        rec_path = os.path.join(self.onnx_dir, "face_recognition_sface_2021dec.onnx")
+        if not os.path.isfile(rec_path):
+            return False
+        try:
+            self._sface = cv2.FaceRecognizerSF.create(rec_path, "")
+            return True
+        except Exception as exc:
+            log.warning("SFace init failed: %s", exc)
+            self._sface = None
+            return False
+
+    # ------------------------------------------------------------------
+    # Stage C: ONNX Runtime GPU ArcFace
+    # ------------------------------------------------------------------
+    def _init_arcface_onnx(self):
+        rec_path = os.path.join(self.onnx_dir, "arcface.onnx")
+        if not os.path.isfile(rec_path):
+            return False
+        try:
+            # Preload PyTorch CUDA/cuDNN DLLs when available before importing onnxruntime
+            try:
+                import torch  # noqa: F401
+            except Exception:
+                pass
+            import onnxruntime as ort
+
+            if hasattr(ort, "preload_dlls"):
+                try:
+                    ort.preload_dlls()
+                except Exception:
+                    pass
+
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            self._ort_session = ort.InferenceSession(rec_path, providers=providers)
+            active = self._ort_session.get_providers()
+            self._ort_provider = active[0] if active else "CPUExecutionProvider"
+            self._ort_input_name = self._ort_session.get_inputs()[0].name
+            log.info("ArcFace ONNX initialized with provider: %s", self._ort_provider)
+            self._init_yunet()
+            return True
+        except Exception as exc:
+            log.warning("ArcFace ONNX init failed: %s", exc)
+            self._ort_session = None
+            return False
+
+    # ------------------------------------------------------------------
+    # Embedding Extraction & Margin-Checked Gallery Matching
+    # ------------------------------------------------------------------
+    def _detect_largest_face_sface(self, bgr_img):
+        h, w = bgr_img.shape[:2]
+        if h < 20 or w < 20 or self._yunet is None:
+            return None, bgr_img
+
+        # Try full crop first
+        self._yunet.setInputSize((w, h))
+        _, faces = self._yunet.detect(bgr_img)
+        if faces is not None and len(faces) > 0:
+            best = max(faces, key=lambda r: float(r[2]) * float(r[3]))
+            return best, bgr_img
+
+        # If full-body portrait, focus on upper 60% head region
+        if h > w * 1.25:
+            head_crop = bgr_img[: max(40, int(h * 0.62)), :]
+            hh, hw = head_crop.shape[:2]
+            self._yunet.setInputSize((hw, hh))
+            _, faces_h = self._yunet.detect(head_crop)
+            if faces_h is not None and len(faces_h) > 0:
+                best = max(faces_h, key=lambda r: float(r[2]) * float(r[3]))
+                return best, head_crop
+
+        # Padded fallback for tightly cropped enrollment portraits
+        pad = max(24, int(min(h, w) * 0.25))
+        padded = cv2.copyMakeBorder(bgr_img, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+        ph, pw = padded.shape[:2]
+        self._yunet.setInputSize((pw, ph))
+        _, faces_p = self._yunet.detect(padded)
+        if faces_p is not None and len(faces_p) > 0:
+            best = max(faces_p, key=lambda r: float(r[2]) * float(r[3]))
+            return best, padded
+
+        return None, bgr_img
+
+    def extract_embedding(self, bgr_img, allow_unaligned=True):
+        """Extract a normalized 1D float32 embedding for the active embedding backend."""
+        if bgr_img is None or getattr(bgr_img, "size", 0) == 0:
+            return None
+
+        if self.active_backend == "sface" and self._sface is not None:
+            face_row, ref_img = self._detect_largest_face_sface(bgr_img)
+            if face_row is not None:
+                aligned = self._sface.alignCrop(ref_img, face_row)
+            elif allow_unaligned:
+                aligned = cv2.resize(bgr_img, (112, 112))
+            else:
+                return None
+            feat = self._sface.feature(aligned).reshape(-1).astype(np.float32)
+            norm = float(np.linalg.norm(feat))
+            return (feat / norm) if norm > 1e-8 else None
+
+        if self.active_backend == "arcface_onnx" and self._ort_session is not None:
+            face_row, ref_img = self._detect_largest_face_sface(bgr_img)
+            if face_row is not None:
+                x, y, fw, fh = [int(v) for v in face_row[:4]]
+                x1, y1 = max(0, x), max(0, y)
+                x2, y2 = min(ref_img.shape[1], x1 + max(1, fw)), min(ref_img.shape[0], y1 + max(1, fh))
+                roi = ref_img[y1:y2, x1:x2]
+            elif allow_unaligned:
+                roi = bgr_img
+            else:
+                return None
+            if roi.size == 0:
+                return None
+            rgb = cv2.cvtColor(cv2.resize(roi, (112, 112)), cv2.COLOR_BGR2RGB).astype(np.float32)
+            rgb = (rgb - 127.5) / 128.0
+            blob = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...]
+            out = self._ort_session.run(None, {self._ort_input_name: blob})[0].reshape(-1).astype(np.float32)
+            norm = float(np.linalg.norm(out))
+            return (out / norm) if norm > 1e-8 else None
+
+        return None
+
+    def _load_gallery(self, model_name):
+        self._gallery = {}
+        if not hasattr(self.db, "get_face_embeddings"):
+            return
+        rows = self.db.get_face_embeddings(model_name=model_name)
+        for r in rows:
+            eid = r["employee_id"]
+            vec = np.frombuffer(r["embedding"], dtype=np.float32).copy()
+            if vec.size > 0:
+                self._gallery.setdefault(eid, []).append(vec)
+
+    def match_embedding(self, query_vec):
+        """
+        Match embedding against gallery using max similarity per employee,
+        requiring score >= similarity_threshold and best - second_best >= margin_threshold.
+        """
+        if query_vec is None or not self._gallery:
+            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
+
+        scores = []
+        for eid, vecs in self._gallery.items():
+            best_for_emp = max(_cosine_similarity(query_vec, v) for v in vecs)
+            scores.append((best_for_emp, eid))
+        scores.sort(reverse=True)
+
+        best_score, best_eid = scores[0]
+        second_score = scores[1][0] if len(scores) > 1 else -1.0
+
+        if best_score < self.similarity_threshold:
+            return "UNKNOWN", "UNKNOWN", "Unknown Person", float(best_score)
+        if len(scores) > 1 and (best_score - second_score) < self.margin_threshold:
+            return "UNKNOWN", "UNKNOWN", "Unknown Person", float(best_score)
+
+        emp = self.db.get_employee(best_eid)
+        if emp is None or int(emp.get("is_active", 1) or 1) == 0:
+            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
+
+        # Convert cosine similarity [0..1] to pseudo-distance compatible with confidence display
+        # OR store raw similarity; keep negative/scaled metric cleanly via db/UI.
+        return "KNOWN", best_eid, emp["name"], round(float(best_score), 4)
+
+    def rebuild_embeddings(self, face_db_dir=None):
+        """Extract and persist embeddings for all employees in face_database/."""
+        if self.active_backend not in ("sface", "arcface_onnx"):
+            return 0
+        root = face_db_dir or get_face_database_dir()
+        if not os.path.isdir(root):
+            return 0
+        if hasattr(self.db, "clear_face_embeddings"):
+            self.db.clear_face_embeddings(model_name=self.active_backend)
+
+        saved = 0
+        for emp_id in sorted(os.listdir(root)):
+            emp_dir = os.path.join(root, emp_id)
+            if not os.path.isdir(emp_dir):
+                continue
+            if self.db.get_employee(emp_id) is None:
+                continue
+            for fname in sorted(os.listdir(emp_dir)):
+                if os.path.splitext(fname)[1].lower() not in ALLOWED_IMAGE_EXTENSIONS:
+                    continue
+                img = cv2.imread(os.path.join(emp_dir, fname))
+                if img is None:
+                    continue
+                vec = self.extract_embedding(img, allow_unaligned=True)
+                if vec is not None and hasattr(self.db, "save_face_embedding"):
+                    self.db.save_face_embedding(
+                        employee_id=emp_id,
+                        model_name=self.active_backend,
+                        model_version="v1",
+                        embedding_bytes=vec.astype(np.float32).tobytes(),
+                        quality_score=1.0,
+                        source_file=fname,
+                    )
+                    saved += 1
+        self._load_gallery(self.active_backend)
+        return saved
+
+    def add_gallery_embedding(self, employee_id, bgr_img, source_file="", db_writer=None):
+        """Extract and incrementally store a new verified embedding for an active employee."""
+        if self.active_backend not in ("sface", "arcface_onnx"):
+            return False
+        vec = self.extract_embedding(bgr_img, allow_unaligned=False)
+        if vec is None:
+            return False
+        emb_bytes = vec.astype(np.float32).tobytes()
+        if db_writer is not None:
+            db_writer.enqueue(
+                "save_face_embedding",
+                employee_id=str(employee_id),
+                model_name=self.active_backend,
+                model_version="v1",
+                embedding_bytes=emb_bytes,
+                quality_score=1.0,
+                source_file=str(source_file or ""),
+            )
+        elif hasattr(self.db, "save_face_embedding"):
+            self.db.save_face_embedding(
+                employee_id=str(employee_id),
+                model_name=self.active_backend,
+                model_version="v1",
+                embedding_bytes=emb_bytes,
+                quality_score=1.0,
+                source_file=str(source_file or ""),
+            )
+        self._gallery.setdefault(str(employee_id), []).append(vec)
+        return True
+
+    def recognize_crop(self, bgr_crop):
+        """Recognize a person inside a BGR bounding-box crop."""
+        if bgr_crop is None or getattr(bgr_crop, "size", 0) == 0:
+            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
+        if self.active_backend in ("sface", "arcface_onnx"):
+            vec = self.extract_embedding(bgr_crop, allow_unaligned=False)
+            if vec is None:
+                return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
+            res = self.match_embedding(vec)
+            if res[0] == "KNOWN":
+                return res
+            # Fallback to LBPH if gallery is empty for embedding backend
+            if not self._gallery:
+                return self._recognize_lbph(bgr_crop)
+            return res
+        return self._recognize_lbph(bgr_crop)

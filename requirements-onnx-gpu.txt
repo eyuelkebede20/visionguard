@@ -1,0 +1,2 @@
+# Optional Stage C ArcFace ONNX GPU inference
+onnxruntime-gpu>=1.18.0

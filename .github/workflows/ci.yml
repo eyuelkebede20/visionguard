@@ -1,0 +1,61 @@
+name: VisionGuard AI CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest ruff
+          pip uninstall -y opencv-python || true
+          pip install --force-reinstall --no-deps "opencv-contrib-python>=4.10.0"
+      - name: Compile check
+        run: python -m compileall -q app.py wsgi.py edge_sync.py occupancy_tracker.py database models registration utils tests
+      - name: Lint with ruff
+        run: ruff check .
+      - name: Run pytest suite
+        run: pytest -v
+      - name: Run occupancy verification suite
+        run: python test_occupancy_system.py
+
+  postgres-contract:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: vg_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL_TEST: postgresql://postgres:test@localhost:5432/vg_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install cloud + test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-cloud.txt pytest ruff
+      - name: Lint the data layer
+        run: ruff check database tests/test_postgres_contract.py
+      - name: Postgres contract tests
+        run: pytest -q tests/test_postgres_contract.py

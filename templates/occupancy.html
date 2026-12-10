@@ -20,6 +20,27 @@
   {% set util_clamped = 100 if util_pct > 100 else util_pct %}
   {% set events = occupancy_events|default([]) %}
 
+  <div class="surface-card p-3 mb-4 d-flex flex-wrap justify-content-between align-items-center gap-3">
+    <div>
+      <div class="fw-bold d-flex align-items-center gap-2">
+        <i class="fa-solid fa-arrows-left-right text-primary"></i>
+        <span>Inflow / Outflow Boundary Counting</span>
+        <span class="badge rounded-pill {{ 'badge-soft-success' if flow_counting_enabled|default(False) else 'badge-soft-secondary' }}" data-flow-status-badge>
+          {{ 'ENABLED' if flow_counting_enabled|default(False) else 'PAUSED' }}
+        </span>
+      </div>
+      <div class="small text-body-secondary">
+        Toggle whether boundary lines (INFLOW / OUTFLOW) and entry/exit occupancy counters run on live camera streams.
+      </div>
+    </div>
+    {% if current_role in ('Administrator', 'Security Officer') %}
+      <div class="form-check form-switch mb-0">
+        <input class="form-check-input" type="checkbox" role="switch" id="occupancyFlowToggle" data-flow-toggle {% if flow_counting_enabled|default(False) %}checked{% endif %} />
+        <label class="form-check-label small fw-semibold" for="occupancyFlowToggle">Enable Inflow / Outflow</label>
+      </div>
+    {% endif %}
+  </div>
+
   <!-- Primary Occupancy Metrics -->
   <div class="row g-3 mb-4">
     <div class="col-12 col-sm-6 col-xl-3">
@@ -27,7 +48,7 @@
         <div class="d-flex justify-content-between align-items-start gap-2">
           <div>
             <div class="kpi-label">Current Occupancy</div>
-            <div class="kpi-value">{{ current_occ }}</div>
+            <div class="kpi-value" id="occCurrentVal">{{ current_occ }}</div>
             <div class="kpi-sub">Capacity limit: {{ cap_limit }} ({{ util_pct }}%)</div>
           </div>
           <div class="kpi-icon-box badge-soft-primary">
@@ -42,7 +63,7 @@
         <div class="d-flex justify-content-between align-items-start gap-2">
           <div>
             <div class="kpi-label">Entry Count</div>
-            <div class="kpi-value text-success">{{ entries }}</div>
+            <div class="kpi-value text-success" id="occEntriesVal">{{ entries }}</div>
             <div class="kpi-sub">Total boundary entries today</div>
           </div>
           <div class="kpi-icon-box badge-soft-success">
@@ -57,7 +78,7 @@
         <div class="d-flex justify-content-between align-items-start gap-2">
           <div>
             <div class="kpi-label">Exit Count</div>
-            <div class="kpi-value text-danger">{{ exits }}</div>
+            <div class="kpi-value text-danger" id="occExitsVal">{{ exits }}</div>
             <div class="kpi-sub">Total boundary exits today</div>
           </div>
           <div class="kpi-icon-box badge-soft-danger">
@@ -72,8 +93,8 @@
         <div class="d-flex justify-content-between align-items-start gap-2">
           <div>
             <div class="kpi-label">Peak Occupancy</div>
-            <div class="kpi-value" style="color: #7c3aed;">{{ peak_occ }}</div>
-            <div class="kpi-sub">Known: {{ known_in }} &middot; Unknown: {{ unknown_in }}</div>
+            <div class="kpi-value" id="occPeakVal" style="color: #7c3aed;">{{ peak_occ }}</div>
+            <div class="kpi-sub">Known: <span id="occKnownVal">{{ known_in }}</span> &middot; Unknown: <span id="occUnknownVal">{{ unknown_in }}</span></div>
           </div>
           <div class="kpi-icon-box badge-soft-info">
             <i class="fa-solid fa-chart-line"></i>
@@ -200,6 +221,14 @@
         <button type="button" class="btn btn-sm btn-outline-success" data-export-excel="#occupancyEventsTable" data-filename="occupancy_events">
           <i class="fa-solid fa-file-excel me-1"></i>Excel
         </button>
+        {% if can_admin_system|default(False) %}
+          <form method="POST" action="{{ url_for('reset_occupancy_counts') }}" class="d-inline" onsubmit="return confirm('Reset today\'s occupancy, entry, and exit counters to 0?');">
+            {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
+            <button type="submit" class="btn btn-sm btn-outline-danger">
+              <i class="fa-solid fa-rotate-left me-1"></i>Reset Counts
+            </button>
+          </form>
+        {% endif %}
       </div>
     </div>
 

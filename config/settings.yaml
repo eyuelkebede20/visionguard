@@ -1,11 +1,15 @@
-# AI Human Recognition, Attendance & Occupancy Monitoring System
-# Production Configuration (C:\Users\HP\Desktop\Amsalu\AI_Human_Recognition_System)
+# VisionGuard AI / AI Human Recognition, Attendance & Occupancy Monitoring System
+# Runtime Configuration (loaded dynamically by app.py, occupancy_tracker.py, main.py)
 
 system:
   name: "AI Human Recognition System"
   deployment_mode: "PRODUCTION"
-  version: "3.0"
+  version: "3.1"
   log_level: "INFO"
+
+runtime:
+  multi_camera_enabled: true        # false = rollback to legacy VideoStreamManager
+  waitress_threads: 24              # Keep >= 24 so MJPEG + snapshot polling never starve Waitress
 
 paths:
   temp_dir: "config/temp"
@@ -14,44 +18,119 @@ paths:
   backups_dir: "database/backups"
   pending_snapshots_dir: "reports/pending_snapshots"
 
+inference:
+  device: "auto"                    # "auto" (cuda:0 if available else cpu) | "cuda:0" | "cpu"
+  half_precision: true              # FP16 on CUDA (~2x faster, lower VRAM; ignored on CPU)
+  imgsz: 480                        # YOLO inference resolution in pixels (320, 480, 640)
+  conf: 0.35                        # Person detection confidence threshold (0.10-0.90)
+  iou: 0.50                         # Non-max suppression IoU threshold (0.10-0.90)
+  target_fps_per_camera: 15         # Target AI tracking FPS per active camera
+  backend: "pytorch"                # "pytorch" (default) | "tensorrt" (experimental)
+
 camera:
-  primary_index: 0
-  fallback_index: 1
-  frame_width: 1040
-  frame_height: 560
-  enable_simulated_fallback: true
-  reconnect_attempts: 5
-  reconnect_cooldown_sec: 1.0
+  primary_index: 0                  # Legacy fallback index when `cameras` list is absent
+  fallback_index: 1                 # Secondary index if primary fails
+  frame_width: 1040                 # Target capture width in pixels (320-1920)
+  frame_height: 560                 # Target capture height in pixels (240-1080)
+  enable_simulated_fallback: true   # Fallback to SimulatedCamera when no hardware webcam exists
+  reconnect_attempts: 5             # Reconnect retries before failover
+  reconnect_cooldown_sec: 1.0       # Seconds between reconnect retries
+
+cameras:
+  - id: "cam_0"
+    name: "Main Entrance"
+    source: 0                       # USB index (int), RTSP URL (${CAM0_RTSP_URL}), or video path
+    enabled: true
+    role: "entry_exit"              # entry_exit | attendance_only | monitor_only
+    direction_mode: "bidirectional" # bidirectional | entry_only | exit_only
+    capture_width: 1040
+    capture_height: 560
+    entry_line_ratio: 0.42
+    exit_line_ratio: 0.58
+    hysteresis_ratio: 0.011         # Fraction of frame height (~6 px at 560p)
+    min_displacement_ratio: 0.007   # Fraction of frame height (~4 px at 560p)
+    enable_simulated_fallback: true
+
+  - id: "cam_1"
+    name: "Side Gate"
+    source: "${CAM1_RTSP_URL}"      # Define CAM1_RTSP_URL in .env before setting enabled: true
+    enabled: false
+    role: "entry_exit"
+    direction_mode: "bidirectional"
+    capture_width: 960
+    capture_height: 540
+    entry_line_ratio: 0.45
+    exit_line_ratio: 0.60
+    hysteresis_ratio: 0.011
+    min_displacement_ratio: 0.007
+    enable_simulated_fallback: false
+
+  - id: "cam_test"
+    name: "Replay Test"
+    source: "videos/door_test.mp4"
+    loop: true
+    enabled: false
+    role: "monitor_only"
+    direction_mode: "bidirectional"
+    capture_width: 960
+    capture_height: 540
+    entry_line_ratio: 0.42
+    exit_line_ratio: 0.58
+
+yolo:
+  conf: 0.35                        # Legacy alias for inference.conf
+  iou: 0.50                         # Legacy alias for inference.iou
+  imgsz: 480                        # Legacy alias for inference.imgsz
+
+tracking:
+  flow_counting_enabled: false      # Toggle ON to enable inflow/outflow boundary lines, entry/exit counting & occupancy UI
+  entry_line_ratio: 0.42            # Entry horizontal line position as fraction of frame height (0.10-0.90)
+  exit_line_ratio: 0.58             # Exit horizontal line position as fraction of frame height (0.10-0.90)
+  hysteresis_px: 6                  # Crossing hysteresis dead-zone in pixels (0-40)
+  min_displacement_px: 4            # Minimum vertical movement in pixels to evaluate crossing (1-30)
+  crossing_cooldown_sec: 2.0        # Debounce cooldown in seconds per track between crossings (0.5-10.0)
 
 recognition:
-  confidence_threshold: 150.0
-  direct_fallback_threshold: 105.0
-  vote_threshold: 2
-  max_face_attempts: 15
-  clahe_clip_limit: 2.0
-  low_light_luma_threshold: 75.0
+  backend: "sface"                  # "lbph" (Stage A) | "sface" (Stage B YuNet+SFace) | "arcface_onnx" (Stage C)
+  confidence_threshold: 150.0       # LBPH distance cutoff; lower = stricter match (50.0-180.0)
+  direct_fallback_threshold: 105.0  # Direct crop fallback LBPH cutoff when Haar misses (50.0-140.0)
+  similarity_threshold: 0.38        # Cosine similarity threshold for SFace / ArcFace embeddings
+  margin_threshold: 0.05            # Minimum gap between 1st and 2nd best match
+  vote_threshold: 2                 # Agreeing frames required before confirming KNOWN identity (1-10)
+  max_face_attempts: 15             # Max recognition attempts per track before locking UNKNOWN (1-60)
+  clahe_clip_limit: 2.0             # CLAHE contrast clip limit (1.0-5.0)
+  low_light_luma_threshold: 75.0    # Mean grayscale threshold (0-255) triggering gamma boost
+  auto_collect_enabled: false       # Save verified diverse photos per identified person automatically (opt-in)
+  auto_collect_min_similarity: 0.48 # Minimum SFace/ArcFace cosine similarity to auto-save a sample
+  auto_collect_max_lbph_dist: 65.0  # Maximum LBPH distance (lower=stricter) to auto-save a sample
+  auto_collect_cooldown_sec: 8.0    # Minimum seconds between auto-saved photos per employee
+  auto_collect_max_photos: 25       # Cap per employee folder to prevent duplicate/unbounded growth
 
 occupancy:
-  yolo_conf: 0.35
-  yolo_iou: 0.50
-  yolo_imgsz: 480
-  entry_line_ratio: 0.42
-  exit_line_ratio: 0.58
-  hysteresis_px: 6
-  min_displacement_px: 4
-  crossing_cooldown_sec: 2.0
+  yolo_conf: 0.35                   # Legacy alias for yolo.conf
+  yolo_iou: 0.50                    # Legacy alias for yolo.iou
+  yolo_imgsz: 480                   # Legacy alias for yolo.imgsz
+  entry_line_ratio: 0.42            # Legacy alias for tracking.entry_line_ratio
+  exit_line_ratio: 0.58             # Legacy alias for tracking.exit_line_ratio
+  hysteresis_px: 6                  # Legacy alias for tracking.hysteresis_px
+  min_displacement_px: 4            # Legacy alias for tracking.min_displacement_px
+  crossing_cooldown_sec: 2.0        # Legacy alias for tracking.crossing_cooldown_sec
 
 attendance:
-  work_start_time: "09:00:00"
-  late_threshold: "09:00:00"
+  work_start_time: "09:00:00"       # Standard shift start HH:MM:SS
+  late_threshold: "09:00:00"        # Arrivals after this HH:MM:SS are marked LATE
+
+capacity:
+  limit: 50                         # Maximum facility occupancy (persons >= 1)
+  warning_ratio: 0.80               # Fraction of capacity_limit triggering CAPACITY_WARNING (0.50-1.00)
 
 security:
-  capacity_limit: 50
-  capacity_warning_ratio: 0.80
-  capture_unknown_snapshots: true
+  capacity_limit: 50                # Legacy alias for capacity.limit
+  capacity_warning_ratio: 0.80      # Legacy alias for capacity.warning_ratio
+  capture_unknown_snapshots: true   # Save snapshots & raise alerts for unknown visitors
 
 backup:
-  auto_backup_enabled: true
-  interval_hours: 24
-  retention_days: 30
-  max_backups: 50
+  auto_backup_enabled: true         # Enable BackupScheduler background thread
+  interval_hours: 24                # Hours between automatic backups
+  retention_days: 30                # Days to retain backups
+  max_backups: 50                   # Maximum backup files to keep
