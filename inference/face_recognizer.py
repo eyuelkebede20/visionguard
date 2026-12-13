@@ -10,6 +10,7 @@ import logging
 import os
 import threading
 from collections import Counter
+from typing import Any, Optional
 
 import cv2
 import numpy as np
@@ -411,7 +412,7 @@ class StagedFaceRecognizer:
         with self._infer_lock:
             return self._detect_largest_face_sface(bgr_img)
 
-    def extract_embedding(self, bgr_img, allow_unaligned=True):
+    def extract_embedding(self, bgr_img: np.ndarray, allow_unaligned: bool = True) -> Optional[np.ndarray]:
         """Extract a normalized 1D float32 embedding for the active embedding backend (using CUDA ORT when active)."""
         if bgr_img is None or getattr(bgr_img, "size", 0) == 0:
             return None
@@ -642,7 +643,7 @@ class StagedFaceRecognizer:
 
         return "KNOWN", best_eid, emp["name"], round(float(best_score), 4), margin
 
-    def match_embedding(self, query_vec):
+    def match_embedding(self, query_vec: Optional[np.ndarray]) -> tuple[str, str, str, float]:
         """
         Match embedding against gallery using max similarity per employee,
         enforcing small-gallery floor when <2 employees and UNCERTAIN on small margin.
@@ -650,7 +651,7 @@ class StagedFaceRecognizer:
         p_type, p_id, p_name, score, _ = self._match_embedding_internal(query_vec)
         return p_type, p_id, p_name, score
 
-    def rebuild_embeddings(self, face_db_dir=None, incremental=False):
+    def rebuild_embeddings(self, face_db_dir: Optional[str] = None, incremental: bool = False) -> int:
         """
         Extract and persist embeddings for employees in face_database/.
         When incremental=True, reuses existing DB embeddings for unchanged (employee_id, source_file)
@@ -720,7 +721,13 @@ class StagedFaceRecognizer:
         self._load_gallery(self.active_backend)
         return (saved + reused) if incremental else saved
 
-    def add_gallery_embedding(self, employee_id, bgr_img, source_file="", db_writer=None):
+    def add_gallery_embedding(
+        self,
+        employee_id: str,
+        bgr_img: np.ndarray,
+        source_file: str = "",
+        db_writer: Any = None,
+    ) -> bool:
         """Extract and incrementally store a new verified embedding for an active employee."""
         if self.active_backend not in ("sface", "arcface_onnx"):
             return False
@@ -762,7 +769,7 @@ class StagedFaceRecognizer:
             self._rebuild_gallery_index_locked()
         return True
 
-    def recognize_crop_detailed(self, bgr_crop):
+    def recognize_crop_detailed(self, bgr_crop: Optional[np.ndarray]) -> dict[str, Any]:
         """Recognize a person in a BGR crop and return result dict with backend and margin attribution."""
         if bgr_crop is None or getattr(bgr_crop, "size", 0) == 0:
             return {
@@ -823,7 +830,7 @@ class StagedFaceRecognizer:
             "margin": None,
         }
 
-    def recognize_crop(self, bgr_crop):
+    def recognize_crop(self, bgr_crop: Optional[np.ndarray]) -> tuple[str, str, str, float]:
         """Recognize a person inside a BGR bounding-box crop."""
         detail = self.recognize_crop_detailed(bgr_crop)
         return detail["person_type"], detail["person_id"], detail["person_name"], detail["score"]

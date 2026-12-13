@@ -5,6 +5,8 @@ Provides atomic online SQLite backups (WAL-safe), integrity verification,
 retention management, and verified database restoration.
 """
 
+from __future__ import annotations
+
 import json
 import logging
 import os
@@ -17,6 +19,7 @@ import threading
 import time
 import zipfile
 from datetime import datetime, timedelta
+from typing import Any
 
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if APP_DIR not in sys.path:
@@ -292,40 +295,23 @@ class BackupManager:
 
         return self._verify_sqlite_file(backup_path)
 
-    def backup_database(self, tag="auto"):
-        """Create an atomic online backup bundle (.zip or .zip.enc) with DB + biometric files."""
-        if self.is_postgres:
-            return self._backup_postgres(tag=tag)
-
-        if not os.path.exists(self.db_path):
-            return {
-                "status": "FAILED",
-                "backup_path": None,
-                "error": f"Source database not found: {self.db_path}",
-            }
-
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        zip_path = os.path.join(self.backup_dir, f"system_backup_{tag}_{ts}.zip")
+    def _finalize_backup_bundle(
+        self,
+        payload_path: str,
+        payload_arcname: str,
+        zip_path: str,
+        backend: str,
+    ) -> dict[str, Any]:
+        """Bundle DB payload + biometrics into a zip, optionally encrypt, verify, and prune old backups."""
         final_path = zip_path
-
         try:
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                staged_db = os.path.join(tmp_dir, "system.db")
-                src_conn = None
-                dst_conn = None
-                try:
-                    src_conn = sqlite3.connect(self.db_path, timeout=30.0)
-                    dst_conn = sqlite3.connect(staged_db, timeout=30.0)
-                    with dst_conn:
-                        src_conn.backup(dst_conn)
-                finally:
-                    if dst_conn is not None:
-                        dst_conn.close()
-                    if src_conn is not None:
-                        src_conn.close()
-
-                bio_files = self._create_zip_bundle(staged_db, "system.db", zip_path, backend="sqlite")
-                final_path, encrypted = self._encrypt_file_if_configured(zip_path)
+            bio_files = self._create_zip_bundle(
+                payload_path,
+                payload_arcname,
+                zip_path,
+                backend=backend,
+            )
+            final_path, encrypted = self._encrypt_file_if_configured(zip_path)
         except Exception as exc:
             self._remove_quietly(zip_path)
             if final_path != zip_path:
@@ -346,6 +332,42 @@ class BackupManager:
             "biometric_files_count": len(bio_files),
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+
+    def backup_database(self, tag: str = "auto") -> dict[str, Any]:
+        """Create an atomic online backup bundle (.zip or .zip.enc) with DB + biometric files."""
+        if self.is_postgres:
+            return self._backup_postgres(tag=tag)
+
+        if not os.path.exists(self.db_path):
+            return {
+                "status": "FAILED",
+                "backup_path": None,
+                "error": f"Source database not found: {self.db_path}",
+            }
+
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        zip_path = os.path.join(self.backup_dir, f"system_backup_{tag}_{ts}.zip")
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                staged_db = os.path.join(tmp_dir, "system.db")
+                src_conn = None
+                dst_conn = None
+                try:
+                    src_conn = sqlite3.connect(self.db_path, timeout=30.0)
+                    dst_conn = sqlite3.connect(staged_db, timeout=30.0)
+                    with dst_conn:
+                        src_conn.backup(dst_conn)
+                finally:
+                    if dst_conn is not None:
+                        dst_conn.close()
+                    if src_conn is not None:
+                        src_conn.close()
+
+                return self._finalize_backup_bundle(staged_db, "system.db", zip_path, backend="sqlite")
+        except Exception as exc:
+            self._remove_quietly(zip_path)
+            return {"status": "FAILED", "backup_path": None, "error": str(exc)}
 
     def _export_postgres_json(self, json_path):
         """Export PostgreSQL tables to JSON, stripping sensitive password hashes."""
@@ -379,11 +401,10 @@ class BackupManager:
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(export_data, f, default=str, indent=2)
 
-    def _backup_postgres(self, tag="auto"):
+    def _backup_postgres(self, tag: str = "auto") -> dict[str, Any]:
         """Create a PostgreSQL backup bundle (.zip/.zip.enc) using pg_dump or sanitized JSON fallback."""
         ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
         zip_path = os.path.join(self.backup_dir, f"system_backup_{tag}_{ts}.zip")
-        final_path = zip_path
         pg_dump_exe = shutil.which("pg_dump")
 
         try:
@@ -411,33 +432,16 @@ class BackupManager:
                     payload_path = json_path
                     payload_arcname = "database.json"
 
-                bio_files = self._create_zip_bundle(
+                assert payload_arcname is not None
+                return self._finalize_backup_bundle(
                     payload_path,
                     payload_arcname,
                     zip_path,
                     backend="postgres",
                 )
-                final_path, encrypted = self._encrypt_file_if_configured(zip_path)
         except Exception as exc:
             self._remove_quietly(zip_path)
-            if final_path != zip_path:
-                self._remove_quietly(final_path)
             return {"status": "FAILED", "backup_path": None, "error": str(exc)}
-
-        ok, detail = self.verify_backup(final_path)
-        if not ok:
-            return {"status": "FAILED", "backup_path": final_path, "error": detail}
-
-        self._cleanup_old_backups()
-        return {
-            "status": "SUCCESS",
-            "backup_path": final_path,
-            "size_bytes": os.path.getsize(final_path),
-            "integrity": detail,
-            "encrypted": encrypted,
-            "biometric_files_count": len(bio_files),
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        }
 
     def _restore_biometrics_from_zip(self, zf, tmp_dir):
         """Restore face_database/ and models/ artifacts from an open ZipFile safely."""
@@ -792,20 +796,39 @@ class BackupManager:
 
 
 class BackupScheduler:
-    """Background daemon scheduler that runs periodic online SQLite backups."""
+    """Background daemon scheduler that runs periodic online backups and restore drills."""
 
-    def __init__(self, backup_manager, interval_hours=24, check_interval_sec=300):
+    def __init__(
+        self,
+        backup_manager: BackupManager,
+        interval_hours: int = 24,
+        check_interval_sec: int = 300,
+        drill_interval_hours: int | None = None,
+    ) -> None:
         self.backup_manager = backup_manager
         self.interval_hours = max(1, int(interval_hours))
         self.check_interval_sec = max(5, int(check_interval_sec))
+        if drill_interval_hours is None:
+            raw_drill = (os.environ.get("BACKUP_DRILL_INTERVAL_HOURS") or "").strip()
+            try:
+                drill_val = int(raw_drill) if raw_drill else 24
+            except ValueError:
+                log.warning("Invalid BACKUP_DRILL_INTERVAL_HOURS=%r; defaulting to 24", raw_drill)
+                drill_val = 24
+        else:
+            drill_val = int(drill_interval_hours)
+        self.drill_interval_hours = max(1, drill_val)
         self._stop_event = threading.Event()
-        self._thread = None
+        self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
-        self.last_run = None
-        self.last_result = None
-        self.next_run = None
+        self.last_run: str | None = None
+        self.last_result: dict[str, Any] | None = None
+        self.next_run: str | None = None
+        self.last_drill_at: str | None = None
+        self.last_drill_result: dict[str, Any] | None = None
+        self._last_drill_ts: float | None = None
 
-    def start(self):
+    def start(self) -> bool:
         """Start the background backup scheduler thread if not already running."""
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
@@ -817,19 +840,19 @@ class BackupScheduler:
             self._thread.start()
             return True
 
-    def stop(self, timeout=2.0):
+    def stop(self, timeout: float = 2.0) -> None:
         """Signal the scheduler thread to stop."""
         self._stop_event.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
 
-    def _run_loop(self):
+    def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             self.run_scheduled_check()
             self._stop_event.wait(self.check_interval_sec)
 
-    def run_scheduled_check(self):
-        """Execute auto_backup_if_due and update scheduler telemetry."""
+    def run_scheduled_check(self) -> dict[str, Any]:
+        """Execute auto_backup_if_due, run periodic restore drill when due, and update telemetry."""
         with self._lock:
             now = datetime.now()
             try:
@@ -841,9 +864,26 @@ class BackupScheduler:
             self.next_run = (now + timedelta(seconds=self.check_interval_sec)).strftime(
                 "%Y-%m-%d %H:%M:%S"
             )
+
+            now_ts = time.time()
+            drill_due = (
+                self._last_drill_ts is None
+                or (now_ts - self._last_drill_ts) >= (self.drill_interval_hours * 3600)
+            )
+            if drill_due and self.backup_manager.list_backups():
+                try:
+                    drill_res = self.backup_manager.verify_restore_drill()
+                except Exception as exc:
+                    log.warning("Scheduled restore drill raised an exception: %s", exc, exc_info=True)
+                    drill_res = {"status": "FAILED", "error": str(exc)}
+                self.last_drill_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                self.last_drill_result = drill_res
+                self._last_drill_ts = now_ts
+                if drill_res.get("status") != "SUCCESS":
+                    log.warning("Scheduled restore drill failed: %s", drill_res.get("error"))
             return res
 
-    def trigger_now(self, tag="manual"):
+    def trigger_now(self, tag: str = "manual") -> dict[str, Any]:
         """Immediately create an atomic backup outside the schedule interval."""
         with self._lock:
             now = datetime.now()
@@ -852,8 +892,8 @@ class BackupScheduler:
             self.last_result = res
             return res
 
-    def get_status(self):
-        """Return current scheduler state and recent backup inventory."""
+    def get_status(self) -> dict[str, Any]:
+        """Return current scheduler state, restore-drill telemetry, and recent backup inventory."""
         running = self._thread is not None and self._thread.is_alive()
         backups = []
         for path in self.backup_manager.list_backups()[:20]:
@@ -875,9 +915,12 @@ class BackupScheduler:
             "running": running,
             "interval_hours": self.interval_hours,
             "check_interval_sec": self.check_interval_sec,
+            "drill_interval_hours": self.drill_interval_hours,
             "last_run": self.last_run,
             "next_run": self.next_run,
             "last_result": self.last_result,
+            "last_drill_at": self.last_drill_at,
+            "last_drill_result": self.last_drill_result,
             "backup_dir": self.backup_manager.backup_dir,
             "backups": backups,
         }

@@ -25,6 +25,7 @@ from flask import (
 from werkzeug.security import generate_password_hash
 from werkzeug.utils import secure_filename
 
+from blueprints import bind_routes
 from inference.device import get_gpu_status
 
 
@@ -303,6 +304,8 @@ def _system_health_view():
         except Exception as exc:
             m.app.logger.debug("Could not query stale biometrics: %s", exc)
 
+    integrity_audit = _compute_integrity_summary(m)
+
     health_metrics = {
         "cpu_pct": cpu_pct,
         "ram_pct": round(vm.percent, 1),
@@ -336,7 +339,61 @@ def _system_health_view():
         audit_action=audit_action,
         audit_user=audit_user,
         stale_biometrics=stale_biometrics,
+        integrity_audit=integrity_audit,
     )
+
+
+def _compute_integrity_summary(m):
+    """Run DatabaseManager.audit_referential_integrity() and flatten counts for System Health."""
+    summary = {
+        "clean": True,
+        "orphaned_attendance": 0,
+        "orphaned_embeddings": 0,
+        "orphaned_occupancy_events": 0,
+        "total_orphaned": 0,
+    }
+    if hasattr(m.db, "audit_referential_integrity"):
+        try:
+            raw = m.db.audit_referential_integrity()
+            counts = raw.get("counts") or {}
+            att = int(counts.get("attendance", 0))
+            emb = int(counts.get("face_embeddings", 0))
+            occ = int(counts.get("occupancy_events", 0))
+            summary = {
+                "clean": bool(raw.get("clean", (att + emb + occ) == 0)),
+                "orphaned_attendance": att,
+                "orphaned_embeddings": emb,
+                "orphaned_occupancy_events": occ,
+                "total_orphaned": att + emb + occ,
+            }
+        except Exception as exc:
+            m.app.logger.debug("Referential integrity audit skipped: %s", exc)
+    return summary
+
+
+def _run_integrity_audit():
+    """On-demand referential integrity check endpoint (D1)."""
+    import app as m
+
+    summary = _compute_integrity_summary(m)
+    m._audit(
+        "REFERENTIAL_INTEGRITY_AUDIT",
+        target="database",
+        details=f"clean={summary['clean']}, total_orphaned={summary['total_orphaned']}",
+        status="SUCCESS" if summary["clean"] else "WARNING",
+    )
+    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return jsonify({"ok": True, **summary}), 200
+    if summary["clean"]:
+        flash("Referential integrity check passed: 0 orphaned employee references found.", "success")
+    else:
+        flash(
+            f"Referential integrity check found {summary['total_orphaned']} orphaned reference(s) "
+            f"(attendance={summary['orphaned_attendance']}, embeddings={summary['orphaned_embeddings']}, "
+            f"occupancy={summary['orphaned_occupancy_events']}).",
+            "warning",
+        )
+    return redirect(url_for("system_health"))
 
 
 def _trigger_backup():
@@ -635,84 +692,24 @@ def _export_audit_logs():
 
 
 def register_system_routes(app, csrf, limiter, login_required, role_required, role_admin, role_security):
-    app.add_url_rule("/health", endpoint="health", view_func=health)
-    app.add_url_rule(
-        "/api/health/gpu",
-        endpoint="api_health_gpu",
-        view_func=login_required(role_required(role_admin, role_security)(_api_health_gpu)),
-    )
-    app.add_url_rule(
-        "/api/edge/snapshot",
-        endpoint="edge_snapshot_upload",
-        view_func=csrf.exempt(limiter.limit("120/minute")(_edge_snapshot_upload)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/api/edge/sync",
-        endpoint="edge_sync",
-        view_func=csrf.exempt(limiter.limit("120/minute")(_edge_sync)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/system-health",
-        endpoint="system_health",
-        view_func=login_required(role_required(role_admin, role_security)(_system_health_view)),
-    )
-    app.add_url_rule(
-        "/system-health/backup-now",
-        endpoint="trigger_backup",
-        view_func=login_required(role_required(role_admin)(_trigger_backup)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/system-health/backup-drill",
-        endpoint="trigger_backup_drill",
-        view_func=login_required(role_required(role_admin)(_trigger_backup_drill)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/system-health/restore",
-        endpoint="restore_backup",
-        view_func=login_required(role_required(role_admin)(_restore_backup)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/system-health/backup/<filename>/download",
-        endpoint="download_backup",
-        view_func=login_required(role_required(role_admin)(_download_backup)),
-    )
-    app.add_url_rule(
-        "/system-health/users/create",
-        endpoint="create_user",
-        view_func=login_required(role_required(role_admin)(_create_user)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/system-health/users/<int:user_id>/reset-password",
-        endpoint="reset_user_password",
-        view_func=login_required(role_required(role_admin)(_reset_user_password)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/system-health/users/<int:user_id>/role",
-        endpoint="update_user_role",
-        view_func=login_required(role_required(role_admin)(_update_user_role)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/system-health/users/<int:user_id>/toggle-active",
-        endpoint="toggle_user_active",
-        view_func=login_required(role_required(role_admin)(_toggle_user_active)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/system-health/users/<int:user_id>/delete",
-        endpoint="delete_user_account",
-        view_func=login_required(role_required(role_admin)(_delete_user_account)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/system-health/audit-logs/export",
-        endpoint="export_audit_logs",
-        view_func=login_required(role_required(role_admin)(_export_audit_logs)),
-    )
+    admin = (role_admin,)
+    ops = (role_admin, role_security)
+    routes = [
+        ("/health", "health", health, {"auth": False}),
+        ("/api/health/gpu", "api_health_gpu", _api_health_gpu, {"roles": ops}),
+        ("/api/edge/snapshot", "edge_snapshot_upload", _edge_snapshot_upload, {"auth": False, "csrf_exempt": True, "limit": "120/minute", "methods": ("POST",)}),
+        ("/api/edge/sync", "edge_sync", _edge_sync, {"auth": False, "csrf_exempt": True, "limit": "120/minute", "methods": ("POST",)}),
+        ("/system-health", "system_health", _system_health_view, {"roles": ops}),
+        ("/system-health/backup-now", "trigger_backup", _trigger_backup, {"roles": admin, "methods": ("POST",)}),
+        ("/system-health/backup-drill", "trigger_backup_drill", _trigger_backup_drill, {"roles": admin, "methods": ("POST",)}),
+        ("/system-health/integrity-audit", "run_integrity_audit", _run_integrity_audit, {"roles": admin, "methods": ("POST",)}),
+        ("/system-health/restore", "restore_backup", _restore_backup, {"roles": admin, "methods": ("POST",)}),
+        ("/system-health/backup/<filename>/download", "download_backup", _download_backup, {"roles": admin}),
+        ("/system-health/users/create", "create_user", _create_user, {"roles": admin, "methods": ("POST",)}),
+        ("/system-health/users/<int:user_id>/reset-password", "reset_user_password", _reset_user_password, {"roles": admin, "methods": ("POST",)}),
+        ("/system-health/users/<int:user_id>/role", "update_user_role", _update_user_role, {"roles": admin, "methods": ("POST",)}),
+        ("/system-health/users/<int:user_id>/toggle-active", "toggle_user_active", _toggle_user_active, {"roles": admin, "methods": ("POST",)}),
+        ("/system-health/users/<int:user_id>/delete", "delete_user_account", _delete_user_account, {"roles": admin, "methods": ("POST",)}),
+        ("/system-health/audit-logs/export", "export_audit_logs", _export_audit_logs, {"roles": admin}),
+    ]
+    bind_routes(app, routes, login_required=login_required, role_required=role_required, limiter=limiter, csrf=csrf)

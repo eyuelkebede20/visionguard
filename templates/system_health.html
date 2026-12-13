@@ -171,6 +171,12 @@
     </div>
 
     <!-- Backup Scheduler & Restore Panel -->
+    {% set drill_res = sched.get('last_drill_result') %}
+    {% set drill_at = sched.get('last_drill_at') %}
+    {% set drill_status = (drill_res.get('status') if drill_res is mapping else drill_res)|default('', true)|string|upper %}
+    {% set drill_ok = drill_status in ('SUCCESS', 'PASSED', 'OK') %}
+    {% set drill_bad = drill_status in ('FAILED', 'ERROR') %}
+    {% set drill_detail = (drill_res.get('error') or drill_res.get('integrity') or '') if drill_res is mapping else (drill_res or '') %}
     <div class="col-12 col-xl-7">
       <div class="surface-card h-100 d-flex flex-column">
         <div class="surface-card-header">
@@ -178,9 +184,13 @@
             <i class="fa-solid fa-database text-success"></i>
             <span>Database Backup Scheduler</span>
           </h2>
-          <div class="d-flex align-items-center gap-2">
+          <div class="d-flex flex-wrap align-items-center gap-2">
             <span class="badge rounded-pill {{ 'badge-soft-success' if sched.get('running') else 'badge-soft-warning' }}">
               Scheduler: {{ 'RUNNING' if sched.get('running') else 'STANDBY' }} ({{ sched.get('interval_hours', 24) }}h)
+            </span>
+            <span class="badge rounded-pill {{ 'badge-soft-success' if drill_ok else ('badge-soft-danger' if drill_bad else 'badge-soft-secondary') }}"
+                  title="{{ drill_detail or 'No restore drill recorded yet' }}">
+              Drill: {{ drill_status if drill_status else 'PENDING' }}
             </span>
             {% if can_admin_system|default(False) %}
               <form method="POST" action="{{ url_for('trigger_backup') }}" class="d-inline">
@@ -201,6 +211,7 @@
         <div class="p-3 flex-grow-1 d-flex flex-column gap-3">
           <div class="small text-body-secondary d-flex flex-wrap justify-content-between gap-2">
             <span>Last Run: <strong>{{ sched.get('last_run') or 'Pending' }}</strong></span>
+            <span>Last Drill: <strong>{{ drill_at or 'Not run yet' }}</strong>{% if drill_detail %} <span class="text-body-tertiary">({{ drill_detail }})</span>{% endif %}</span>
             <span>Next Check: <strong>{{ sched.get('next_run') or 'Scheduled' }}</strong></span>
           </div>
 
@@ -239,6 +250,115 @@
                   <tr>
                     <td colspan="4" class="text-center py-3 text-body-secondary small">
                       No backup files found yet. Click <strong>Backup Now</strong> to create one.
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Referential Integrity & Biometric Retention (D1 & SEC-5) -->
+  {% set ia = integrity_audit|default({}) %}
+  {% set orph_att = ia.get('orphaned_attendance', 0)|int %}
+  {% set orph_occ = ia.get('orphaned_occupancy_events', 0)|int %}
+  {% set orph_emb = ia.get('orphaned_embeddings', 0)|int %}
+  {% set orph_total = ia.get('total_orphaned', orph_att + orph_occ + orph_emb)|int %}
+  {% set stale_list = stale_biometrics|default([]) %}
+  <div class="surface-card mb-4">
+    <div class="surface-card-header">
+      <h2 class="surface-card-title">
+        <i class="fa-solid fa-user-shield text-warning"></i>
+        <span>Referential Integrity &amp; Biometric Retention</span>
+      </h2>
+      <div class="d-flex flex-wrap align-items-center gap-2">
+        <span class="badge rounded-pill {{ 'badge-soft-success' if orph_total == 0 else 'badge-soft-warning' }}">
+          {{ 'INTEGRITY CLEAN' if orph_total == 0 else (orph_total ~ ' ORPHANED REF(S)') }}
+        </span>
+        <span class="badge rounded-pill {{ 'badge-soft-warning' if stale_list|length > 0 else 'badge-soft-success' }}">
+          Stale Consents: {{ stale_list|length }}
+        </span>
+        {% if can_admin_system|default(False) %}
+          <form method="POST" action="{{ url_for('run_integrity_audit') }}" class="d-inline">
+            {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
+            <button type="submit" class="btn btn-sm btn-outline-primary fw-semibold">
+              <i class="fa-solid fa-magnifying-glass-chart me-1"></i>Run Integrity Audit
+            </button>
+          </form>
+        {% endif %}
+      </div>
+    </div>
+    <div class="p-3">
+      <div class="row g-4">
+        <div class="col-12 col-lg-5">
+          <h3 class="h6 fw-semibold mb-2">Orphaned Reference Counts</h3>
+          <div class="table-responsive border rounded-3">
+            <table class="table corporate-table table-sm align-middle mb-0">
+              <thead>
+                <tr>
+                  <th>Table / Scope</th>
+                  <th class="text-end">Orphaned</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>attendance</code></td>
+                  <td class="text-end fw-semibold-num">{{ orph_att }}</td>
+                </tr>
+                <tr>
+                  <td><code>occupancy_events</code></td>
+                  <td class="text-end fw-semibold-num">{{ orph_occ }}</td>
+                </tr>
+                <tr>
+                  <td><code>face_embeddings</code></td>
+                  <td class="text-end fw-semibold-num">{{ orph_emb }}</td>
+                </tr>
+                <tr class="table-active">
+                  <td class="fw-semibold">Total Orphaned</td>
+                  <td class="text-end fw-bold fw-semibold-num">{{ orph_total }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="col-12 col-lg-7">
+          <h3 class="h6 fw-semibold mb-2">Stale Biometric Consents</h3>
+          <div class="table-responsive border rounded-3">
+            <table class="table corporate-table table-sm align-middle mb-0">
+              <thead>
+                <tr>
+                  <th>Employee ID</th>
+                  <th>Name</th>
+                  <th>Consent Recorded</th>
+                  <th>Retention</th>
+                  {% if can_admin_system|default(False) %}<th class="text-end">Action</th>{% endif %}
+                </tr>
+              </thead>
+              <tbody>
+                {% for emp in stale_list %}
+                  <tr>
+                    <td class="small fw-semibold"><code>{{ emp.employee_id }}</code></td>
+                    <td class="small fw-semibold">{{ emp.name }}</td>
+                    <td class="small fw-semibold-num">{{ emp.consent_recorded_at or 'Not Recorded' }}</td>
+                    <td class="small fw-semibold-num">{{ emp.retention_days or emp.effective_retention_days or 365 }} d</td>
+                    {% if can_admin_system|default(False) %}
+                      <td class="text-end text-nowrap">
+                        <form method="POST" action="{{ url_for('renew_employee_consent', employee_id=emp.employee_id) }}" class="d-inline">
+                          {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
+                          <button type="submit" class="btn btn-sm btn-outline-success fw-semibold">
+                            <i class="fa-solid fa-rotate me-1"></i>Renew Consent
+                          </button>
+                        </form>
+                      </td>
+                    {% endif %}
+                  </tr>
+                {% else %}
+                  <tr>
+                    <td colspan="{{ 5 if can_admin_system|default(False) else 4 }}" class="text-center py-3 text-body-secondary small">
+                      All enrolled employee biometric consents are within retention policy.
                     </td>
                   </tr>
                 {% endfor %}

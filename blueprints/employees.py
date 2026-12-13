@@ -11,7 +11,9 @@ import numpy as np
 from flask import abort, flash, jsonify, redirect, render_template, request, send_from_directory, url_for
 from werkzeug.utils import secure_filename
 
+from blueprints import bind_routes
 from database.db_manager import DuplicatePersonError
+from models.recognition.anti_spoofing import check_face_liveness
 
 # Route registration below preserves legacy endpoint names.
 
@@ -316,6 +318,21 @@ def _api_auto_capture_frame():
             "reason": q_info.get("reason", "Face quality check did not pass."),
         })
 
+    is_live, liveness_score, liveness_reason = check_face_liveness(frame_bgr)
+    if not is_live:
+        m._audit("AUTO_CAPTURE_SPOOF_REJECTED", target=session_id, details=liveness_reason, status="DENIED")
+        return jsonify({
+            "ok": True,
+            "accepted": False,
+            "spoof_rejected": True,
+            "completed": False,
+            "capture_session_id": session_id,
+            "count": len(existing_files),
+            "target": target_count,
+            "liveness_score": liveness_score,
+            "reason": f"Spoof-resistance check failed: {liveness_reason}",
+        })
+
     fx, fy, fw, fh = q_info["face_box"]
     pad = max(16, int(max(fw, fh) * 0.25))
     h, w = frame_bgr.shape[:2]
@@ -587,78 +604,37 @@ def _api_re_embed_faces():
     return jsonify({"ok": True, "backend": rec.active_backend, "embeddings_saved": count})
 
 
+def _renew_employee_consent(employee_id):
+    """Record renewed biometric enrollment consent for an employee (SEC-5)."""
+    import app as m
+
+    clean_id = (employee_id or "").strip()
+    if not clean_id or not m.db.employee_exists(clean_id):
+        flash(f"Employee '{clean_id}' not found.", "warning")
+        return redirect(url_for("system_health"))
+    if hasattr(m.db, "record_employee_consent"):
+        m.db.record_employee_consent(clean_id)
+    m._audit("BIOMETRIC_CONSENT_RENEWED", target=clean_id, details="Biometric consent timestamp renewed")
+    flash(f"Renewed biometric consent for employee {clean_id}.", "success")
+    return redirect(request.referrer or url_for("system_health"))
+
+
 def register_employees_routes(app, login_required, role_required, role_admin):
-    app.add_url_rule("/employees", endpoint="employees", view_func=login_required(_employees_view))
-    app.add_url_rule(
-        "/employees/add",
-        endpoint="add_employee",
-        view_func=login_required(role_required(role_admin)(_add_employee)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/employees/<employee_id>/edit",
-        endpoint="edit_employee",
-        view_func=login_required(role_required(role_admin)(_edit_employee)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/employees/<employee_id>/delete",
-        endpoint="delete_employee",
-        view_func=login_required(role_required(role_admin)(_delete_employee)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/employees/<employee_id>/purge",
-        endpoint="purge_employee",
-        view_func=login_required(role_required(role_admin)(_purge_employee)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/employees/retrain",
-        endpoint="retrain_face_model_route",
-        view_func=login_required(role_required(role_admin)(_retrain_face_model_route)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/api/employees/auto-capture-frame",
-        endpoint="api_auto_capture_frame",
-        view_func=login_required(role_required(role_admin)(_api_auto_capture_frame)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/api/employees/extract-faces-from-video",
-        endpoint="api_extract_faces_from_video",
-        view_func=login_required(role_required(role_admin)(_api_extract_faces_from_video)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/api/employees/complete-auto-capture",
-        endpoint="api_complete_auto_capture",
-        view_func=login_required(role_required(role_admin)(_api_complete_auto_capture)),
-        methods=["POST"],
-    )
-    wrapped_upload = login_required(role_required(role_admin)(_upload_face_images))
-    app.add_url_rule(
-        "/employees/upload-faces",
-        endpoint="upload_face_images",
-        view_func=wrapped_upload,
-        methods=["POST"],
-        defaults={"employee_id": None},
-    )
-    app.add_url_rule(
-        "/employees/<employee_id>/upload-faces",
-        endpoint="upload_face_images",
-        view_func=wrapped_upload,
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/employee-photo/<employee_id>",
-        endpoint="employee_face_photo",
-        view_func=login_required(_employee_face_photo),
-    )
-    app.add_url_rule(
-        "/api/recognition/re-embed",
-        endpoint="api_re_embed_faces",
-        view_func=login_required(role_required(role_admin)(_api_re_embed_faces)),
-        methods=["POST"],
-    )
+    admin = (role_admin,)
+    routes = [
+        ("/employees", "employees", _employees_view, {}),
+        ("/employees/add", "add_employee", _add_employee, {"roles": admin, "methods": ("POST",)}),
+        ("/employees/<employee_id>/edit", "edit_employee", _edit_employee, {"roles": admin, "methods": ("POST",)}),
+        ("/employees/<employee_id>/delete", "delete_employee", _delete_employee, {"roles": admin, "methods": ("POST",)}),
+        ("/employees/<employee_id>/purge", "purge_employee", _purge_employee, {"roles": admin, "methods": ("POST",)}),
+        ("/employees/<employee_id>/renew-consent", "renew_employee_consent", _renew_employee_consent, {"roles": admin, "methods": ("POST",)}),
+        ("/employees/retrain", "retrain_face_model_route", _retrain_face_model_route, {"roles": admin, "methods": ("POST",)}),
+        ("/api/employees/auto-capture-frame", "api_auto_capture_frame", _api_auto_capture_frame, {"roles": admin, "methods": ("POST",)}),
+        ("/api/employees/extract-faces-from-video", "api_extract_faces_from_video", _api_extract_faces_from_video, {"roles": admin, "methods": ("POST",)}),
+        ("/api/employees/complete-auto-capture", "api_complete_auto_capture", _api_complete_auto_capture, {"roles": admin, "methods": ("POST",)}),
+        ("/employees/upload-faces", "upload_face_images", _upload_face_images, {"roles": admin, "methods": ("POST",), "defaults": {"employee_id": None}}),
+        ("/employees/<employee_id>/upload-faces", "upload_face_images", _upload_face_images, {"roles": admin, "methods": ("POST",)}),
+        ("/employee-photo/<employee_id>", "employee_face_photo", _employee_face_photo, {}),
+        ("/api/recognition/re-embed", "api_re_embed_faces", _api_re_embed_faces, {"roles": admin, "methods": ("POST",)}),
+    ]
+    bind_routes(app, routes, login_required=login_required, role_required=role_required)

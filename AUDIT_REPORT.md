@@ -465,3 +465,18 @@ This was not part of the original audit. Scope: file size, duplication, and stru
 | 10 *(added in cross-check)* | Tracked non-code bulk: `final_demo_report.pdf`, `project_summary.docx`, `yolov8n.pt` (model weights) committed to git; `models/face_trainer.yml` is a 154,054-line serialized LBPH artifact | Not "inefficient code," but every clone/checkout pays for these regardless of whether anyone needs them. | Repo bloat compounds with every commit touching these paths (git never shrinks history). | Move the PDF/DOCX to a release asset or Git LFS; confirm `face_trainer.yml`/`yolov8n.pt` are `.gitignore`d as runtime artifacts (same pattern already applied to other biometric runtime files) rather than committed. | S |
 
 **Not bulky, checked and fine:** `camera_engine/reader.py` (392 lines — though its 14 flat simulated-camera state fields on `self`, e.g. `status`, `using_simulated`, `_offline_alerted`, `simulated_since`, `last_reprobe_at`, `_last_reminder_at`, would read more cleanly grouped into one small `SimulatedState` dataclass — optional, not urgent), `inference/face_recognizer.py` (829 lines), `blueprints/auth.py` (274 lines) — all proportionate to what they do, with clear single responsibilities.
+
+### N.3 Follow-up Cleanup & Verification Pass (2026-12-13)
+
+All actionable items surfaced in §N.1, §N.2, and §K were addressed and re-verified (`84 passed, 3 skipped` in `pytest -v`, `9/9` in `test_occupancy_system.py`, `ruff check .` clean, `compileall` clean):
+- **N.1 Caveats Closed:** Re-encoded `reports/benchmark_inference.txt` and `reports/benchmark_pipeline.json` as UTF-8 without BOM; wired `audit_referential_integrity()` into `/system-health` and `POST /system-health/integrity-audit`; wired `get_stale_biometric_employees()` + `POST /employees/<id>/renew-consent`; added scheduled `verify_restore_drill()` execution inside `BackupScheduler.run_scheduled_check()` (`drill_interval_hours`, `last_drill_at`, `last_drill_result`); added `check_face_liveness()` spoof rejection on `/api/employees/auto-capture-frame`.
+- **N.2 Structural & Bulkiness Cleanups:**
+  - **#1 (`database/db_manager.py`):** Split `DatabaseManager` into 5 domain repository mixins under `database/repositories/{employees,attendance,occupancy,security,embeddings}.py` with Python 3.12 type annotations (plus `[tool.mypy]` in `pyproject.toml` and annotations on `StagedFaceRecognizer`).
+  - **#2 (`static/js/app.js`):** Consolidated all polling loops onto shared `pollWithBackoff()` (zero raw `setInterval` loops remaining).
+  - **#3 (`occupancy_tracker.py`):** Extracted face-recognition voting & spoof-gating into `inference/recognition_voter.py` (`RecognitionVoter`).
+  - **#4 (`requirements-gpu.lock` / `requirements-cloud.lock`):** Renamed `requirements.lock` to `requirements-gpu.lock` (updated `installer.ps1` & `README.md`) and added `requirements-cloud.lock`.
+  - **#7 (`database/backup_manager.py`):** Extracted shared `_finalize_backup_bundle()` helper.
+  - **#8 (`blueprints/*.py`):** Replaced 62 repetitive `add_url_rule` blocks with declarative `bind_routes()` in `blueprints/__init__.py`.
+  - **#9 (`camera_engine/manager.py`):** Extracted `_resolve_runtime_params()` and added configurable hard GPU admission cap (`enforce_vram_cap` / `max_gpu_cameras`).
+  - **#10 (Git Hygiene):** Untracked `models/face_trainer.yml`, `models/label_map.json`, `final_demo_report.pdf`, and `project_summary.docx` via `git rm --cached`.
+- **§K Coverage Gaps Closed (`tests/test_audit_coverage_gaps.py`):** Added tests for no-face frames, low-light CLAHE+gamma recognition, missing ONNX fallback to LBPH, mid-stream `VideoCapture` disconnect/backoff recovery, hard VRAM cap enforcement, and `RecognitionVoter` edge cases.

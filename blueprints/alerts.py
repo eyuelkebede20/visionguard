@@ -14,6 +14,7 @@ from flask import (
     url_for,
 )
 
+from blueprints import bind_routes
 from database.db_manager import DuplicatePersonError
 from utils.snapshot_clusters import cluster_active_identity_alerts
 
@@ -409,57 +410,17 @@ def _serve_snapshot(filename):
 
 
 def register_alerts_routes(app, login_required, role_required, role_admin, role_security):
-    app.add_url_rule("/security-alerts", endpoint="security_alerts", view_func=login_required(_security_alerts_view))
-    app.add_url_rule(
-        "/security-alerts/pending/<int:snapshot_id>/resolve",
-        endpoint="resolve_pending_snapshot_route",
-        view_func=login_required(role_required(role_admin, role_security)(_resolve_pending_snapshot_route)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/security-alerts/pending/<int:snapshot_id>/enroll",
-        endpoint="enroll_pending_snapshot",
-        view_func=login_required(role_required(role_admin, role_security)(_enroll_pending_snapshot)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/security-alerts/<int:alert_id>/approve-assign",
-        endpoint="approve_and_assign_alert",
-        view_func=login_required(role_required(role_admin, role_security)(_approve_and_assign_alert)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/security-alerts/<int:alert_id>/acknowledge",
-        endpoint="acknowledge_alert",
-        view_func=login_required(role_required(role_admin, role_security)(_acknowledge_alert)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/security-alerts/<int:alert_id>/dismiss",
-        endpoint="dismiss_alert",
-        view_func=login_required(role_required(role_admin, role_security)(_dismiss_alert)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/security-alerts/bulk-approve-assign",
-        endpoint="bulk_approve_assign_alerts",
-        view_func=login_required(role_required(role_admin, role_security)(_bulk_approve_assign_alerts)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/security-alerts/snapshot/remove",
-        endpoint="remove_snapshot_from_cluster",
-        view_func=login_required(role_required(role_admin, role_security)(_remove_snapshot_from_cluster)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/security-alerts/bulk-dismiss",
-        endpoint="bulk_dismiss_alerts",
-        view_func=login_required(role_required(role_admin, role_security)(_bulk_dismiss_alerts)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/snapshots/<path:filename>",
-        endpoint="serve_snapshot",
-        view_func=login_required(_serve_snapshot),
-    )
+    ops = (role_admin, role_security)
+    routes = [
+        ("/security-alerts", "security_alerts", _security_alerts_view, {}),
+        ("/security-alerts/pending/<int:snapshot_id>/resolve", "resolve_pending_snapshot_route", _resolve_pending_snapshot_route, {"roles": ops, "methods": ("POST",)}),
+        ("/security-alerts/pending/<int:snapshot_id>/enroll", "enroll_pending_snapshot", _enroll_pending_snapshot, {"roles": ops, "methods": ("POST",)}),
+        ("/security-alerts/<int:alert_id>/approve-assign", "approve_and_assign_alert", _approve_and_assign_alert, {"roles": ops, "methods": ("POST",)}),
+        ("/security-alerts/<int:alert_id>/acknowledge", "acknowledge_alert", _acknowledge_alert, {"roles": ops, "methods": ("POST",)}),
+        ("/security-alerts/<int:alert_id>/dismiss", "dismiss_alert", _dismiss_alert, {"roles": ops, "methods": ("POST",)}),
+        ("/security-alerts/bulk-approve-assign", "bulk_approve_assign_alerts", _bulk_approve_assign_alerts, {"roles": ops, "methods": ("POST",)}),
+        ("/security-alerts/snapshot/remove", "remove_snapshot_from_cluster", _remove_snapshot_from_cluster, {"roles": ops, "methods": ("POST",)}),
+        ("/security-alerts/bulk-dismiss", "bulk_dismiss_alerts", _bulk_dismiss_alerts, {"roles": ops, "methods": ("POST",)}),
+        ("/snapshots/<path:filename>", "serve_snapshot", _serve_snapshot, {}),
+    ]
+    bind_routes(app, routes, login_required=login_required, role_required=role_required)

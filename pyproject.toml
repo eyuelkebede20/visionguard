@@ -14,3 +14,16 @@ exclude = [".venv", "venv", "models/recognition/real_time_recognition.py", "mode
 [tool.ruff.lint]
 select = ["E", "F", "I", "B"]
 ignore = ["E501", "E402", "B904"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = false
+exclude = [
+    "^\\.venv/",
+    "^venv/",
+    "^models/recognition/real_time_recognition\\.py$",
+    "^models/recognition/test_face_detector\\.py$",
+    "^registration/face_recognition_test\\.py$",
+]

@@ -46,8 +46,10 @@ class MultiCameraManager:
         self.db_writer = None
         self.coordinator = None
         self.shared_engine = None
+        self._shared_cpu_engine = None
         self.shared_face_recognizer = None
         self.vram_budget_warning = None
+        self._gpu_camera_limit = None
         self.readers = {}    # cam_id -> CameraReader
         self.pipelines = {}  # cam_id -> CameraPipeline
         self._camera_order = []
@@ -66,44 +68,124 @@ class MultiCameraManager:
 
         atexit.register(self.shutdown)
 
-    def _check_vram_budget(self, enabled_camera_count, device_pref="auto"):
-        """Check GPU VRAM budget when multiple GPU cameras are enabled and warn on <= 4096 MB."""
+    def _resolve_runtime_params(self):
+        """Extract shared inference, capacity, and database runtime parameters from settings."""
+        inf_cfg = self.settings.get("inference", {})
+        cap_cfg = self.settings.get("capacity", {})
+        sec_cfg = self.settings.get("security", {})
+        return {
+            "inf_cfg": inf_cfg,
+            "capacity_limit": int(cap_cfg.get("limit", sec_cfg.get("capacity_limit", 50))),
+            "warning_ratio": float(cap_cfg.get("warning_ratio", sec_cfg.get("capacity_warning_ratio", 0.80))),
+            "target_fps": int(inf_cfg.get("target_fps_per_camera", 15)),
+            "device_pref": inf_cfg.get("device", "auto"),
+            "half_pref": bool(inf_cfg.get("half_precision", True)),
+            "enforce_vram_cap": bool(inf_cfg.get("enforce_vram_cap", False)),
+            "max_gpu_cameras": inf_cfg.get("max_gpu_cameras"),
+            "db_path": None if self.db.is_postgres else self.db.db_path,
+            "db_url": self.db.database_url if self.db.is_postgres else None,
+        }
+
+    def _build_engine(self, inf_cfg, device_override=None, half_override=None):
+        """Construct an InferenceEngine using shared settings with optional device override."""
+        yolo_cfg = self.settings.get("yolo", {})
+        occ_cfg = self.settings.get("occupancy", {})
+        candidate = os.path.join(self.project_root, "yolov8n.pt")
+        yolo_path = candidate if os.path.exists(candidate) else "yolov8n.pt"
+        return InferenceEngine(
+            model_path=yolo_path,
+            device=inf_cfg.get("device", "auto") if device_override is None else device_override,
+            half=bool(inf_cfg.get("half_precision", True)) if half_override is None else bool(half_override),
+            imgsz=int(inf_cfg.get("imgsz", yolo_cfg.get("imgsz", occ_cfg.get("yolo_imgsz", 480)))),
+            conf=float(inf_cfg.get("conf", yolo_cfg.get("conf", occ_cfg.get("yolo_conf", 0.35)))),
+            iou=float(inf_cfg.get("iou", yolo_cfg.get("iou", occ_cfg.get("yolo_iou", 0.50)))),
+        )
+
+    def _get_shared_cpu_engine(self, inf_cfg):
+        """Return a shared CPU InferenceEngine for cameras stepped down by VRAM admission control."""
+        if self._shared_cpu_engine is None:
+            self._shared_cpu_engine = self._build_engine(inf_cfg, device_override="cpu", half_override=False)
+        return self._shared_cpu_engine
+
+    def _resolve_camera_compute(self, camera_idx, params):
+        """Determine (device, half_precision, shared_engine) for a camera under VRAM admission limits."""
+        if self._gpu_camera_limit is not None and camera_idx >= self._gpu_camera_limit:
+            if self.shared_engine is not None and getattr(self.shared_engine, "device", "cpu") == "cpu":
+                return "cpu", False, self.shared_engine
+            return "cpu", False, self._get_shared_cpu_engine(params["inf_cfg"])
+        return params["device_pref"], params["half_pref"], self.shared_engine
+
+    def _check_vram_budget(self, enabled_camera_count, device_pref="auto", inf_cfg=None):
+        """Check GPU VRAM budget and enforce max_gpu_cameras admission control when configured."""
         self.vram_budget_warning = None
-        if enabled_camera_count <= 1 or str(device_pref or "auto").strip().lower() == "cpu":
+        self._gpu_camera_limit = None
+        inf_cfg = inf_cfg if inf_cfg is not None else self.settings.get("inference", {})
+        enforce_vram_cap = bool(inf_cfg.get("enforce_vram_cap", False))
+        raw_max_gpu = inf_cfg.get("max_gpu_cameras")
+        cap_enabled = enforce_vram_cap or (raw_max_gpu is not None and inf_cfg.get("enforce_vram_cap") is not False)
+        parsed_max_gpu = max(0, int(raw_max_gpu)) if raw_max_gpu is not None else None
+
+        if str(device_pref or "auto").strip().lower() == "cpu":
             return None
+        if enabled_camera_count <= 1 and not (cap_enabled and parsed_max_gpu == 0):
+            return None
+
         try:
             gpu_status = get_gpu_status(self.project_root)
         except Exception:
             log.debug("GPU status probe failed during VRAM budget check", exc_info=True)
             return None
+
+        if not gpu_status.get("cuda_available"):
+            return None
+
         vram_total = gpu_status.get("vram_total_mb")
-        if gpu_status.get("cuda_available") and vram_total is not None and float(vram_total) <= 4096.0:
+        is_low_vram = vram_total is not None and float(vram_total) <= 4096.0
+        if is_low_vram:
+            if cap_enabled:
+                gpu_cap = parsed_max_gpu if parsed_max_gpu is not None else 2
+                self._gpu_camera_limit = gpu_cap
+                if enabled_camera_count > gpu_cap:
+                    excess = enabled_camera_count - gpu_cap
+                    msg = (
+                        f"Low-VRAM GPU detected ({gpu_status.get('device_name', 'CUDA GPU')}: "
+                        f"{float(vram_total):.0f} MB <= 4096 MB) with {enabled_camera_count} enabled cameras; "
+                        f"enforcing max_gpu_cameras={gpu_cap}, stepping {excess} excess camera(s) down to CPU."
+                    )
+                else:
+                    msg = (
+                        f"Low-VRAM GPU detected ({gpu_status.get('device_name', 'CUDA GPU')}: "
+                        f"{float(vram_total):.0f} MB <= 4096 MB) with {enabled_camera_count} enabled cameras; "
+                        f"sharing a single YOLO/Face model instance (max_gpu_cameras={gpu_cap})."
+                    )
+            else:
+                msg = (
+                    f"Low-VRAM GPU detected ({gpu_status.get('device_name', 'CUDA GPU')}: "
+                    f"{float(vram_total):.0f} MB <= 4096 MB) with {enabled_camera_count} enabled cameras; "
+                    "sharing a single YOLO/Face model instance to stay within VRAM budget."
+                )
+            self.vram_budget_warning = msg
+            log.warning(msg)
+            return msg
+
+        if cap_enabled and parsed_max_gpu is not None and enabled_camera_count > parsed_max_gpu:
+            self._gpu_camera_limit = parsed_max_gpu
+            excess = enabled_camera_count - parsed_max_gpu
             msg = (
-                f"Low-VRAM GPU detected ({gpu_status.get('device_name', 'CUDA GPU')}: "
-                f"{float(vram_total):.0f} MB <= 4096 MB) with {enabled_camera_count} enabled cameras; "
-                "sharing a single YOLO/Face model instance to stay within VRAM budget."
+                f"Enforcing max_gpu_cameras={parsed_max_gpu} with {enabled_camera_count} enabled cameras; "
+                f"stepping {excess} excess camera(s) down to CPU."
             )
             self.vram_budget_warning = msg
             log.warning(msg)
             return msg
+
         return None
 
     def _ensure_shared_models(self, inf_cfg=None):
         """Construct the shared InferenceEngine and StagedFaceRecognizer once."""
         inf_cfg = inf_cfg or self.settings.get("inference", {})
         if self.shared_engine is None:
-            yolo_cfg = self.settings.get("yolo", {})
-            occ_cfg = self.settings.get("occupancy", {})
-            candidate = os.path.join(self.project_root, "yolov8n.pt")
-            yolo_path = candidate if os.path.exists(candidate) else "yolov8n.pt"
-            self.shared_engine = InferenceEngine(
-                model_path=yolo_path,
-                device=inf_cfg.get("device", "auto"),
-                half=bool(inf_cfg.get("half_precision", True)),
-                imgsz=int(inf_cfg.get("imgsz", yolo_cfg.get("imgsz", occ_cfg.get("yolo_imgsz", 480)))),
-                conf=float(inf_cfg.get("conf", yolo_cfg.get("conf", occ_cfg.get("yolo_conf", 0.35)))),
-                iou=float(inf_cfg.get("iou", yolo_cfg.get("iou", occ_cfg.get("yolo_iou", 0.50)))),
-            )
+            self.shared_engine = self._build_engine(inf_cfg)
         if self.shared_face_recognizer is None:
             try:
                 self.shared_face_recognizer = StagedFaceRecognizer(self.db, settings=self.settings)
@@ -131,14 +213,15 @@ class MultiCameraManager:
                 ) from exc
             self._file_lock = lock
 
-            inf_cfg = self.settings.get("inference", {})
-            cap_cfg = self.settings.get("capacity", {})
-            sec_cfg = self.settings.get("security", {})
-            capacity_limit = int(cap_cfg.get("limit", sec_cfg.get("capacity_limit", 50)))
-            warning_ratio = float(cap_cfg.get("warning_ratio", sec_cfg.get("capacity_warning_ratio", 0.80)))
+            params = self._resolve_runtime_params()
+            inf_cfg = params["inf_cfg"]
+            capacity_limit = params["capacity_limit"]
+            warning_ratio = params["warning_ratio"]
+            target_fps = params["target_fps"]
+            device_pref = params["device_pref"]
+            db_path = params["db_path"]
+            db_url = params["db_url"]
 
-            db_path = None if self.db.is_postgres else self.db.db_path
-            db_url = self.db.database_url if self.db.is_postgres else None
             self.db_writer = DbWriter(db_path=db_path, database_url=db_url)
             self.db_writer.start()
 
@@ -150,17 +233,17 @@ class MultiCameraManager:
             )
 
             self.camera_configs = validate_camera_configs(self.settings, strict=True)
-            target_fps = int(inf_cfg.get("target_fps_per_camera", 15))
-            device_pref = inf_cfg.get("device", "auto")
-            half_pref = bool(inf_cfg.get("half_precision", True))
-
             enabled_cfgs = [cfg for cfg in self.camera_configs if cfg.get("enabled", True)]
-            self._check_vram_budget(len(enabled_cfgs), device_pref=device_pref)
-            self._ensure_shared_models(inf_cfg)
+            self._check_vram_budget(len(enabled_cfgs), device_pref=device_pref, inf_cfg=inf_cfg)
+            if self._gpu_camera_limit == 0 and str(device_pref or "auto").strip().lower() != "cpu":
+                self._ensure_shared_models({**inf_cfg, "device": "cpu", "half_precision": False})
+            else:
+                self._ensure_shared_models(inf_cfg)
 
             self._camera_order = []
-            for cfg in enabled_cfgs:
+            for idx, cfg in enumerate(enabled_cfgs):
                 cid = cfg["id"]
+                cam_device, cam_half, cam_engine = self._resolve_camera_compute(idx, params)
                 reader = CameraReader(cfg, db_writer=self.db_writer)
                 reader.start()
                 pipeline = CameraPipeline(
@@ -171,9 +254,9 @@ class MultiCameraManager:
                     db_path=db_path,
                     capacity_limit=capacity_limit,
                     target_fps=target_fps,
-                    inference_device=device_pref,
-                    half_precision=half_pref,
-                    shared_engine=self.shared_engine,
+                    inference_device=cam_device,
+                    half_precision=cam_half,
+                    shared_engine=cam_engine,
                     shared_face_recognizer=self.shared_face_recognizer,
                 )
                 pipeline.start()
@@ -206,8 +289,10 @@ class MultiCameraManager:
             self.readers.clear()
             self.active_video_info = None
             self.shared_engine = None
+            self._shared_cpu_engine = None
             self.shared_face_recognizer = None
             self.vram_budget_warning = None
+            self._gpu_camera_limit = None
 
             if self.db_writer is not None:
                 try:
@@ -241,9 +326,7 @@ class MultiCameraManager:
         display_name = (name or f"Video Replay: {os.path.basename(abs_path)}").strip()
         cam_cfg_base = self.settings.get("camera", {})
         track_cfg = self.settings.get("tracking", {})
-        inf_cfg = self.settings.get("inference", {})
-        cap_cfg = self.settings.get("capacity", {})
-        sec_cfg = self.settings.get("security", {})
+        params = self._resolve_runtime_params()
 
         cfg = {
             "id": cam_id,
@@ -261,17 +344,15 @@ class MultiCameraManager:
             "min_displacement_ratio": float(track_cfg.get("min_displacement_ratio", 0.04)),
             "loop": bool(loop),
             "enable_simulated_fallback": False,
-            "flow_counting_enabled": bool(self.settings.get("tracking", {}).get("flow_counting_enabled", False)),
+            "flow_counting_enabled": bool(track_cfg.get("flow_counting_enabled", False)),
         }
 
-        capacity_limit = int(cap_cfg.get("limit", sec_cfg.get("capacity_limit", 50)))
-        target_fps = int(inf_cfg.get("target_fps_per_camera", 15))
-        device_pref = inf_cfg.get("device", "auto")
-        half_pref = bool(inf_cfg.get("half_precision", True))
-        db_path = None if self.db.is_postgres else self.db.db_path
+        capacity_limit = params["capacity_limit"]
+        target_fps = params["target_fps"]
+        db_path = params["db_path"]
 
         with self._lifecycle_lock:
-            self._ensure_shared_models(inf_cfg)
+            self._ensure_shared_models(params["inf_cfg"])
             old_pipe = self.pipelines.pop(cam_id, None)
             if old_pipe is not None:
                 try:
@@ -285,6 +366,11 @@ class MultiCameraManager:
                 except Exception:
                     log.warning("Error stopping previous video reader '%s'", cam_id, exc_info=True)
 
+            active_gpu_cams = sum(
+                1 for p in self.pipelines.values() if getattr(p.tracker.engine, "device", "cpu") != "cpu"
+            )
+            cam_device, cam_half, cam_engine = self._resolve_camera_compute(active_gpu_cams, params)
+
             reader = CameraReader(cfg, db_writer=self.db_writer)
             reader.start()
             pipeline = CameraPipeline(
@@ -295,9 +381,9 @@ class MultiCameraManager:
                 db_path=db_path,
                 capacity_limit=capacity_limit,
                 target_fps=target_fps,
-                inference_device=device_pref,
-                half_precision=half_pref,
-                shared_engine=self.shared_engine,
+                inference_device=cam_device,
+                half_precision=cam_half,
+                shared_engine=cam_engine,
                 shared_face_recognizer=self.shared_face_recognizer,
             )
             pipeline.start()

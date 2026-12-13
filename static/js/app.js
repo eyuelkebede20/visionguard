@@ -20,6 +20,115 @@
     return meta ? meta.getAttribute("content") === "1" : false;
   }
 
+  /**
+   * Run a periodic sync/async polling callback with exponential backoff on error
+   * and optional pause while the document tab is hidden.
+   */
+  function pollWithBackoff(fn, intervalMs, options = {}) {
+    const baseInterval = Math.max(50, Number(intervalMs) || 1000);
+    const {
+      immediate = false,
+      pauseWhenHidden = true,
+      maxBackoffFactor = 6,
+      onSuccess = null,
+      onFailure = null,
+    } = options;
+    const maxFactor = Math.max(1, Number(maxBackoffFactor) || 1);
+
+    let timerId = null;
+    let stopped = false;
+    let inFlight = false;
+    let failures = 0;
+
+    const scheduleNext = (delayMs) => {
+      if (stopped) return;
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+      timerId = setTimeout(runTick, delayMs);
+    };
+
+    const runTick = async () => {
+      timerId = null;
+      if (stopped) return;
+      if (pauseWhenHidden && typeof document !== "undefined" && document.hidden) {
+        scheduleNext(baseInterval);
+        return;
+      }
+      if (inFlight) {
+        scheduleNext(baseInterval);
+        return;
+      }
+      inFlight = true;
+      let nextDelay = baseInterval;
+      try {
+        const result = await fn();
+        if (stopped) return;
+        failures = 0;
+        if (typeof onSuccess === "function") {
+          onSuccess(result);
+        }
+      } catch (err) {
+        if (stopped) return;
+        failures += 1;
+        const factor = Math.min(maxFactor, Math.pow(2, failures));
+        nextDelay = Math.round(baseInterval * factor);
+        if (typeof onFailure === "function") {
+          onFailure(err, failures);
+        }
+      } finally {
+        inFlight = false;
+      }
+      if (!stopped) {
+        scheduleNext(nextDelay);
+      }
+    };
+
+    let onVisibilityChange = null;
+    if (pauseWhenHidden && typeof document !== "undefined") {
+      onVisibilityChange = () => {
+        if (!document.hidden && !stopped && !inFlight) {
+          if (timerId !== null) {
+            clearTimeout(timerId);
+            timerId = null;
+          }
+          runTick();
+        }
+      };
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    if (immediate) {
+      runTick();
+    } else {
+      scheduleNext(baseInterval);
+    }
+
+    return {
+      stop() {
+        stopped = true;
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        if (onVisibilityChange && typeof document !== "undefined") {
+          document.removeEventListener("visibilitychange", onVisibilityChange);
+        }
+      },
+      triggerNow() {
+        if (stopped) return;
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        return runTick();
+      },
+      isStopped() {
+        return stopped;
+      },
+    };
+  }
+
   /* ------------------------------------------------------------------------
      1. Theme Management (Light / Dark Mode)
      ------------------------------------------------------------------------ */
@@ -120,8 +229,11 @@
         second: "2-digit",
       });
     };
-    tick();
-    setInterval(tick, 1000);
+    pollWithBackoff(tick, 1000, {
+      immediate: true,
+      pauseWhenHidden: true,
+      maxBackoffFactor: 1,
+    });
   }
 
   /* ------------------------------------------------------------------------
@@ -1021,7 +1133,7 @@
 
     const stopBrowserAnalyzer = () => {
       if (browserAnalyzeTimer) {
-        clearInterval(browserAnalyzeTimer);
+        browserAnalyzeTimer.stop();
         browserAnalyzeTimer = null;
       }
     };
@@ -1108,36 +1220,36 @@
             setStatusPill(true, "Browser Cam + AI Analysis");
             showToast("Local browser camera connected with live AI frame analysis.", "success");
             const sendCanvas = document.createElement("canvas");
-            let busy = false;
-            browserAnalyzeTimer = setInterval(async () => {
-              if (busy || !localStream || webcamVideo.readyState < 2) return;
-              busy = true;
-              try {
+            browserAnalyzeTimer = pollWithBackoff(
+              async () => {
+                if (!localStream || webcamVideo.readyState < 2) return;
                 sendCanvas.width = webcamVideo.videoWidth || 640;
                 sendCanvas.height = webcamVideo.videoHeight || 480;
                 sendCanvas.getContext("2d").drawImage(webcamVideo, 0, 0, sendCanvas.width, sendCanvas.height);
                 const blob = await new Promise((res) => sendCanvas.toBlob(res, "image/jpeg", 0.8));
-                if (blob) {
-                  const fd = new FormData();
-                  fd.append("frame", blob, "browser_frame.jpg");
-                  const resp = await fetch("/api/recognition/analyze-frame", {
-                    method: "POST",
-                    headers: { "X-CSRFToken": getCsrfToken() },
-                    body: fd,
-                  });
-                  if (resp.ok) {
-                    const data = await resp.json();
-                    if (data.latest_detection) {
-                      updateDetectedPersonPanel(data.latest_detection);
-                    }
-                  }
+                if (!blob) return;
+                const fd = new FormData();
+                fd.append("frame", blob, "browser_frame.jpg");
+                const resp = await fetch("/api/recognition/analyze-frame", {
+                  method: "POST",
+                  headers: { "X-CSRFToken": getCsrfToken() },
+                  body: fd,
+                });
+                if (!resp.ok) {
+                  throw new Error(`Analyze frame failed (${resp.status})`);
                 }
-              } catch (_) {
-                /* ignore transient frame errors */
-              } finally {
-                busy = false;
+                const data = await resp.json();
+                if (data.latest_detection) {
+                  updateDetectedPersonPanel(data.latest_detection);
+                }
+              },
+              550,
+              {
+                immediate: false,
+                pauseWhenHidden: true,
+                maxBackoffFactor: 4,
               }
-            }, 550);
+            );
           }
         } catch (err) {
           showToast("Unable to access webcam: " + err.message, "danger");
@@ -1869,7 +1981,6 @@
     let captureCount = 0;
     let captureTimer = null;
     let browserStream = null;
-    let requestBusy = false;
 
     const setStatus = (online, text) => {
       if (statusBadge) {
@@ -1890,7 +2001,7 @@
 
     const stopCaptureLoop = () => {
       if (captureTimer) {
-        clearInterval(captureTimer);
+        captureTimer.stop();
         captureTimer = null;
       }
       if (startBtn) startBtn.classList.remove("d-none");
@@ -1989,74 +2100,67 @@
     };
 
     const captureSingleAttempt = async () => {
-      if (requestBusy) return;
-      requestBusy = true;
       const parsed = parseSourceMode(sourceSel ? sourceSel.value : "server");
       const mode = parsed.kind;
       const target = parseInt(targetSel ? targetSel.value : "10", 10) || 10;
 
-      try {
-        const fd = new FormData();
-        fd.append("capture_session_id", captureSessionId);
-        fd.append("target_count", String(target));
-        fd.append("source", mode);
-        if (parsed.cameraId) {
-          fd.append("camera_index", parsed.cameraId);
-        }
+      const fd = new FormData();
+      fd.append("capture_session_id", captureSessionId);
+      fd.append("target_count", String(target));
+      fd.append("source", mode);
+      if (parsed.cameraId) {
+        fd.append("camera_index", parsed.cameraId);
+      }
 
-        if (mode === "browser") {
-          if (!browserStream || browserVid.readyState < 2) {
-            requestBusy = false;
-            return;
-          }
-          const c = document.createElement("canvas");
-          c.width = browserVid.videoWidth || 640;
-          c.height = browserVid.videoHeight || 480;
-          c.getContext("2d").drawImage(browserVid, 0, 0, c.width, c.height);
-          const blob = await new Promise((res) => c.toBlob(res, "image/jpeg", 0.9));
-          if (!blob) {
-            requestBusy = false;
-            return;
-          }
-          fd.append("frame", blob, "webcam_auto.jpg");
+      if (mode === "browser") {
+        if (!browserStream || browserVid.readyState < 2) {
+          return;
         }
-
-        const resp = await fetch("/api/employees/auto-capture-frame", {
-          method: "POST",
-          headers: { "X-CSRFToken": getCsrfToken() },
-          body: fd,
-        });
-        const data = await resp.json();
-        if (data.capture_session_id) captureSessionId = data.capture_session_id;
-
-        if (data.accepted) {
-          updateProgress(data.count, data.target || target);
-          if (feedbackEl) feedbackEl.textContent = data.reason || `Captured ${data.count}/${target}`;
-          setStatus(true, `Auto-Capturing (${data.count}/${target})`);
-          if (data.preview_data_url && thumbGrid) {
-            const box = document.createElement("div");
-            box.className = "face-preview-item";
-            box.setAttribute("role", "listitem");
-            const im = document.createElement("img");
-            im.src = data.preview_data_url;
-            im.alt = `Captured face sample ${data.count}`;
-            box.appendChild(im);
-            thumbGrid.appendChild(box);
-          }
-          if (data.completed) {
-            showToast(`Captured ${data.count} face images. Set name to finish!`, "success");
-            showStep2();
-          }
-        } else {
-          if (feedbackEl && data.reason) feedbackEl.textContent = data.reason;
-          if (data.completed) {
-            showStep2();
-          }
+        const c = document.createElement("canvas");
+        c.width = browserVid.videoWidth || 640;
+        c.height = browserVid.videoHeight || 480;
+        c.getContext("2d").drawImage(browserVid, 0, 0, c.width, c.height);
+        const blob = await new Promise((res) => c.toBlob(res, "image/jpeg", 0.9));
+        if (!blob) {
+          return;
         }
-      } catch (err) {
-        if (feedbackEl) feedbackEl.textContent = "Capture error: " + err.message;
-      } finally {
-        requestBusy = false;
+        fd.append("frame", blob, "webcam_auto.jpg");
+      }
+
+      const resp = await fetch("/api/employees/auto-capture-frame", {
+        method: "POST",
+        headers: { "X-CSRFToken": getCsrfToken() },
+        body: fd,
+      });
+      const data = await resp.json();
+      if (!resp.ok && !data.reason) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      if (data.capture_session_id) captureSessionId = data.capture_session_id;
+
+      if (data.accepted) {
+        updateProgress(data.count, data.target || target);
+        if (feedbackEl) feedbackEl.textContent = data.reason || `Captured ${data.count}/${target}`;
+        setStatus(true, `Auto-Capturing (${data.count}/${target})`);
+        if (data.preview_data_url && thumbGrid) {
+          const box = document.createElement("div");
+          box.className = "face-preview-item";
+          box.setAttribute("role", "listitem");
+          const im = document.createElement("img");
+          im.src = data.preview_data_url;
+          im.alt = `Captured face sample ${data.count}`;
+          box.appendChild(im);
+          thumbGrid.appendChild(box);
+        }
+        if (data.completed) {
+          showToast(`Captured ${data.count} face images. Set name to finish!`, "success");
+          showStep2();
+        }
+      } else {
+        if (feedbackEl && data.reason) feedbackEl.textContent = data.reason;
+        if (data.completed) {
+          showStep2();
+        }
       }
     };
 
@@ -2155,8 +2259,17 @@
         startBtn.classList.add("d-none");
         if (stopBtn) stopBtn.classList.remove("d-none");
         setStatus(true, "Auto-Capturing Active...");
-        captureSingleAttempt();
-        captureTimer = setInterval(captureSingleAttempt, 480);
+        if (captureTimer) captureTimer.stop();
+        captureTimer = pollWithBackoff(captureSingleAttempt, 480, {
+          immediate: true,
+          pauseWhenHidden: true,
+          maxBackoffFactor: 4,
+          onFailure: (err) => {
+            if (feedbackEl) {
+              feedbackEl.textContent = "Capture error: " + (err && err.message ? err.message : "Request failed");
+            }
+          },
+        });
       });
     }
 
@@ -2295,23 +2408,29 @@
     grid.querySelectorAll("img.cam-grid-img").forEach((imgEl) => {
       const camId = imgEl.getAttribute("data-cam-id");
       if (!camId) return;
-      const pollNext = () => {
-        if (document.hidden || grid.classList.contains("d-none")) {
-          setTimeout(pollNext, 500);
-          return;
+      pollWithBackoff(
+        () => {
+          if (grid.classList.contains("d-none")) return;
+          return new Promise((resolve, reject) => {
+            const url = `${snapTemplate.replace("__CAM__", encodeURIComponent(camId))}?t=${Date.now()}`;
+            const loader = new Image();
+            loader.onload = () => {
+              imgEl.src = url;
+              resolve();
+            };
+            loader.onerror = () => {
+              reject(new Error(`Snapshot load failed for ${camId}`));
+            };
+            loader.src = url;
+          });
+        },
+        350,
+        {
+          immediate: false,
+          pauseWhenHidden: true,
+          maxBackoffFactor: 4,
         }
-        const url = `${snapTemplate.replace("__CAM__", encodeURIComponent(camId))}?t=${Date.now()}`;
-        const loader = new Image();
-        loader.onload = () => {
-          imgEl.src = url;
-          setTimeout(pollNext, 350);
-        };
-        loader.onerror = () => {
-          setTimeout(pollNext, 1000);
-        };
-        loader.src = url;
-      };
-      setTimeout(pollNext, 400);
+      );
     });
   }
 
@@ -2382,7 +2501,6 @@
       if (detailEl) detailEl.textContent = detailText;
     };
 
-    let consecutiveFailures = 0;
     let staleBannerDismissed = false;
     let lastUpdatedStr = new Date().toLocaleTimeString([], {
       hour12: false,
@@ -2405,36 +2523,125 @@
       ].join("|");
     }
 
-    const recordPollFailure = () => {
-      consecutiveFailures += 1;
-      if (consecutiveFailures >= 3 && !staleBannerDismissed) {
-        upsertWarningBanner(
-          "ahrStaleDataBanner",
-          "Live data unavailable",
-          `\u2014 last updated ${lastUpdatedStr}`,
-          true,
-          () => {
-            staleBannerDismissed = true;
+    const pollLiveStatus = async () => {
+      const resp = await fetch("/api/live-status", { cache: "no-store" });
+      if (!resp.ok) {
+        throw new Error(`Live status request failed (${resp.status})`);
+      }
+      const data = await resp.json();
+      if (!data || !data.ok || !data.kpis) {
+        throw new Error("Invalid live status payload");
+      }
+
+      const k = data.kpis;
+      if (hasDash) {
+        setText("kpiTotalEmp", k.total_employees);
+        setText("kpiPresentToday", k.present_today);
+        setText("kpiAbsentToday", k.absent_today);
+        setText("kpiAttRate", k.attendance_rate);
+        setText("kpiUnknownFaces", k.unknown_inside);
+        setText("kpiActiveAlerts", k.active_alerts);
+        setText("kpiInsideNow", k.current_occupancy);
+        setText("kpiKnownInside", k.known_inside);
+        setText("kpiPeakToday", k.peak_occupancy);
+        setText("hudOccText", k.current_occupancy);
+        setText("hudFlowText", `Entries: ${k.total_entries} \u00b7 Exits: ${k.total_exits}`);
+      }
+      if (hasOcc) {
+        setText("occCurrentVal", k.current_occupancy);
+        setText("occEntriesVal", k.total_entries);
+        setText("occExitsVal", k.total_exits);
+        setText("occPeakVal", k.peak_occupancy);
+        setText("occKnownVal", k.known_inside);
+        setText("occUnknownVal", k.unknown_inside);
+      }
+
+      if (Array.isArray(data.cameras)) {
+        const grid = document.getElementById("multiCameraGrid");
+        const snapTemplate = grid ? grid.getAttribute("data-snapshot-base") : null;
+        const gridVisible = Boolean(grid && !grid.classList.contains("d-none"));
+        const simCams = [];
+        const nowTs = Date.now();
+
+        data.cameras.forEach((cam) => {
+          const cid = cam.id || cam.index;
+          const statusText = String(cam.status || (cam.online ? "ONLINE" : "OFFLINE")).toUpperCase();
+          const isSim =
+            Boolean(cam.using_simulated) ||
+            Boolean(cam.simulated) ||
+            statusText === "SIMULATED";
+          if (isSim) {
+            simCams.push(cam.name || String(cid));
           }
-        );
+
+          const badge = document.querySelector(`[data-cam-badge="${cid}"]`);
+          if (badge) {
+            badge.textContent = statusText;
+            badge.className = `badge rounded-pill ${
+              isSim ? "bg-warning text-dark" : (cam.online ? "bg-success" : "bg-secondary")
+            }`;
+          }
+          const tile = document.querySelector(`.cam-grid-tile[data-cam-id="${cid}"]`);
+          if (tile) {
+            const camLabel = cam.name || tile.getAttribute("data-cam-name") || String(cid);
+            tile.setAttribute("aria-label", `Focus camera ${camLabel} (${statusText})`);
+          }
+          const fpsEl = document.querySelector(`[data-cam-fps="${cid}"]`);
+          if (fpsEl) fpsEl.textContent = `${cam.pipeline_fps ?? 0} FPS`;
+          const msEl = document.querySelector(`[data-cam-ms="${cid}"]`);
+          if (msEl) msEl.textContent = `${cam.inference_ms ?? 0} ms`;
+
+          if (gridVisible && cid) {
+            const imgEl = grid.querySelector(`.cam-grid-img[data-cam-id="${cid}"]`);
+            if (imgEl) {
+              const baseSnap = snapTemplate
+                ? snapTemplate.replace("__CAM__", encodeURIComponent(cid))
+                : (imgEl.getAttribute("src") || "").split("?")[0];
+              if (baseSnap) {
+                imgEl.src = `${baseSnap}?t=${nowTs}`;
+              }
+            }
+          }
+        });
+
+        if (simCams.length > 0) {
+          upsertWarningBanner(
+            "ahrSimulatedCameraBanner",
+            "Simulated Failover Video Active:",
+            `Camera(s) running on synthetic failover feed instead of live hardware (${simCams.join(", ")}).`,
+            false
+          );
+        } else {
+          removeBanner("ahrSimulatedCameraBanner");
+        }
+      }
+
+      if (hasRec && data.latest_detection) {
+        const det = data.latest_detection;
+        const pId = det.person_id || det.employee_id || "UNKNOWN";
+        const pName = det.person_name || det.name || (pId !== "UNKNOWN" ? pId : "Unknown Person");
+        const pType = String(det.person_type || (pId !== "UNKNOWN" ? "KNOWN" : "UNKNOWN")).toUpperCase();
+        const track = det.track_id !== undefined && det.track_id !== null ? String(det.track_id) : "-";
+        const conf = String(Math.max(0, Math.min(100, Math.round(Number(det.confidence || 0)))));
+        const camLabel = det.camera_name || det.camera_id || "Main Camera";
+        const sigParts = [pId, pName, pType, track, conf, camLabel];
+        if (det.event_id !== undefined && det.event_id !== null) sigParts.push(String(det.event_id));
+        if (det.detected_at) sigParts.push(String(det.detected_at));
+        const sig = sigParts.join("|");
+
+        updateDetectedPersonPanel(det);
+        if (sig !== lastDetectionSig) {
+          prependRecognitionLogRow(det);
+          lastDetectionSig = sig;
+        }
       }
     };
 
-    const pollLiveStatus = async () => {
-      if (document.hidden) return;
-      try {
-        const resp = await fetch("/api/live-status", { cache: "no-store" });
-        if (!resp.ok) {
-          recordPollFailure();
-          return;
-        }
-        const data = await resp.json();
-        if (!data || !data.ok || !data.kpis) {
-          recordPollFailure();
-          return;
-        }
-
-        consecutiveFailures = 0;
+    pollWithBackoff(pollLiveStatus, 4000, {
+      immediate: true,
+      pauseWhenHidden: true,
+      maxBackoffFactor: 6,
+      onSuccess: () => {
         staleBannerDismissed = false;
         lastUpdatedStr = new Date().toLocaleTimeString([], {
           hour12: false,
@@ -2443,116 +2650,21 @@
           second: "2-digit",
         });
         removeBanner("ahrStaleDataBanner");
-
-        const k = data.kpis;
-        if (hasDash) {
-          setText("kpiTotalEmp", k.total_employees);
-          setText("kpiPresentToday", k.present_today);
-          setText("kpiAbsentToday", k.absent_today);
-          setText("kpiAttRate", k.attendance_rate);
-          setText("kpiUnknownFaces", k.unknown_inside);
-          setText("kpiActiveAlerts", k.active_alerts);
-          setText("kpiInsideNow", k.current_occupancy);
-          setText("kpiKnownInside", k.known_inside);
-          setText("kpiPeakToday", k.peak_occupancy);
-          setText("hudOccText", k.current_occupancy);
-          setText("hudFlowText", `Entries: ${k.total_entries} \u00b7 Exits: ${k.total_exits}`);
-        }
-        if (hasOcc) {
-          setText("occCurrentVal", k.current_occupancy);
-          setText("occEntriesVal", k.total_entries);
-          setText("occExitsVal", k.total_exits);
-          setText("occPeakVal", k.peak_occupancy);
-          setText("occKnownVal", k.known_inside);
-          setText("occUnknownVal", k.unknown_inside);
-        }
-
-        if (Array.isArray(data.cameras)) {
-          const grid = document.getElementById("multiCameraGrid");
-          const snapTemplate = grid ? grid.getAttribute("data-snapshot-base") : null;
-          const gridVisible = Boolean(grid && !grid.classList.contains("d-none"));
-          const simCams = [];
-          const nowTs = Date.now();
-
-          data.cameras.forEach((cam) => {
-            const cid = cam.id || cam.index;
-            const statusText = String(cam.status || (cam.online ? "ONLINE" : "OFFLINE")).toUpperCase();
-            const isSim =
-              Boolean(cam.using_simulated) ||
-              Boolean(cam.simulated) ||
-              statusText === "SIMULATED";
-            if (isSim) {
-              simCams.push(cam.name || String(cid));
+      },
+      onFailure: (_err, failures) => {
+        if (failures >= 3 && !staleBannerDismissed) {
+          upsertWarningBanner(
+            "ahrStaleDataBanner",
+            "Live data unavailable",
+            `\u2014 last updated ${lastUpdatedStr}`,
+            true,
+            () => {
+              staleBannerDismissed = true;
             }
-
-            const badge = document.querySelector(`[data-cam-badge="${cid}"]`);
-            if (badge) {
-              badge.textContent = statusText;
-              badge.className = `badge rounded-pill ${
-                isSim ? "bg-warning text-dark" : (cam.online ? "bg-success" : "bg-secondary")
-              }`;
-            }
-            const tile = document.querySelector(`.cam-grid-tile[data-cam-id="${cid}"]`);
-            if (tile) {
-              const camLabel = cam.name || tile.getAttribute("data-cam-name") || String(cid);
-              tile.setAttribute("aria-label", `Focus camera ${camLabel} (${statusText})`);
-            }
-            const fpsEl = document.querySelector(`[data-cam-fps="${cid}"]`);
-            if (fpsEl) fpsEl.textContent = `${cam.pipeline_fps ?? 0} FPS`;
-            const msEl = document.querySelector(`[data-cam-ms="${cid}"]`);
-            if (msEl) msEl.textContent = `${cam.inference_ms ?? 0} ms`;
-
-            if (gridVisible && cid) {
-              const imgEl = grid.querySelector(`.cam-grid-img[data-cam-id="${cid}"]`);
-              if (imgEl) {
-                const baseSnap = snapTemplate
-                  ? snapTemplate.replace("__CAM__", encodeURIComponent(cid))
-                  : (imgEl.getAttribute("src") || "").split("?")[0];
-                if (baseSnap) {
-                  imgEl.src = `${baseSnap}?t=${nowTs}`;
-                }
-              }
-            }
-          });
-
-          if (simCams.length > 0) {
-            upsertWarningBanner(
-              "ahrSimulatedCameraBanner",
-              "Simulated Failover Video Active:",
-              `Camera(s) running on synthetic failover feed instead of live hardware (${simCams.join(", ")}).`,
-              false
-            );
-          } else {
-            removeBanner("ahrSimulatedCameraBanner");
-          }
+          );
         }
-
-        if (hasRec && data.latest_detection) {
-          const det = data.latest_detection;
-          const pId = det.person_id || det.employee_id || "UNKNOWN";
-          const pName = det.person_name || det.name || (pId !== "UNKNOWN" ? pId : "Unknown Person");
-          const pType = String(det.person_type || (pId !== "UNKNOWN" ? "KNOWN" : "UNKNOWN")).toUpperCase();
-          const track = det.track_id !== undefined && det.track_id !== null ? String(det.track_id) : "-";
-          const conf = String(Math.max(0, Math.min(100, Math.round(Number(det.confidence || 0)))));
-          const camLabel = det.camera_name || det.camera_id || "Main Camera";
-          const sigParts = [pId, pName, pType, track, conf, camLabel];
-          if (det.event_id !== undefined && det.event_id !== null) sigParts.push(String(det.event_id));
-          if (det.detected_at) sigParts.push(String(det.detected_at));
-          const sig = sigParts.join("|");
-
-          updateDetectedPersonPanel(det);
-          if (sig !== lastDetectionSig) {
-            prependRecognitionLogRow(det);
-            lastDetectionSig = sig;
-          }
-        }
-      } catch (_) {
-        recordPollFailure();
-      }
-    };
-
-    pollLiveStatus();
-    setInterval(pollLiveStatus, 4000);
+      },
+    });
   }
 
   /* ------------------------------------------------------------------------
@@ -2862,5 +2974,6 @@
     applyTheme,
     exportTableToExcel,
     exportTableToCsv,
+    pollWithBackoff,
   };
 })();

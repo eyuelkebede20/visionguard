@@ -20,6 +20,7 @@ from flask import (
 )
 from werkzeug.utils import secure_filename
 
+from blueprints import bind_routes
 from camera_engine.manager import MultiCameraManager
 
 
@@ -574,52 +575,25 @@ def _reset_occupancy_counts():
 
 
 def register_cameras_routes(app, limiter, login_required, role_required, role_admin, role_security):
-    app.add_url_rule("/dashboard", endpoint="dashboard", view_func=login_required(_dashboard_view))
-    app.add_url_rule("/api/network-status", endpoint="api_network_status", view_func=login_required(_api_network_status))
-    app.add_url_rule("/attendance", endpoint="attendance", view_func=login_required(_attendance_view))
-    app.add_url_rule("/attendance/export/excel", endpoint="export_attendance_excel", view_func=login_required(_export_attendance_excel))
-    app.add_url_rule("/recognition", endpoint="recognition", view_func=login_required(_recognition_view))
-    app.add_url_rule("/video_feed", endpoint="video_feed", view_func=login_required(_video_feed))
-    app.add_url_rule("/api/cameras", endpoint="api_cameras", view_func=login_required(_api_cameras))
-    app.add_url_rule("/api/cameras/<camera_id>/snapshot.jpg", endpoint="api_camera_snapshot", view_func=login_required(_api_camera_snapshot))
-    app.add_url_rule("/api/videos", endpoint="api_list_videos", view_func=login_required(_api_list_videos))
-    app.add_url_rule(
-        "/api/videos/import",
-        endpoint="api_import_video",
-        view_func=login_required(role_required(role_admin, role_security)(_api_import_video)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/api/videos/stop",
-        endpoint="api_stop_video",
-        view_func=login_required(role_required(role_admin, role_security)(_api_stop_video)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/api/videos/cleanup",
-        endpoint="api_cleanup_uploaded_videos",
-        view_func=login_required(role_required(role_admin, role_security)(_api_cleanup_uploaded_videos)),
-        methods=["POST"],
-    )
-    app.add_url_rule(
-        "/api/recognition/analyze-frame",
-        endpoint="analyze_browser_frame",
-        view_func=limiter.limit("30 per minute")(login_required(role_required(role_admin, role_security)(_analyze_browser_frame))),
-        methods=["POST"],
-    )
-    live_tel_view = login_required(_api_live_telemetry)
-    app.add_url_rule("/api/live-status", endpoint="api_live_telemetry", view_func=live_tel_view)
-    app.add_url_rule("/api/live-telemetry", endpoint="api_live_telemetry", view_func=live_tel_view)
-    app.add_url_rule(
-        "/api/settings/flow-counting",
-        endpoint="api_flow_counting_setting",
-        view_func=login_required(_api_flow_counting_setting),
-        methods=["GET", "POST"],
-    )
-    app.add_url_rule("/occupancy", endpoint="occupancy", view_func=login_required(_occupancy_view))
-    app.add_url_rule(
-        "/occupancy/reset",
-        endpoint="reset_occupancy_counts",
-        view_func=login_required(role_required(role_admin)(_reset_occupancy_counts)),
-        methods=["POST"],
-    )
+    ops = (role_admin, role_security)
+    routes = [
+        ("/dashboard", "dashboard", _dashboard_view, {}),
+        ("/api/network-status", "api_network_status", _api_network_status, {}),
+        ("/attendance", "attendance", _attendance_view, {}),
+        ("/attendance/export/excel", "export_attendance_excel", _export_attendance_excel, {}),
+        ("/recognition", "recognition", _recognition_view, {}),
+        ("/video_feed", "video_feed", _video_feed, {}),
+        ("/api/cameras", "api_cameras", _api_cameras, {}),
+        ("/api/cameras/<camera_id>/snapshot.jpg", "api_camera_snapshot", _api_camera_snapshot, {}),
+        ("/api/videos", "api_list_videos", _api_list_videos, {}),
+        ("/api/videos/import", "api_import_video", _api_import_video, {"roles": ops, "methods": ("POST",)}),
+        ("/api/videos/stop", "api_stop_video", _api_stop_video, {"roles": ops, "methods": ("POST",)}),
+        ("/api/videos/cleanup", "api_cleanup_uploaded_videos", _api_cleanup_uploaded_videos, {"roles": ops, "methods": ("POST",)}),
+        ("/api/recognition/analyze-frame", "analyze_browser_frame", _analyze_browser_frame, {"roles": ops, "methods": ("POST",), "limit": "30 per minute"}),
+        ("/api/live-status", "api_live_telemetry", _api_live_telemetry, {}),
+        ("/api/live-telemetry", "api_live_telemetry", _api_live_telemetry, {}),
+        ("/api/settings/flow-counting", "api_flow_counting_setting", _api_flow_counting_setting, {"methods": ("GET", "POST")}),
+        ("/occupancy", "occupancy", _occupancy_view, {}),
+        ("/occupancy/reset", "reset_occupancy_counts", _reset_occupancy_counts, {"roles": (role_admin,), "methods": ("POST",)}),
+    ]
+    bind_routes(app, routes, login_required=login_required, role_required=role_required, limiter=limiter)

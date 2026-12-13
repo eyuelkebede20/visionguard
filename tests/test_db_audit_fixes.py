@@ -16,7 +16,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from database import create_attendance_table
-from database.backup_manager import BackupManager
+from database.backup_manager import BackupManager, BackupScheduler
 from database.db_manager import (
     POSTGRES_SERIAL_TABLES,
     DatabaseConnectionError,
@@ -27,6 +27,13 @@ from database.migrate_sqlite_to_postgres import (
     TABLE_SPECS,
     _normalize_pg_row,
     migrate_sqlite_to_postgres,
+)
+from database.repositories import (
+    AttendanceRepositoryMixin,
+    EmbeddingRepositoryMixin,
+    EmployeeRepositoryMixin,
+    OccupancyRepositoryMixin,
+    SecurityRepositoryMixin,
 )
 
 
@@ -509,3 +516,111 @@ def test_postgres_serial_tables_and_create_attendance_wrapper(tmp_path):
     db = create_attendance_table.main(db_path=wrapper_db_path)
     cols = db.get_table_columns("attendance")
     assert {"id", "employee_id", "date", "time", "camera_id", "site_id"} <= cols
+
+
+def test_backup_scheduler_runs_restore_drill_when_due(tmp_path, monkeypatch):
+    db_file = str(tmp_path / "live.db")
+    backup_dir = str(tmp_path / "backups")
+    db = DatabaseManager(db_path=db_file)
+    db.register_employee("Scheduler Alice", department="Ops", position="Lead")
+
+    monkeypatch.setenv("BACKUP_DRILL_INTERVAL_HOURS", "12")
+    bm = BackupManager(db_path=db_file, backup_dir=backup_dir)
+    scheduler = BackupScheduler(bm)
+    assert scheduler.drill_interval_hours == 12
+    assert scheduler.get_status()["last_drill_at"] is None
+    assert scheduler.get_status()["last_drill_result"] is None
+
+    drill_calls = []
+    orig_drill = bm.verify_restore_drill
+
+    def spy_drill(*args, **kwargs):
+        res = orig_drill(*args, **kwargs)
+        drill_calls.append(res)
+        return res
+
+    monkeypatch.setattr(bm, "verify_restore_drill", spy_drill)
+
+    # First scheduled check creates backup and automatically triggers restore drill
+    res1 = scheduler.run_scheduled_check()
+    assert res1["status"] == "SUCCESS"
+    assert len(drill_calls) == 1
+    status1 = scheduler.get_status()
+    assert status1["last_drill_at"] is not None
+    assert status1["last_drill_result"]["status"] == "SUCCESS"
+    assert status1["last_drill_result"]["table_counts"]["employees"] == 1
+
+    # Immediate second check should skip restore drill because interval hasn't elapsed
+    res2 = scheduler.run_scheduled_check()
+    assert res2["status"] == "SKIPPED_RECENT"
+    assert len(drill_calls) == 1
+
+    # Age _last_drill_ts beyond drill_interval_hours -> drill triggers again
+    scheduler._last_drill_ts -= (12 * 3600 + 10)
+    scheduler.run_scheduled_check()
+    assert len(drill_calls) == 2
+
+
+def test_database_manager_exposes_all_repository_methods(tmp_path):
+    assert issubclass(DatabaseManager, EmployeeRepositoryMixin)
+    assert issubclass(DatabaseManager, AttendanceRepositoryMixin)
+    assert issubclass(DatabaseManager, OccupancyRepositoryMixin)
+    assert issubclass(DatabaseManager, SecurityRepositoryMixin)
+    assert issubclass(DatabaseManager, EmbeddingRepositoryMixin)
+
+    db = DatabaseManager(db_path=str(tmp_path / "repos.db"))
+    expected_methods = [
+        # Employees
+        "register_employee",
+        "update_employee",
+        "upsert_employee",
+        "soft_delete_employee",
+        "purge_employee",
+        "get_employee",
+        "get_all_employees",
+        "employee_exists",
+        "find_matching_employees",
+        "generate_next_employee_id",
+        "record_employee_consent",
+        "get_stale_biometric_employees",
+        # Attendance
+        "mark_attendance",
+        "calculate_late_minutes",
+        "get_attendance_records",
+        "get_absent_employees",
+        "get_daily_attendance_summary",
+        "get_management_kpis",
+        # Occupancy
+        "record_occupancy_event",
+        "get_recent_events",
+        "get_recognition_events",
+        "update_daily_summary",
+        "get_daily_summary",
+        "get_site_daily_summaries",
+        "reset_today_counts",
+        "save_occupancy_checkpoint",
+        "get_occupancy_checkpoint",
+        "clear_occupancy_checkpoint",
+        "upgrade_entry_event_identity",
+        # Security & Governance
+        "record_security_alert",
+        "get_security_alerts",
+        "get_security_alert",
+        "acknowledge_security_alert",
+        "dismiss_security_alert",
+        "record_pending_snapshot",
+        "get_pending_snapshots",
+        "resolve_pending_snapshot",
+        "mark_alert_and_snapshot_assigned",
+        "record_audit_log",
+        "get_audit_logs",
+        "get_system_table_counts",
+        "audit_referential_integrity",
+        # Embeddings
+        "save_face_embedding",
+        "get_face_embeddings",
+        "clear_face_embeddings",
+        "find_similar_employee_embedding",
+    ]
+    for method_name in expected_methods:
+        assert callable(getattr(db, method_name)), f"Missing DatabaseManager.{method_name}"

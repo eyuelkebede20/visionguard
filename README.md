@@ -6,7 +6,7 @@ Real-time multi-camera person detection and tracking, low-light / staged facial 
 
 ## Tech Stack & Architecture
 
-- **AI Vision & Tracking (`occupancy_tracker.py`, `inference/engine.py`, `inference/device.py`)**:
+- **AI Vision & Tracking (`occupancy_tracker.py`, `inference/engine.py`, `inference/device.py`, `inference/recognition_voter.py`)**:
   - **YOLOv8n** (`yolov8n.pt`, Ultralytics) + **ByteTrack** (`lap`) with IoU fallback recovery.
   - Automatic GPU/CUDA selection (`inference.device: "auto"`, FP16 `half_precision: true` on CUDA with safe CPU fallback).
   - Configurable Entry/Exit boundary crossing (`tracking.flow_counting_enabled`, toggleable at runtime in the UI or via `/api/settings/flow-counting`) with hysteresis and cooldown.
@@ -20,8 +20,8 @@ Real-time multi-camera person detection and tracking, low-light / staged facial 
   - **Stage C (optional)**: ONNX Runtime GPU/CPU embeddings (`arcface_onnx`, via `requirements-onnx-gpu.txt`).
   - Includes biometric enrollment quality checks (`models/recognition/face_quality.py`), passive anti-spoofing (`models/recognition/anti_spoofing.py`), multi-frame voting, and opt-in verified auto-collection.
 - **Storage & Automated Backups (`database/`)**:
-  - Dual-backend `DatabaseManager` (`database/db_manager.py`): **SQLite** (WAL mode, `database/system.db`) for local deployments or **PostgreSQL** (`DATABASE_URL`).
-  - Serialized `DbWriter` (`database/db_writer.py`), `BackupScheduler` (`database/backup_manager.py`), CLI backup/restore (`backup_restore.ps1`), and SQLite-to-PostgreSQL migration (`database/migrate_sqlite_to_postgres.py`).
+  - Dual-backend `DatabaseManager` (`database/db_manager.py`, backed by domain mixins in `database/repositories/`): **SQLite** (WAL mode, `database/system.db`) for local deployments or **PostgreSQL** (`DATABASE_URL`).
+  - Serialized `DbWriter` (`database/db_writer.py`), `BackupScheduler` (`database/backup_manager.py` with scheduled restore drills via `BACKUP_DRILL_INTERVAL_HOURS`), CLI backup/restore/drill (`backup_restore.ps1`), and SQLite-to-PostgreSQL migration (`database/migrate_sqlite_to_postgres.py`).
 - **Web Console (`app.py`, `blueprints/`, `wsgi.py`)**:
   - **Flask** + **Waitress WSGI** (24 threads default) + **Bootstrap 5** UI, modularized across `blueprints/{auth,employees,cameras,alerts,system}.py`.
   - First-run `/setup` admin provisioning, RBAC (`Administrator`, `Security Officer`, `Viewer`), CSRF protection (`Flask-WTF`), login rate limiting (`Flask-Limiter` with `TRUSTED_PROXY_COUNT`), and security headers.
@@ -47,7 +47,7 @@ Real-time multi-camera person detection and tracking, low-light / staged facial 
 
 ### Option 1: Automated Windows Installer (Recommended)
 
-Installs a standalone Python 3.12 `.venv`, detects NVIDIA GPU via `nvidia-smi`, installs CUDA PyTorch wheels (`cu128` -> `cu126` -> `cu124` with CPU fallback), installs dependencies, runs `tools/gpu_check.py` warmup (`runtime/compute.json`), and updates `requirements.lock`:
+Installs a standalone Python 3.12 `.venv`, detects NVIDIA GPU via `nvidia-smi`, installs CUDA PyTorch wheels (`cu128` -> `cu126` -> `cu124` with CPU fallback), installs dependencies, runs `tools/gpu_check.py` warmup (`runtime/compute.json`), and updates `requirements-gpu.lock`:
 
 ```powershell
 .\installer.ps1 -UseVenv
@@ -61,11 +61,23 @@ Useful installer flags:
 
 ### Option 2: Manual Virtual Environment Setup
 
+For local GPU (Windows CUDA 12.8 lock):
+
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.lock
+pip install -r requirements-gpu.lock
 ```
+
+For CPU / Cloud-only (no CUDA / PyTorch):
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-cloud.lock
+```
+
+Or install base dependencies directly (`pip install -r requirements.txt`).
 
 Optional extras:
 - NVIDIA GPU telemetry (`nvidia-ml-py`): `pip install -r requirements-gpu.txt`

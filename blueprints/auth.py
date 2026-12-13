@@ -254,21 +254,22 @@ def logout():
     return redirect(url_for("login"))
 
 
-def register_auth_routes(app, limiter, login_required):
+from blueprints import bind_routes
+
+
+def register_auth_routes(app, limiter, login_required, role_required):
     """Register authentication routes directly with legacy endpoint names."""
-    app.add_url_rule("/favicon.ico", endpoint="favicon", view_func=favicon)
-    app.add_url_rule("/", endpoint="index", view_func=index)
-    app.add_url_rule("/setup", endpoint="setup", view_func=setup, methods=["GET", "POST"])
-    app.add_url_rule(
-        "/login",
-        endpoint="login",
-        view_func=limiter.limit("5 per minute; 30 per hour", methods=["POST"])(login),
-        methods=["GET", "POST"],
-    )
-    app.add_url_rule(
-        "/change-password",
-        endpoint="change_password",
-        view_func=login_required(change_password),
-        methods=["GET", "POST"],
-    )
-    app.add_url_rule("/logout", endpoint="logout", view_func=logout)
+    routes = [
+        ("/favicon.ico", "favicon", favicon, {"auth": False}),
+        ("/", "index", index, {"auth": False}),
+        ("/setup", "setup", setup, {"auth": False, "methods": ("GET", "POST")}),
+        (
+            "/login",
+            "login",
+            login,
+            {"auth": False, "methods": ("GET", "POST"), "limit": "5 per minute; 30 per hour", "limit_methods": ["POST"]},
+        ),
+        ("/change-password", "change_password", change_password, {"methods": ("GET", "POST")}),
+        ("/logout", "logout", logout, {"auth": False}),
+    ]
+    bind_routes(app, routes, login_required=login_required, role_required=role_required, limiter=limiter)

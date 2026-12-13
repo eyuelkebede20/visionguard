@@ -5,7 +5,7 @@
     Creates runtime directories, provisions a standalone Python 3.12 virtual environment,
     auto-detects NVIDIA GPU via nvidia-smi, installs CUDA PyTorch wheels first (probing
     cu128 -> cu126 -> cu124 with safe CPU fallback), deduplicates OpenCV to keep cv2.face,
-    runs tools/gpu_check.py warmup -> runtime/compute.json, and freezes requirements.lock.
+    runs tools/gpu_check.py warmup -> runtime/compute.json, and freezes requirements-gpu.lock.
 #>
 param(
     [switch]$UseVenv,
@@ -252,10 +252,10 @@ if (-not $SkipPipInstall) {
         exit 1
     }
 
-    Write-Log "[FREEZE] Writing requirements.lock..."
-    $LockOut = Join-Path $ProjectRoot "requirements.lock"
+    Write-Log "[FREEZE] Writing requirements-gpu.lock..."
+    $LockOut = Join-Path $ProjectRoot "requirements-gpu.lock"
     & $PythonExe -m pip freeze | Set-Content -Path $LockOut -Encoding UTF8
-    Write-Log "[OK] Dependencies installed and locked to requirements.lock."
+    Write-Log "[OK] Dependencies installed and locked to requirements-gpu.lock."
 }
 
 # 6. Optional Non-Interactive Admin Bootstrap

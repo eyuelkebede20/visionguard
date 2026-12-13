@@ -12,11 +12,10 @@ import os
 import queue
 import threading
 import time
-from collections import Counter, deque
+from collections import deque
 from datetime import datetime
 
 import cv2
-import numpy as np
 
 log = logging.getLogger("visionguard.occupancy_tracker")
 
@@ -25,9 +24,7 @@ os.environ.setdefault("YOLO_CONFIG_DIR", os.path.abspath(os.path.join(os.path.di
 
 from database.db_manager import ROOT_DB_PATH, DatabaseManager, get_face_database_dir, load_settings
 from inference.engine import InferenceEngine
-from inference.face_recognizer import StagedFaceRecognizer
-from models.recognition.anti_spoofing import check_face_liveness
-from models.recognition.face_quality import evaluate_face_image_quality
+from inference.recognition_voter import RecognitionVoter
 
 
 def ccw(A, B, C):
@@ -118,6 +115,21 @@ class TrackState:
         self.last_seen = timestamp or time.time()
 
 
+class _VoterAttr:
+    """Forward recognition-related attributes on OccupancyTracker to self.recognition_voter."""
+
+    def __init__(self, attr_name):
+        self.attr_name = attr_name
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self
+        return getattr(instance.recognition_voter, self.attr_name)
+
+    def __set__(self, instance, value):
+        setattr(instance.recognition_voter, self.attr_name, value)
+
+
 class OccupancyTracker:
     """
     Core Occupancy Tracking and Boundary Crossing Engine.
@@ -125,6 +137,28 @@ class OccupancyTracker:
     with hysteresis & anti-jitter protection, multi-frame face recognition voting,
     retroactive attendance updates, occupancy reconciliation, and HUD rendering.
     """
+
+    enable_face_recognition = _VoterAttr("enable_face_recognition")
+    staged_recognizer = _VoterAttr("staged_recognizer")
+    face_recognizer = _VoterAttr("face_recognizer")
+    face_cascade = _VoterAttr("face_cascade")
+    label_map = _VoterAttr("label_map")
+    clahe = _VoterAttr("clahe")
+    recognition_conf_threshold = _VoterAttr("recognition_conf_threshold")
+    direct_fallback_threshold = _VoterAttr("direct_fallback_threshold")
+    recognition_vote_threshold = _VoterAttr("recognition_vote_threshold")
+    max_face_attempts = _VoterAttr("max_face_attempts")
+    clahe_clip_limit = _VoterAttr("clahe_clip_limit")
+    low_light_luma_threshold = _VoterAttr("low_light_luma_threshold")
+    auto_collect_enabled = _VoterAttr("auto_collect_enabled")
+    auto_collect_min_similarity = _VoterAttr("auto_collect_min_similarity")
+    auto_collect_max_lbph_dist = _VoterAttr("auto_collect_max_lbph_dist")
+    auto_collect_cooldown_sec = _VoterAttr("auto_collect_cooldown_sec")
+    auto_collect_max_photos = _VoterAttr("auto_collect_max_photos")
+    _last_auto_collect_ts = _VoterAttr("_last_auto_collect_ts")
+    _unknown_emp_warned = _VoterAttr("_unknown_emp_warned")
+    captured_photos_dir = _VoterAttr("captured_photos_dir")
+    face_db_dir = _VoterAttr("face_db_dir")
 
     def __init__(
         self,
@@ -203,40 +237,26 @@ class OccupancyTracker:
             else bool(flow_counting_enabled)
         )
 
-        self.recognition_conf_threshold = float(rec_cfg.get("confidence_threshold", 150.0))
-        self.direct_fallback_threshold = float(rec_cfg.get("direct_fallback_threshold", 105.0))
-        self.recognition_vote_threshold = int(rec_cfg.get("vote_threshold", 2))
-        self.max_face_attempts = int(rec_cfg.get("max_face_attempts", 15))
-        self.clahe_clip_limit = float(rec_cfg.get("clahe_clip_limit", 2.0))
-        self.low_light_luma_threshold = float(rec_cfg.get("low_light_luma_threshold", 75.0))
-        self.auto_collect_enabled = bool(rec_cfg.get("auto_collect_enabled", True))
-        self.auto_collect_min_similarity = float(rec_cfg.get("auto_collect_min_similarity", 0.48))
-        self.auto_collect_max_lbph_dist = float(rec_cfg.get("auto_collect_max_lbph_dist", 65.0))
-        self.auto_collect_cooldown_sec = float(rec_cfg.get("auto_collect_cooldown_sec", 8.0))
-        self.auto_collect_max_photos = int(rec_cfg.get("auto_collect_max_photos", 25))
-        self._last_auto_collect_ts = {}
-
         resolved_cap = capacity_limit if capacity_limit is not None else cap_cfg.get("limit", sec_cfg.get("capacity_limit", 50))
         self.capacity_limit = int(resolved_cap)
         self.capacity_warning_ratio = float(cap_cfg.get("warning_ratio", sec_cfg.get("capacity_warning_ratio", 0.80)))
-        self._unknown_emp_warned = set()
 
         # 1. Database Manager
         self.db = DatabaseManager(db_path=db_path)
         _is_prod_db = (db_path is None) or (os.path.abspath(str(db_path)) == os.path.abspath(ROOT_DB_PATH))
         if captured_photos_dir is not None:
-            self.captured_photos_dir = captured_photos_dir
+            resolved_captured_dir = captured_photos_dir
         elif _is_prod_db:
-            self.captured_photos_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captured_photos")
+            resolved_captured_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captured_photos")
         else:
-            self.captured_photos_dir = None
+            resolved_captured_dir = None
 
         if face_db_dir is not None:
-            self.face_db_dir = face_db_dir
+            resolved_face_db_dir = face_db_dir
         elif _is_prod_db:
-            self.face_db_dir = get_face_database_dir()
+            resolved_face_db_dir = get_face_database_dir()
         else:
-            self.face_db_dir = None
+            resolved_face_db_dir = None
 
         # 2. Inference Engine (YOLO + CUDA/CPU device selection + OOM recovery)
         if shared_engine is not None:
@@ -260,16 +280,33 @@ class OccupancyTracker:
             )
         self.model = self.engine.model
 
-        # 3. Optional Face Recognizer & Dynamic Label Map (Staged: LBPH / SFace / ArcFace)
-        self.enable_face_recognition = enable_face_recognition
-        self.staged_recognizer = None
-        self.face_recognizer = None
-        self.face_cascade = None
-        self.label_map = {}
-        self.clahe = cv2.createCLAHE(clipLimit=self.clahe_clip_limit, tileGridSize=(8, 8))
+        # 3. Recognition Voter & Staged Face Recognizer (LBPH / SFace / ArcFace)
+        self.recognition_voter = RecognitionVoter(
+            db=self.db,
+            camera_id=self.camera_id,
+            camera_name=self.camera_name,
+            enable_face_recognition=enable_face_recognition,
+            recognition_conf_threshold=float(rec_cfg.get("confidence_threshold", 150.0)),
+            direct_fallback_threshold=float(rec_cfg.get("direct_fallback_threshold", 105.0)),
+            recognition_vote_threshold=int(rec_cfg.get("vote_threshold", 2)),
+            max_face_attempts=int(rec_cfg.get("max_face_attempts", 15)),
+            clahe_clip_limit=float(rec_cfg.get("clahe_clip_limit", 2.0)),
+            low_light_luma_threshold=float(rec_cfg.get("low_light_luma_threshold", 75.0)),
+            auto_collect_enabled=bool(rec_cfg.get("auto_collect_enabled", True)),
+            auto_collect_min_similarity=float(rec_cfg.get("auto_collect_min_similarity", 0.48)),
+            auto_collect_max_lbph_dist=float(rec_cfg.get("auto_collect_max_lbph_dist", 65.0)),
+            auto_collect_cooldown_sec=float(rec_cfg.get("auto_collect_cooldown_sec", 8.0)),
+            auto_collect_max_photos=int(rec_cfg.get("auto_collect_max_photos", 25)),
+            captured_photos_dir=resolved_captured_dir,
+            face_db_dir=resolved_face_db_dir,
+            db_writer=self.db_writer,
+            db_call=self._db_call,
+            save_pending_snapshot_fn=self.save_pending_snapshot,
+            enqueue_image_write_fn=self._enqueue_image_write,
+        )
         if self.enable_face_recognition:
             if shared_face_recognizer is not None:
-                self.staged_recognizer = shared_face_recognizer
+                self.recognition_voter.staged_recognizer = shared_face_recognizer
                 self._sync_face_recognizer_attrs()
             else:
                 self._init_face_recognizer()
@@ -339,21 +376,10 @@ class OccupancyTracker:
         )
 
     def _active_recognition_backend(self):
-        if self.staged_recognizer is not None:
-            return getattr(self.staged_recognizer, "active_backend", "lbph")
-        if self.face_recognizer is not None:
-            return "lbph"
-        return "disabled"
+        return self.recognition_voter.active_backend()
 
     def _sync_face_recognizer_attrs(self):
-        if self.staged_recognizer is None:
-            self.face_recognizer = None
-            self.face_cascade = None
-            self.label_map = {}
-            return
-        self.face_recognizer = self.staged_recognizer.lbph_recognizer
-        self.face_cascade = self.staged_recognizer.face_cascade
-        self.label_map = dict(self.staged_recognizer.label_map)
+        self.recognition_voter.sync_recognizer_attrs()
 
     def _ensure_image_writer(self):
         with self._image_writer_lock:
@@ -431,25 +457,12 @@ class OccupancyTracker:
 
     def _init_face_recognizer(self):
         """Initialize StagedFaceRecognizer while keeping legacy LBPH attributes synced."""
-        try:
-            settings = load_settings()
-            self.staged_recognizer = StagedFaceRecognizer(self.db, settings=settings)
-            self._sync_face_recognizer_attrs()
-        except Exception as e:
-            log.warning("Face Recognizer initialization warning: %s", e, exc_info=True)
-            self.face_recognizer = None
+        self.recognition_voter.init_recognizer(settings=load_settings())
 
     def refresh_face_gallery(self):
         """Reload the live recognition gallery from DB in-place without re-creating ONNX sessions."""
         with self._state_lock:
-            if self.staged_recognizer is None:
-                return self._init_face_recognizer()
-            try:
-                self.staged_recognizer.refresh_gallery()
-                self._sync_face_recognizer_attrs()
-            except Exception:
-                log.warning("[%s] refresh_face_gallery failed; re-initializing recognizer", self.camera_id, exc_info=True)
-                self._init_face_recognizer()
+            self.recognition_voter.refresh_gallery(settings=load_settings())
 
     def set_default_boundaries(self, width, height):
         """Set standard horizontal entry and exit boundaries and scale ratio thresholds."""
@@ -598,116 +611,18 @@ class OccupancyTracker:
 
     def _preprocess_gray_for_recognition(self, bgr_crop):
         """Convert crop to grayscale and apply low-light gamma + CLAHE normalization."""
-        gray_raw = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2GRAY)
-        is_low_light = float(np.mean(gray_raw)) < self.low_light_luma_threshold
-        if is_low_light:
-            inv_gamma = 1.0 / 1.6
-            lut = np.array([((i / 255.0) ** inv_gamma) * 255 for i in range(256)], dtype=np.uint8)
-            gray_raw = cv2.LUT(gray_raw, lut)
-        gray_enhanced = self.clahe.apply(gray_raw)
-        return gray_enhanced, is_low_light
+        return self.recognition_voter.preprocess_gray(bgr_crop)
 
     def _resolve_predicted_label(self, label, conf, max_conf=None):
         """Map an LBPH integer label via label_map.json to an active employee record."""
-        threshold = self.recognition_conf_threshold if max_conf is None else max_conf
-        if conf >= threshold:
-            return None
-        emp_id = self.label_map.get(str(label))
-        if not emp_id:
-            return None
-        emp = self.db.get_employee(emp_id)
-        if not emp:
-            if emp_id not in self._unknown_emp_warned:
-                self._unknown_emp_warned.add(emp_id)
-                print(
-                    f"[OccupancyTracker] WARNING: LBPH label {label} -> '{emp_id}' "
-                    f"has no active employee record in database; treating as UNKNOWN."
-                )
-            return None
-        return "KNOWN", emp_id, emp["name"], float(conf)
+        return self.recognition_voter.resolve_predicted_label(label, conf, max_conf=max_conf)
 
     def _attempt_face_recognition(self, frame, bbox):
         """
         Attempt to identify a person face within the person bounding box.
-        Uses full-face extraction across the person bounding box (avoiding fixed
-        top-45% truncation that clips close-up faces), low-light gamma normalization,
-        CLAHE preprocessing, and dynamic label_map.json.
         Returns (person_type, person_id, person_name, confidence).
         """
-        try:
-            x1, y1, x2, y2 = map(int, bbox)
-            fh_frame, fw_frame = frame.shape[:2]
-            cx1 = max(0, x1)
-            cy1 = max(0, y1)
-            cx2 = min(fw_frame, x2)
-            cy2 = min(fh_frame, y2)
-            crop = frame[cy1:cy2, cx1:cx2]
-
-            if crop.size == 0:
-                return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
-
-            if self.staged_recognizer is not None and self.staged_recognizer.active_backend in ("sface", "arcface_onnx"):
-                res = self.staged_recognizer.recognize_crop(crop)
-                p_type, p_id, p_name, conf = res[0], res[1], res[2], res[3]
-                if p_type == "UNKNOWN" and float(conf or 0.0) >= float(
-                    getattr(self.staged_recognizer, "similarity_threshold", 0.38)
-                ):
-                    p_type = "UNCERTAIN"
-                return p_type, p_id, p_name, conf
-
-            if self.face_recognizer is None or self.face_cascade is None:
-                return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
-
-            crop_h, crop_w = crop.shape[:2]
-            gray, is_low_light = self._preprocess_gray_for_recognition(crop)
-
-            min_neighbors = 3 if is_low_light else 4
-            faces = self.face_cascade.detectMultiScale(
-                gray, scaleFactor=1.1, minNeighbors=min_neighbors, minSize=(30, 30)
-            )
-            if len(faces) == 0 and min_neighbors > 3:
-                faces = self.face_cascade.detectMultiScale(
-                    gray, scaleFactor=1.1, minNeighbors=3, minSize=(30, 30)
-                )
-
-            if len(faces) > 0:
-                # Prefer upper-region and larger faces, and return the best confidence match
-                sorted_faces = sorted(
-                    faces,
-                    key=lambda f: (0 if (f[1] + f[3] * 0.5) <= crop_h * 0.70 else 1, -(f[2] * f[3])),
-                )
-                best_resolved = None
-                for (fx, fy, fw, fh) in sorted_faces:
-                    face_roi = gray[fy:fy + fh, fx:fx + fw]
-                    face_roi = cv2.resize(face_roi, (200, 200))
-                    face_roi = self.clahe.apply(face_roi)
-                    label, conf = self.face_recognizer.predict(face_roi)
-
-                    resolved = self._resolve_predicted_label(label, conf)
-                    if resolved and (best_resolved is None or resolved[3] < best_resolved[3]):
-                        best_resolved = resolved
-                if best_resolved is not None:
-                    return best_resolved
-
-            # Fallback direct crop evaluation if Haar cascade missed due to angle/dimness.
-            # Keep full crop for close-up upper-body boxes; focus on upper head region for tall full-body boxes.
-            if len(faces) == 0:
-                if crop_h > crop_w * 1.4:
-                    upper_h = min(crop_h, max(int(crop_h * 0.55), int(crop_w * 1.1)))
-                    fallback_gray = gray[:upper_h, :]
-                else:
-                    fallback_gray = gray
-                direct_roi = cv2.resize(fallback_gray, (200, 200))
-                direct_roi = self.clahe.apply(direct_roi)
-                label, conf = self.face_recognizer.predict(direct_roi)
-                resolved = self._resolve_predicted_label(label, conf, max_conf=self.direct_fallback_threshold)
-                if resolved:
-                    return resolved
-
-        except Exception:
-            log.debug("[%s] Face recognition attempt failed", self.camera_id, exc_info=True)
-
-        return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
+        return self.recognition_voter.attempt_recognition(frame, bbox)
 
     def _recover_unassigned_tracks(self, assigned_boxes, unassigned_boxes):
         """
@@ -798,289 +713,53 @@ class OccupancyTracker:
             return None
 
     def _maybe_collect_verified_photo(self, frame, bbox, track, async_write=False):
-        """
-        Save verified multi-angle photographs of an already-identified person into their
-        dedicated captured_photos/<emp_id>/ and face_database/<emp_id>/ folders when strict
-        certainty, liveness, quality, and cooldown checks pass.
-        """
-        if not (self.enable_face_recognition and self.auto_collect_enabled):
-            return False
-        if getattr(track, "spoof_rejected", False) or not getattr(track, "liveness_ok", True):
-            return False
-        if not self.captured_photos_dir and not self.face_db_dir:
-            return False
-        emp_id = track.person_id
-        if not emp_id or emp_id == "UNKNOWN" or getattr(track, "collected_photos", 0) >= 3:
-            return False
+        """Delegate verified multi-angle photo collection to RecognitionVoter."""
+        return self.recognition_voter.maybe_collect_verified_photo(
+            frame,
+            bbox,
+            track,
+            async_write=async_write,
+            recognize_fn=self._attempt_face_recognition,
+        )
 
-        now = time.time()
-        if (now - getattr(track, "last_photo_collect_ts", 0.0)) < 1.5:
-            return False
-        if (now - self._last_auto_collect_ts.get(emp_id, 0.0)) < self.auto_collect_cooldown_sec:
-            return False
-
-        if frame is None or getattr(frame, "size", 0) == 0 or bbox is None:
-            return False
-        x1, y1, x2, y2 = [int(v) for v in bbox]
-        fh_f, fw_f = frame.shape[:2]
-        crop = frame[max(0, y1) : min(fh_f, y2), max(0, x1) : min(fw_f, x2)]
-        if crop.size == 0:
-            return False
-
-        # Re-verify identity and strict high-certainty score on this exact frame
-        p_type, match_id, _, conf = self._attempt_face_recognition(frame, bbox)
-        if p_type != "KNOWN" or match_id != emp_id:
-            return False
-        backend = self._active_recognition_backend()
-        if backend in ("sface", "arcface_onnx"):
-            if float(conf or 0.0) < self.auto_collect_min_similarity:
-                return False
-        else:
-            if float(conf or 999.0) > self.auto_collect_max_lbph_dist:
-                return False
-
-        is_live, liveness_score, liveness_reason = check_face_liveness(crop, motion_history=track.history)
-        track.liveness_score = liveness_score
-        track.liveness_ok = bool(is_live)
-        if not is_live:
-            track.spoof_rejected = True
-            log.warning(
-                "[%s] SPOOF_SUSPECTED blocked auto-collect for %s (Track #%s, score=%.3f): %s",
-                self.camera_id,
-                emp_id,
-                track.track_id,
-                liveness_score,
-                liveness_reason,
+    def _on_track_identity_confirmed_inside(self, track, best_id, best_name, avg_conf):
+        """Upgrade occupancy counters and entry record when an inside track is confirmed KNOWN."""
+        if self.coordinator is not None:
+            self.coordinator.upgrade_identity(
+                camera_id=self.camera_id,
+                track_id=track.track_id,
+                person_id=best_id,
+                person_name=best_name,
+                confidence=avg_conf,
             )
-            if not getattr(track, "spoof_alerted", False) and hasattr(self.db, "record_security_alert"):
-                track.spoof_alerted = True
-                try:
-                    self._db_call(
-                        "record_security_alert",
-                        alert_type="SPOOF_SUSPECTED",
-                        severity="CRITICAL",
-                        message=f"Spoofing suspected during auto-collect for {emp_id} (Track #{track.track_id})",
-                        track_id=track.track_id,
-                        details=f"Liveness score {liveness_score:.2f}: {liveness_reason}",
-                        camera_id=self.camera_id,
-                        camera_name=self.camera_name,
-                    )
-                except Exception:
-                    log.warning("[%s] Failed recording SPOOF_SUSPECTED alert", self.camera_id, exc_info=True)
-            return False
+            self._sync_from_coordinator()
+            return
 
-        ok_enc, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-        if not ok_enc:
-            return False
-        q_ok, q_info = evaluate_face_image_quality(buf.tobytes())
-        if not q_ok or "face_box" not in q_info:
-            return False
-
-        ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        fx, fy, fw, fh = q_info["face_box"]
-        pad = max(16, int(max(fw, fh) * 0.25))
-        ch, cw = crop.shape[:2]
-        face_crop = crop[max(0, fy - pad) : min(ch, fy + fh + pad), max(0, fx - pad) : min(cw, fx + fw + pad)]
-        if face_crop.size == 0:
-            face_crop = crop
-
-        saved_any = False
-        if self.captured_photos_dir:
-            cap_folder = os.path.join(self.captured_photos_dir, emp_id)
-            os.makedirs(cap_folder, exist_ok=True)
-            existing_cap = [f for f in os.listdir(cap_folder) if os.path.splitext(f)[1].lower() in (".jpg", ".jpeg", ".png")]
-            if len(existing_cap) < self.auto_collect_max_photos:
-                cap_path = os.path.join(cap_folder, f"{emp_id}_{ts_tag}.jpg")
-                if async_write:
-                    self._enqueue_image_write(cap_path, crop)
-                else:
-                    cv2.imwrite(cap_path, crop)
-                saved_any = True
-
-        if self.face_db_dir:
-            train_folder = os.path.join(self.face_db_dir, emp_id)
-            os.makedirs(train_folder, exist_ok=True)
-            existing_train = [f for f in os.listdir(train_folder) if os.path.splitext(f)[1].lower() in (".jpg", ".jpeg", ".png")]
-            if len(existing_train) < self.auto_collect_max_photos:
-                fname = f"auto_{ts_tag}.jpg"
-                train_path = os.path.join(train_folder, fname)
-                if async_write:
-                    self._enqueue_image_write(train_path, face_crop)
-                else:
-                    cv2.imwrite(train_path, face_crop)
-                if self.staged_recognizer is not None and backend in ("sface", "arcface_onnx"):
-                    self.staged_recognizer.add_gallery_embedding(
-                        emp_id, face_crop, source_file=fname, db_writer=self.db_writer
-                    )
-                saved_any = True
-
-        if saved_any:
-            track.collected_photos = getattr(track, "collected_photos", 0) + 1
-            track.last_photo_collect_ts = now
-            self._last_auto_collect_ts[emp_id] = now
-        return saved_any
+        self.unknown_inside = max(0, self.unknown_inside - 1)
+        self.known_inside += 1
+        self.reconcile_occupancy(persist=True)
+        try:
+            self.db.upgrade_entry_event_identity(
+                track_id=track.track_id,
+                person_id=best_id,
+                person_name=best_name,
+                confidence=avg_conf,
+                camera_id=self.camera_id,
+            )
+        except Exception:
+            log.warning("[%s] Failed upgrading entry event identity", self.camera_id, exc_info=True)
 
     def _update_track_recognition(self, track, frame, bbox, async_write=False):
-        """
-        Perform multi-frame rolling recognition voting until vote threshold or max attempts.
-        Upgrades occupancy & retroactively records attendance if confirmed after entry.
-        Once KNOWN, safely collects diverse high-certainty photos into captured_photos/ and face_database/.
-        """
-        backend = self._active_recognition_backend()
-        track.recognition_backend = backend
-
-        if track.person_type == "KNOWN":
-            if getattr(track, "liveness_ok", True) and not getattr(track, "spoof_rejected", False):
-                self._maybe_collect_verified_photo(frame, bbox, track, async_write=async_write)
-            return
-        if track.face_attempts >= track.max_face_attempts:
-            return
-
-        track.face_attempts += 1
-        p_type, p_id, p_name, conf = self._attempt_face_recognition(frame, bbox)
-        if p_type == "UNCERTAIN":
-            track.person_type = "UNCERTAIN"
-            track.confidence = float(conf or 0.0)
-            if track.face_attempts >= track.max_face_attempts:
-                track.face_checked = True
-            return
-
-        if p_type == "KNOWN":
-            if frame is not None and getattr(frame, "size", 0) > 0 and bbox is not None:
-                x1, y1, x2, y2 = [int(v) for v in bbox]
-                fh_f, fw_f = frame.shape[:2]
-                crop = frame[max(0, y1) : min(fh_f, y2), max(0, x1) : min(fw_f, x2)]
-                is_live, liveness_score, liveness_reason = check_face_liveness(
-                    crop, motion_history=track.history
-                )
-                track.liveness_score = liveness_score
-                track.liveness_ok = bool(is_live)
-                if not is_live:
-                    track.spoof_rejected = True
-                    track.person_type = "UNKNOWN"
-                    track.person_id = "UNKNOWN"
-                    track.person_name = "Unknown Person"
-                    log.warning(
-                        "[%s] SPOOF_SUSPECTED blocked for %s (Track #%s, score=%.3f): %s",
-                        self.camera_id,
-                        p_id,
-                        track.track_id,
-                        liveness_score,
-                        liveness_reason,
-                    )
-                    if not getattr(track, "spoof_alerted", False):
-                        track.spoof_alerted = True
-                        snap_path = self.save_pending_snapshot(
-                            frame, bbox, track.track_id, async_write=async_write
-                        )
-                        if snap_path:
-                            track.snapshot_saved = True
-                        if hasattr(self.db, "record_security_alert"):
-                            try:
-                                self._db_call(
-                                    "record_security_alert",
-                                    alert_type="SPOOF_SUSPECTED",
-                                    severity="CRITICAL",
-                                    message=f"Potential spoofing attack blocked for {p_id} (Track #{track.track_id})",
-                                    track_id=track.track_id,
-                                    details=f"Liveness score {liveness_score:.2f}: {liveness_reason}",
-                                    snapshot_path=snap_path,
-                                    camera_id=self.camera_id,
-                                    camera_name=self.camera_name,
-                                )
-                            except Exception:
-                                log.warning("[%s] Failed recording SPOOF_SUSPECTED alert", self.camera_id, exc_info=True)
-                    return
-
-            track.face_votes.append((p_id, p_name, conf))
-
-            vote_counts = Counter(v[0] for v in track.face_votes)
-            if len(vote_counts) > 1 and not getattr(track, "multiple_id_alerted", False):
-                track.multiple_id_alerted = True
-                if hasattr(self.db, "record_security_alert"):
-                    try:
-                        self._db_call(
-                            "record_security_alert",
-                            alert_type="MULTIPLE_ID",
-                            severity="HIGH",
-                            message=f"Conflicting face identities detected on Track #{track.track_id}",
-                            track_id=track.track_id,
-                            details=f"Candidate IDs: {', '.join(sorted(vote_counts.keys()))}",
-                            camera_id=self.camera_id,
-                            camera_name=self.camera_name,
-                        )
-                    except Exception:
-                        log.warning("[%s] Failed recording MULTIPLE_ID alert", self.camera_id, exc_info=True)
-
-            best_id, best_count = vote_counts.most_common(1)[0]
-
-            if (
-                best_count >= self.recognition_vote_threshold
-                and getattr(track, "liveness_ok", True)
-                and not getattr(track, "spoof_rejected", False)
-            ):
-                matching_votes = [v for v in track.face_votes if v[0] == best_id]
-                best_name = matching_votes[-1][1]
-                avg_conf = sum(v[2] for v in matching_votes) / len(matching_votes)
-
-                # Flag simultaneous duplicate identity across distinct active tracks
-                if not getattr(track, "multiple_id_alerted", False):
-                    dup_tracks = [
-                        t.track_id
-                        for t in self.tracks.values()
-                        if t.track_id != track.track_id
-                        and t.person_type == "KNOWN"
-                        and t.person_id == best_id
-                    ]
-                    if dup_tracks and hasattr(self.db, "record_security_alert"):
-                        track.multiple_id_alerted = True
-                        try:
-                            self._db_call(
-                                "record_security_alert",
-                                alert_type="MULTIPLE_ID",
-                                severity="HIGH",
-                                message=f"Duplicate identity {best_id} ({best_name}) on multiple tracks",
-                                track_id=track.track_id,
-                                details=f"Tracks claiming {best_id}: #{track.track_id}, " + ", ".join(f"#{tid}" for tid in dup_tracks),
-                                camera_id=self.camera_id,
-                                camera_name=self.camera_name,
-                            )
-                        except Exception:
-                            log.warning("[%s] Failed recording duplicate MULTIPLE_ID alert", self.camera_id, exc_info=True)
-
-                was_inside = (track.state == "INSIDE" and track.has_entered)
-                track.person_type = "KNOWN"
-                track.person_id = best_id
-                track.person_name = best_name
-                track.confidence = avg_conf
-                track.face_checked = True
-
-                if was_inside:
-                    if self.coordinator is not None:
-                        self.coordinator.upgrade_identity(
-                            camera_id=self.camera_id,
-                            track_id=track.track_id,
-                            person_id=best_id,
-                            person_name=best_name,
-                            confidence=avg_conf,
-                        )
-                        self._sync_from_coordinator()
-                    else:
-                        self.unknown_inside = max(0, self.unknown_inside - 1)
-                        self.known_inside += 1
-                        self.reconcile_occupancy(persist=True)
-                        try:
-                            self.db.upgrade_entry_event_identity(
-                                track_id=track.track_id,
-                                person_id=best_id,
-                                person_name=best_name,
-                                confidence=avg_conf,
-                                camera_id=self.camera_id,
-                            )
-                        except Exception:
-                            log.warning("[%s] Failed upgrading entry event identity", self.camera_id, exc_info=True)
-        elif track.face_attempts >= track.max_face_attempts:
-            track.face_checked = True
+        """Delegate multi-frame recognition voting and spoof gating to RecognitionVoter."""
+        self.recognition_voter.update_track(
+            track,
+            frame,
+            bbox,
+            active_tracks=self.tracks,
+            async_write=async_write,
+            recognize_fn=self._attempt_face_recognition,
+            on_confirmed_inside=self._on_track_identity_confirmed_inside,
+        )
 
     def process_frame(self, frame, custom_timestamp=None, annotate=True):
         """

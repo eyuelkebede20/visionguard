@@ -253,3 +253,75 @@ def test_d14_backup_drill_route_and_q15_db_outage_handler(isolated_app, monkeypa
     r_503 = client.get("/api/live-status")
     assert r_503.status_code == 503
     assert r_503.get_json()["ok"] is False
+
+
+def test_d1_integrity_audit_route_and_sec5_consent_renewal(isolated_app):
+    """D1 & SEC-5: Referential integrity audit route and biometric consent renewal endpoint work."""
+    client = isolated_app.app.test_client()
+    csrf_tok = _setup_and_login(client)
+
+    isolated_app.db.register_employee("Consent User", department="IT", position="Ops", employee_id="Emp501")
+    with isolated_app.db.get_connection() as conn:
+        conn.execute(
+            "UPDATE employees SET consent_recorded_at = '2020-01-01 00:00:00', retention_days = 30 WHERE employee_id = 'Emp501'"
+        )
+        # Insert an orphan attendance row to verify integrity audit detects it
+        conn.execute(
+            "INSERT INTO attendance (employee_id, date, time, site_id) VALUES ('Ghost999', '2026-12-13', '09:00:00', 'local')"
+        )
+
+    r_audit = client.post(
+        "/system-health/integrity-audit",
+        headers={"X-CSRFToken": csrf_tok, "X-Requested-With": "XMLHttpRequest"},
+    )
+    assert r_audit.status_code == 200
+    audit_body = r_audit.get_json()
+    assert audit_body["clean"] is False
+    assert audit_body["orphaned_attendance"] >= 1
+
+    # Stale employee is listed on /system-health, then renewed via /employees/<id>/renew-consent
+    assert len(isolated_app.db.get_stale_biometric_employees()) >= 1
+    r_renew = client.post(
+        "/employees/Emp501/renew-consent",
+        data={"csrf_token": csrf_tok},
+        follow_redirects=False,
+    )
+    assert r_renew.status_code == 302
+    assert all(e["employee_id"] != "Emp501" for e in isolated_app.db.get_stale_biometric_employees())
+
+
+def test_sec4_auto_capture_rejects_spoof_frame(isolated_app, monkeypatch):
+    """SEC-4: /api/employees/auto-capture-frame rejects frames that fail anti-spoof heuristic."""
+    client = isolated_app.app.test_client()
+    csrf_tok = _setup_and_login(client)
+
+    sample_face = os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "face_database", "Emp001", "face1.jpg"
+    )
+    if not os.path.isfile(sample_face):
+        return
+    with open(sample_face, "rb") as f:
+        face_bytes = f.read()
+
+    import blueprints.employees as emp_bp
+
+    monkeypatch.setattr(
+        emp_bp,
+        "check_face_liveness",
+        lambda _frame: (False, 0.21, "excessive screen glare (0.50)"),
+    )
+    r = client.post(
+        "/api/employees/auto-capture-frame",
+        headers={"X-CSRFToken": csrf_tok},
+        data={
+            "capture_session_id": "spoof_sess",
+            "target_count": "3",
+            "source": "browser",
+            "frame": (io.BytesIO(face_bytes), "spoof.jpg"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["accepted"] is False
+    assert body["spoof_rejected"] is True
