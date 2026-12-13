@@ -92,11 +92,13 @@
         </thead>
         <tbody>
           {% for cam in hm.get('cameras', []) %}
+            {% set cam_st = cam.status|default('ONLINE' if cam.online else 'OFFLINE')|upper %}
+            {% set cam_sim = cam.using_simulated|default(False) or cam.simulated|default(False) or (cam_st == 'SIMULATED') %}
             <tr>
               <td class="fw-semibold">{{ cam.name }} <div class="small text-body-secondary"><code>{{ cam.id|default(cam.index) }}</code></div></td>
               <td>
-                <span class="badge rounded-pill {{ 'badge-soft-success' if cam.online else 'badge-soft-warning' }}">
-                  {{ cam.status|default('ONLINE' if cam.online else 'OFFLINE') }}
+                <span class="badge rounded-pill {{ 'badge-soft-warning' if cam_sim else ('badge-soft-success' if cam.online else 'badge-soft-warning') }}">
+                  {{ cam_st }}
                 </span>
                 {% if cam.last_error %}
                   <div class="small text-warning">{{ cam.last_error }}</div>
@@ -142,7 +144,10 @@
               Label Map: {{ 'READY' if models.get('label_map_present') else 'MISSING' }}
             </span>
             <span class="badge rounded-pill badge-soft-info px-3 py-2">
-              Anti-Spoofing: ACTIVE
+              Spoof Heuristic: ACTIVE
+            </span>
+            <span class="badge rounded-pill {{ 'badge-soft-warning' if hm.get('stale_biometrics_count', 0) > 0 else 'badge-soft-success' }} px-3 py-2">
+              Stale Biometrics: {{ hm.get('stale_biometrics_count', 0) }}
             </span>
           </div>
 
@@ -182,6 +187,12 @@
                 {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
                 <button type="submit" class="btn btn-sm btn-success fw-semibold">
                   <i class="fa-solid fa-floppy-disk me-1"></i>Backup Now
+                </button>
+              </form>
+              <form method="POST" action="{{ url_for('trigger_backup_drill') }}" class="d-inline">
+                {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
+                <button type="submit" class="btn btn-sm btn-outline-primary fw-semibold" title="Verify latest backup in an isolated scratch DB">
+                  <i class="fa-solid fa-shield-check me-1"></i>Verify Drill
                 </button>
               </form>
             {% endif %}

@@ -6,10 +6,12 @@ dual boundary line crossing (Entry/Exit), CLAHE face recognition, attendance rec
 real-time 6-metric occupancy monitoring, security alerts, and management dashboards.
 """
 
+import logging
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import tkinter as tk
 from datetime import datetime
 from tkinter import filedialog, messagebox
@@ -35,6 +37,7 @@ os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", INDUCTOR_DIR)
 os.environ.setdefault("YOLO_CONFIG_DIR", CONFIG_DIR)
 tempfile.tempdir = os.environ["TEMP"]
 
+from camera_engine.reader import CameraReader
 from database.backup_manager import BackupManager
 from database.db_manager import load_settings
 from occupancy_tracker import OccupancyTracker
@@ -42,7 +45,9 @@ from reports.attendance_report import open_attendance_report
 from reports.management_dashboard import open_management_dashboard
 from reports.occupancy_report_gui import open_occupancy_report
 from reports.security_alerts_gui import open_security_alerts
-from utils.simulated_camera import SimulatedCamera
+from utils.simulated_camera import SimulatedCamera  # noqa: F401 - kept for compatibility
+
+log = logging.getLogger("visionguard.main")
 
 SETTINGS = load_settings()
 CAPACITY_LIMIT = SETTINGS.get("security", {}).get("capacity_limit", 50)
@@ -63,7 +68,7 @@ if SETTINGS.get("backup", {}).get("auto_backup_enabled", True):
             interval_hours=SETTINGS.get("backup", {}).get("interval_hours", 24)
         )
     except Exception:
-        pass
+        log.warning("Auto-backup check failed at startup", exc_info=True)
 
 video = None
 running = False
@@ -87,6 +92,7 @@ def _acquire_camera_lock():
     except FileLockTimeout:
         return False
     except Exception:
+        log.debug("Camera lock acquisition skipped due to unexpected error", exc_info=True)
         return True
 
 
@@ -96,7 +102,7 @@ def _release_camera_lock():
         try:
             _camera_file_lock.release()
         except Exception:
-            pass
+            log.debug("Failed releasing camera lock", exc_info=True)
         _camera_file_lock = None
 
 
@@ -104,42 +110,103 @@ def _release_camera_lock():
 # CAMERA STREAM & FAILOVER
 # ==========================
 class ReliableCameraStream:
-    """Camera controller supporting hardware webcams with automatic simulated failover."""
+    """Camera controller wrapping CameraReader for hardware webcams with simulated failover and recovery."""
 
     def __init__(self, sources=None, width=1040, height=560):
         self.sources = list(sources) if sources is not None else [0, 1]
-        self.width = width
-        self.height = height
+        self.width = int(width)
+        self.height = int(height)
         self.cap = None
+        self._reader = None
         self.source_desc = "None"
+
+    def _build_reader(self, source, enable_simulated_fallback=True):
+        return CameraReader(
+            {
+                "id": "desktop_cam_0",
+                "name": "CAM-01",
+                "source": source,
+                "masked_source": str(source),
+                "capture_width": self.width,
+                "capture_height": self.height,
+                "enable_simulated_fallback": enable_simulated_fallback,
+            }
+        )
+
+    def _wait_for_first_frame(self, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and self._reader is not None:
+            frame, _, _ = self._reader.get_latest_frame()
+            if frame is not None:
+                return frame
+            time.sleep(0.02)
+        return None
 
     def open(self):
         self.release()
-        for src in self.sources:
-            cap = cv2.VideoCapture(src, cv2.CAP_DSHOW) if isinstance(src, int) else cv2.VideoCapture(src)
-            if cap.isOpened():
-                self.cap = cap
+        candidates = self.sources or [0]
+        for src in candidates:
+            reader = self._build_reader(src, enable_simulated_fallback=False)
+            if reader._open_source() and not reader.using_simulated:
+                reader.enable_sim_fallback = True
+                self._reader = reader
+                self._reader.start()
+                self._wait_for_first_frame(timeout=1.5)
+                self.cap = self._reader._cap
                 self.source_desc = f"Hardware Camera ({src})"
                 return True
-            cap.release()
-        self.cap = SimulatedCamera(width=self.width, height=self.height, label="CAM-01 [SIMULATED]")
-        self.source_desc = "Failover: Simulated Camera Feed"
+            reader._release_cap()
+
+        # None of the hardware sources succeeded; start CameraReader with simulated failover + reprobe
+        fallback_reader = self._build_reader(candidates[0], enable_simulated_fallback=True)
+        self._reader = fallback_reader
+        self._reader.start()
+        self._wait_for_first_frame(timeout=2.0)
+        self.cap = self._reader._cap
+        if self._reader.using_simulated:
+            self.source_desc = "Failover: Simulated Camera Feed"
+        else:
+            self.source_desc = f"Hardware Camera ({candidates[0]})"
         return True
 
     def isOpened(self):
+        if self._reader is not None:
+            return (
+                self._reader.status in ("STARTING", "ONLINE", "SIMULATED", "RECONNECTING")
+                and not self._reader._stop_event.is_set()
+            )
         return self.cap is not None and self.cap.isOpened()
 
     def read(self):
-        if self.cap is None:
+        if self._reader is None:
+            if self.cap is None:
+                return False, None
+            return self.cap.read()
+
+        frame, _, _ = self._reader.get_latest_frame()
+        if frame is None:
+            frame = self._wait_for_first_frame(timeout=1.0)
+        self.cap = self._reader._cap
+        if self._reader.status == "ONLINE" and not self._reader.using_simulated:
+            self.source_desc = f"Hardware Camera ({self._reader.source})"
+        elif self._reader.using_simulated:
+            self.source_desc = "Failover: Simulated Camera Feed"
+        if frame is None:
             return False, None
-        return self.cap.read()
+        return True, frame
 
     def release(self):
+        if self._reader is not None:
+            try:
+                self._reader.stop()
+            except Exception:
+                log.debug("Failed stopping ReliableCameraStream reader", exc_info=True)
+            self._reader = None
         if self.cap is not None:
             try:
                 self.cap.release()
             except Exception:
-                pass
+                log.debug("Failed releasing ReliableCameraStream capture", exc_info=True)
             self.cap = None
 
 
@@ -444,5 +511,5 @@ if __name__ == "__main__":
             close_ms = int(float(os.environ["OCCUPANCY_AUTO_CLOSE"]) * 1000)
             root.after(close_ms, on_closing)
         except Exception:
-            pass
+            log.debug("Invalid OCCUPANCY_AUTO_CLOSE value", exc_info=True)
     root.mainloop()

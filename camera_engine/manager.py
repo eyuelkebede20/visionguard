@@ -22,6 +22,9 @@ from camera_engine.pipeline import CameraPipeline
 from camera_engine.reader import CameraReader
 from database.db_manager import load_settings, validate_camera_configs
 from database.db_writer import DbWriter
+from inference.device import get_gpu_status
+from inference.engine import InferenceEngine
+from inference.face_recognizer import StagedFaceRecognizer
 
 log = logging.getLogger("visionguard.manager")
 
@@ -42,6 +45,9 @@ class MultiCameraManager:
 
         self.db_writer = None
         self.coordinator = None
+        self.shared_engine = None
+        self.shared_face_recognizer = None
+        self.vram_budget_warning = None
         self.readers = {}    # cam_id -> CameraReader
         self.pipelines = {}  # cam_id -> CameraPipeline
         self._camera_order = []
@@ -59,6 +65,51 @@ class MultiCameraManager:
                 self._index_to_id[str(cfg["source"])] = cfg["id"]
 
         atexit.register(self.shutdown)
+
+    def _check_vram_budget(self, enabled_camera_count, device_pref="auto"):
+        """Check GPU VRAM budget when multiple GPU cameras are enabled and warn on <= 4096 MB."""
+        self.vram_budget_warning = None
+        if enabled_camera_count <= 1 or str(device_pref or "auto").strip().lower() == "cpu":
+            return None
+        try:
+            gpu_status = get_gpu_status(self.project_root)
+        except Exception:
+            log.debug("GPU status probe failed during VRAM budget check", exc_info=True)
+            return None
+        vram_total = gpu_status.get("vram_total_mb")
+        if gpu_status.get("cuda_available") and vram_total is not None and float(vram_total) <= 4096.0:
+            msg = (
+                f"Low-VRAM GPU detected ({gpu_status.get('device_name', 'CUDA GPU')}: "
+                f"{float(vram_total):.0f} MB <= 4096 MB) with {enabled_camera_count} enabled cameras; "
+                "sharing a single YOLO/Face model instance to stay within VRAM budget."
+            )
+            self.vram_budget_warning = msg
+            log.warning(msg)
+            return msg
+        return None
+
+    def _ensure_shared_models(self, inf_cfg=None):
+        """Construct the shared InferenceEngine and StagedFaceRecognizer once."""
+        inf_cfg = inf_cfg or self.settings.get("inference", {})
+        if self.shared_engine is None:
+            yolo_cfg = self.settings.get("yolo", {})
+            occ_cfg = self.settings.get("occupancy", {})
+            candidate = os.path.join(self.project_root, "yolov8n.pt")
+            yolo_path = candidate if os.path.exists(candidate) else "yolov8n.pt"
+            self.shared_engine = InferenceEngine(
+                model_path=yolo_path,
+                device=inf_cfg.get("device", "auto"),
+                half=bool(inf_cfg.get("half_precision", True)),
+                imgsz=int(inf_cfg.get("imgsz", yolo_cfg.get("imgsz", occ_cfg.get("yolo_imgsz", 480)))),
+                conf=float(inf_cfg.get("conf", yolo_cfg.get("conf", occ_cfg.get("yolo_conf", 0.35)))),
+                iou=float(inf_cfg.get("iou", yolo_cfg.get("iou", occ_cfg.get("yolo_iou", 0.50)))),
+            )
+        if self.shared_face_recognizer is None:
+            try:
+                self.shared_face_recognizer = StagedFaceRecognizer(self.db, settings=self.settings)
+            except Exception as exc:
+                log.warning("Shared StagedFaceRecognizer initialization warning: %s", exc, exc_info=True)
+                self.shared_face_recognizer = None
 
     def start(self):
         """Acquire exclusive camera lock and start DbWriter, readers, and pipelines."""
@@ -103,10 +154,12 @@ class MultiCameraManager:
             device_pref = inf_cfg.get("device", "auto")
             half_pref = bool(inf_cfg.get("half_precision", True))
 
+            enabled_cfgs = [cfg for cfg in self.camera_configs if cfg.get("enabled", True)]
+            self._check_vram_budget(len(enabled_cfgs), device_pref=device_pref)
+            self._ensure_shared_models(inf_cfg)
+
             self._camera_order = []
-            for cfg in self.camera_configs:
-                if not cfg.get("enabled", True):
-                    continue
+            for cfg in enabled_cfgs:
                 cid = cfg["id"]
                 reader = CameraReader(cfg, db_writer=self.db_writer)
                 reader.start()
@@ -120,6 +173,8 @@ class MultiCameraManager:
                     target_fps=target_fps,
                     inference_device=device_pref,
                     half_precision=half_pref,
+                    shared_engine=self.shared_engine,
+                    shared_face_recognizer=self.shared_face_recognizer,
                 )
                 pipeline.start()
                 self.readers[cid] = reader
@@ -137,33 +192,36 @@ class MultiCameraManager:
     def shutdown(self):
         """Gracefully stop pipelines, readers, flush DB queue, and release camera lock."""
         with self._lifecycle_lock:
-            for p in self.pipelines.values():
+            for cid, p in self.pipelines.items():
                 try:
                     p.stop()
                 except Exception:
-                    pass
-            for r in self.readers.values():
+                    log.warning("Error stopping pipeline '%s'", cid, exc_info=True)
+            for cid, r in self.readers.items():
                 try:
                     r.stop()
                 except Exception:
-                    pass
+                    log.warning("Error stopping reader '%s'", cid, exc_info=True)
             self.pipelines.clear()
             self.readers.clear()
             self.active_video_info = None
+            self.shared_engine = None
+            self.shared_face_recognizer = None
+            self.vram_budget_warning = None
 
             if self.db_writer is not None:
                 try:
                     self.db_writer.flush(timeout=5.0)
                     self.db_writer.stop(timeout=5.0)
                 except Exception:
-                    pass
+                    log.warning("Error shutting down DbWriter", exc_info=True)
                 self.db_writer = None
 
             if self._file_lock is not None:
                 try:
                     self._file_lock.release()
                 except Exception:
-                    pass
+                    log.warning("Error releasing camera file lock", exc_info=True)
                 self._file_lock = None
             self._started = False
 
@@ -213,18 +271,19 @@ class MultiCameraManager:
         db_path = None if self.db.is_postgres else self.db.db_path
 
         with self._lifecycle_lock:
+            self._ensure_shared_models(inf_cfg)
             old_pipe = self.pipelines.pop(cam_id, None)
             if old_pipe is not None:
                 try:
                     old_pipe.stop()
                 except Exception:
-                    pass
+                    log.warning("Error stopping previous video pipeline '%s'", cam_id, exc_info=True)
             old_reader = self.readers.pop(cam_id, None)
             if old_reader is not None:
                 try:
                     old_reader.stop()
                 except Exception:
-                    pass
+                    log.warning("Error stopping previous video reader '%s'", cam_id, exc_info=True)
 
             reader = CameraReader(cfg, db_writer=self.db_writer)
             reader.start()
@@ -238,6 +297,8 @@ class MultiCameraManager:
                 target_fps=target_fps,
                 inference_device=device_pref,
                 half_precision=half_pref,
+                shared_engine=self.shared_engine,
+                shared_face_recognizer=self.shared_face_recognizer,
             )
             pipeline.start()
             self.readers[cam_id] = reader
@@ -272,14 +333,14 @@ class MultiCameraManager:
                 try:
                     old_pipe.stop()
                 except Exception:
-                    pass
+                    log.warning("Error stopping video pipeline '%s'", cam_id, exc_info=True)
             old_reader = self.readers.pop(cam_id, None)
             if old_reader is not None:
                 removed = True
                 try:
                     old_reader.stop()
                 except Exception:
-                    pass
+                    log.warning("Error stopping video reader '%s'", cam_id, exc_info=True)
             if cam_id in self._camera_order:
                 self._camera_order.remove(cam_id)
             self._index_to_id.pop(cam_id, None)
@@ -288,7 +349,7 @@ class MultiCameraManager:
             try:
                 os.remove(delete_path)
             except OSError:
-                pass
+                log.warning("Failed deleting temp video file %s", delete_path, exc_info=True)
         return removed
 
     def _resolve_camera_id(self, camera_ref=None):
@@ -366,30 +427,45 @@ class MultiCameraManager:
         return None
 
     def reload_face_model(self):
-        for pipeline in self.pipelines.values():
+        if self.shared_face_recognizer is not None:
+            try:
+                self.shared_face_recognizer.refresh_gallery()
+                for pipeline in self.pipelines.values():
+                    if pipeline.tracker.staged_recognizer is self.shared_face_recognizer:
+                        pipeline.tracker._sync_face_recognizer_attrs()
+                    else:
+                        pipeline.reload_face_model()
+                return
+            except Exception:
+                log.warning("Shared face recognizer refresh failed; reloading per pipeline", exc_info=True)
+
+        for cid, pipeline in self.pipelines.items():
             try:
                 pipeline.reload_face_model()
             except Exception:
-                pass
+                log.warning("Error reloading face model on pipeline '%s'", cid, exc_info=True)
 
     def set_flow_counting_enabled(self, enabled):
         flag = bool(enabled)
         self.settings.setdefault("tracking", {})["flow_counting_enabled"] = flag
         for cfg in self.camera_configs:
             cfg["flow_counting_enabled"] = flag
-        for pipeline in self.pipelines.values():
+        for cid, pipeline in self.pipelines.items():
             try:
                 pipeline.set_flow_counting_enabled(flag)
             except Exception:
-                pass
+                log.warning("Error setting flow counting on pipeline '%s'", cid, exc_info=True)
 
     def reset_counts(self):
         if self.coordinator is not None:
             self.coordinator.reset_counts()
             for pipeline in self.pipelines.values():
-                pipeline.tracker.tracks.clear()
-                pipeline.tracker.recent_events.clear()
-                pipeline.tracker._sync_from_coordinator()
+                if hasattr(pipeline.tracker, "clear_tracks_and_sync"):
+                    pipeline.tracker.clear_tracks_and_sync()
+                else:
+                    pipeline.tracker.tracks.clear()
+                    pipeline.tracker.recent_events.clear()
+                    pipeline.tracker._sync_from_coordinator()
             return True
         self.db.reset_today_counts()
         return True
@@ -401,7 +477,16 @@ class MultiCameraManager:
             if det:
                 det["camera_id"] = pipeline.camera_id
                 det["camera_name"] = pipeline.camera_name
-                latest = det
+                det.setdefault(
+                    "recognition_backend",
+                    pipeline.tracker.staged_recognizer.active_backend
+                    if pipeline.tracker.staged_recognizer
+                    else "disabled",
+                )
+                det.setdefault("person_type", "KNOWN" if det.get("employee_id") else "UNKNOWN")
+                det.setdefault("liveness_ok", True)
+                if latest is None or float(det.get("last_seen", 0.0)) >= float(latest.get("last_seen", 0.0)):
+                    latest = det
         return latest
 
     def _get_tracker(self):

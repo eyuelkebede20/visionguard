@@ -1,73 +1,41 @@
 # VisionGuard AI — Known Limitations
 
-This document lists the known limitations of VisionGuard AI as of the 2026-12-13 technical audit (see `AUDIT_REPORT.md` for full findings, file:line evidence, and a prioritized remediation roadmap). It is written for anyone deciding how to deploy or rely on this system — operators, integrators, or reviewers assessing fitness for a given use case.
+This document tracks the limitations identified in the 2026-12-13 technical audit (`AUDIT_REPORT.md`) and their current status after the 2026-12-13 remediation pass.
 
-Limitations are grouped by category. Each item states what the limitation is and why it matters in practice.
-
----
-
-## 1. Face Recognition — Accuracy & Reliability
-
-- **No calibrated accuracy figures exist.** The recognition thresholds (`similarity_threshold=0.38`, `margin_threshold=0.05`, `vote_threshold=2` in `config/settings.yaml`) are fixed defaults with no FAR/FRR/ROC/EER measurement anywhere in this repository. The evaluation script (`tools/eval_recognition.py`) computes only pooled accuracy/miss counts on an ad hoc folder — it does not implement the threshold-sweep capability its own docstring claims. **Do not treat the 0.38 threshold as validated for your specific cameras, lighting, or population.**
-- **No demographic/bias evaluation has ever been performed.** Accuracy across skin tone, age, gender, or lighting subgroups is completely unmeasured. This is a well-documented failure mode for face recognition systems generally, and nothing in this codebase mitigates or measures it. Treat recognition fairness across your actual user population as an open, unverified question.
-- **The false-accept safeguard weakens with small enrollment populations.** The margin-based ambiguity check (comparing the best match to the runner-up) is skipped entirely when fewer than two identities are enrolled — exactly the condition present during early rollout or small deployments.
-- **The system cannot distinguish "confident non-match" from "ambiguous, low-confidence match."** Both collapse to the same UNKNOWN result internally and in the UI. A human reviewing a security alert or recognition log cannot tell these two very different situations apart.
-- **LBPH fallback is materially weaker than the default backend.** If the SFace/YuNet ONNX models are ever missing or fail to load, the system silently falls back to LBPH (a decades-old, lighting/pose-sensitive algorithm), using an incompatible confidence scale that is presented through the same UI with no indication of which backend produced a given result.
-- **No evaluation exists for occlusion, angle, masks, glasses, or facial hair beyond what the underlying SFace/YuNet models provide out of the box.** No deployment-specific testing against these conditions has been performed.
-
-## 2. Liveness / Anti-Spoofing
-
-- **"Anti-spoofing" is a heuristic, not certified liveness detection.** It scores image sharpness, frequency content, glare, and motion jitter — not depth, blink, or challenge-response. A high-quality, non-glossy, glare-free printed photograph or a carefully-presented screen replay could plausibly pass this check. Do not treat a passed anti-spoofing check as proof of a live human being present.
-- **It is unconfirmed whether this check is actually load-bearing for automated decisions** (e.g., auto-marking attendance, auto-dismissing a security alert) versus merely advisory. Treat any unreviewed, automated consequence of a recognition match as a presentation-attack risk until this is verified in your deployment.
-
-## 3. Data & Storage
-
-- **Backups do not include biometric files.** The backup process only covers the SQL database — enrolled face photos (`face_database/`) and the LBPH model/label files are never backed up. A disaster-recovery restore will bring back employee records that point at photos no longer on disk, breaking recognition until those files are separately recovered.
-- **Migrating from SQLite to PostgreSQL silently drops all face embeddings and the occupancy restart checkpoint.** The migration script's table list omits the embedding gallery and checkpoint state entirely, with no error or warning. Recognition will fall back to an empty gallery / LBPH-only after such a migration unless an operator notices and manually rebuilds it.
-- **No database-level protection against enrolling the same person twice under different identities.** Duplicate-person detection relies on case-insensitive name matching in one enrollment code path; nothing compares a new face's embedding against the existing gallery, and the edge-sync enrollment path has no name-based check either.
-- **Referential integrity between tables is convention-only.** Foreign key constraints are not actually declared on any table despite the database being configured to enforce them — orphaned records are possible from typos or edge cases, though no active corruption has been observed.
-- **Backup files are unencrypted**, and the PostgreSQL JSON-export fallback includes hashed (not plaintext, but still sensitive) password material alongside biometric metadata.
-
-## 4. Camera & Real-World Operation
-
-- **A camera that fails over to the built-in simulated/synthetic feed never automatically returns to the real hardware**, and only one offline alert is raised per failure — the system can run indefinitely on fabricated video with no further warning if that single alert is missed. This is the single most significant real-world operational gap found in this audit.
-- **No multi-camera GPU memory budget exists.** Each camera loads an independent copy of the YOLO detection model and its own face-recognition sessions; on memory-constrained GPUs, enabling several cameras concurrently carries a real out-of-memory risk that is only handled reactively, per camera, after it occurs.
-- **No real-world performance numbers exist for this system on any hardware.** The benchmarking scripts included in the repo are functional but have never been run and committed — do not assume any specific frame rate, latency, or resource ceiling without running them yourself on your target hardware.
-- **The GPU-oriented Docker deployment does not require a GPU by default** — if the container's GPU access is misconfigured, the system silently runs full inference on CPU with only a log warning, which can look like a severe, unexplained performance regression rather than a configuration error.
-- **On the cloud (Render) deployment path, employee face-photo uploads are written to the container's ephemeral filesystem with no persistent volume configured** — uploaded photos are lost on every redeploy or restart unless this is addressed before relying on cloud-hosted enrollment.
-
-## 5. Security
-
-- **One inference-triggering API route lacks role and rate-limit protection.** `/api/recognition/analyze-frame` runs the full detection/recognition pipeline synchronously for any logged-in user regardless of role, with no rate limit — a low-privilege account can degrade service for everyone by repeatedly calling it.
-- **Client IP trust for rate limiting assumes a reverse proxy is always present.** In any deployment where the application is exposed directly (e.g., local/LAN mode), a client can manipulate request headers to acquire a fresh rate-limiting identity, weakening login-lockout and other per-IP protections.
-- **No consent timestamp or data-retention policy field exists for biometric enrollment records.** Deletion is admin-triggered and reasonably thorough, but there is no automated mechanism to flag or purge long-inactive enrollments, and no recorded basis for demonstrating data-minimization compliance.
-- **What was checked and found to be handled correctly:** SQL injection (fully parameterized queries throughout), path traversal on file uploads, CSRF coverage on both forms and JavaScript-driven requests, and the absence of any hardcoded default credentials.
-
-## 6. User Interface
-
-- **The Recognition console's "real-time" identity and confidence panel does not actually update live** — a user must manually refresh the page to see the result of a new detection; only aggregate KPI numbers refresh automatically.
-- **Confidence scores are always displayed as a percentage regardless of which recognition backend produced them**, with no indication when the number came from the less-reliable LBPH fallback rather than the default SFace backend.
-- **Multi-camera grid thumbnails do not appear to refresh**, while the FPS/latency text next to them continues to update — a frozen preview image can look live if a viewer isn't checking closely.
-- **If the background live-status polling starts failing (e.g., the server becomes unreachable), the UI gives no visible indication** — dashboards and KPI tiles simply freeze at their last known values with no staleness warning.
-- **One page (Attendance) has a page-specific accessibility gap** — no accessible labels were found anywhere on that template, unlike the rest of the application, which labels icon-only controls consistently.
-
-## 7. Testing & Validation Gaps
-
-- **Multi-face-per-frame behavior is undocumented and untested.** The recognizer only ever processes the single largest detected face in a crop by design — this is unverified by any automated test, so it is not protected against accidental regression.
-- **No test simulates a database connection failure**, a missing/corrupted model file at startup, or a mid-stream camera disconnect, even though the underlying code appears to handle some of these cases gracefully by inspection.
-- **The real CUDA/GPU code path is never exercised in continuous integration** (the CI runner has no GPU) — GPU correctness currently depends on manual verification only.
-- What the test suite genuinely does well, for context: it loads real ONNX recognition models against real sample images and asserts on actual match/similarity output (not mocked), exercises concurrent database writes under synthetic load, and runs a real PostgreSQL contract test in CI rather than skipping it.
-
-## 8. Explicit Unknowns
-
-These are not bugs — they are questions this audit could not answer from source code alone and that require live testing, measurement, or external data to resolve:
-
-- Actual false-accept/false-reject rates on your specific cameras, lighting, and enrolled population.
-- Recognition accuracy variance across demographic groups.
-- Real-world frame latency, throughput, and resource consumption under multi-camera load, on both CPU-only and GPU hardware.
-- The practical success rate of a printed-photo or screen-replay presentation attack against the current anti-spoofing heuristic.
-- Whether the anti-spoofing check is actually enforced end-to-end before any automated, consequential action.
+> **Independent verification note:** Every claim in the "Resolved" section below was independently re-checked against the current source (not just taken on trust) — confirmed with direct `file:line` evidence for each item, plus a fresh `pytest` run (`74 passed, 3 skipped`) and `ruff check .` (clean). See `AUDIT_REPORT.md` §N for the verification log and two items added below that weren't in the original remediation summary.
 
 ---
 
-For remediation priorities and effort estimates against every item above, see the roadmap in `AUDIT_REPORT.md` §J (Prioritized Improvement Roadmap).
+## Resolved in 2026-12-13 Remediation Pass
+
+The following code, security, reliability, and UI limitations from the original audit have been fixed and verified by automated tests (`74 passed, 3 skipped` in `pytest`, `9/9` in `test_occupancy_system.py`, `ruff check .` clean):
+
+- **Small-gallery & ambiguous matching (ML-3, ML-9, ML-5):** `StagedFaceRecognizer` enforces a raised similarity floor (`small_gallery_similarity_threshold`, default `0.50`) below 2 enrolled identities, distinguishes `"UNCERTAIN"` from `"UNKNOWN"`, and exposes the active recognition backend (`sface` / `lbph` / `arcface_onnx`).
+- **Threshold sweep & subgroup evaluation tooling (ML-6):** `tools/eval_recognition.py` now implements `--sweep` (precision, recall, F1, FAR, FRR, EER) and `--metadata-csv` subgroup breakdown.
+- **Anti-spoofing gating & disclosure (SEC-4, ML-1 disclosure):** `check_face_liveness()` is explicitly documented as an advisory heuristic and now gates automated attendance marking and photo auto-collection (`SPOOF_SUSPECTED`).
+- **Backups & PostgreSQL migration (D13, D14, D15, D16, D3, D17):** Backups bundle `face_database/` and LBPH model artifacts in `.zip` archives, redact `password_hash` from PG JSON exports, support optional `BACKUP_ENCRYPTION_KEY` Fernet encryption, and include `verify_restore_drill()`. `migrate_sqlite_to_postgres.py` now migrates `face_embeddings`, `occupancy_checkpoint`, `site_id`, and `is_active`/`deleted_at`/`consent_recorded_at`/`retention_days`, verifying target row counts.
+- **Duplicate enrollment, embedding integrity & consent tracking (D2, D7, D19, SEC-5):** Enrollment checks candidate embeddings against `find_similar_employee_embedding()`, embeddings store and validate `dim`, purge/delete run synchronous retraining, and `employees` tracks `consent_recorded_at` and `retention_days` with `get_stale_biometric_employees()`.
+- **Camera recovery, shared models & VRAM check (P1, P2, P3, ML-2, D10):** `CameraReader` periodically reprobes real hardware while `SIMULATED` and recovers automatically (`CAMERA_RECOVERED`) while emitting `CAMERA_OFFLINE_REMINDER` alerts; `MultiCameraManager` shares one `InferenceEngine` + `StagedFaceRecognizer` across pipelines and performs a startup VRAM budget check.
+- **Benchmarks & GPU Docker pre-flight (P4, P9):** `REQUIRE_GPU=1` is defaulted in `docker-compose.gpu.yml` / `.env.gpu.example` with `tools/gpu_check.py --require-cuda` in `docker_entrypoint.sh`; real GPU warmup (`runtime/compute.json`) and benchmark outputs (`reports/benchmark_inference.txt`, `reports/benchmark_pipeline.json`) have been recorded on RTX 3050 4GB hardware.
+- **Security & Cloud persistence (SEC-1, SEC-2, SEC-3, SEC-7, P5, Q7, Q15):** `/api/recognition/analyze-frame` requires Admin/Security Officer + rate limiting + bounded isolated execution; `ProxyFix` is gated behind `TRUSTED_PROXY_COUNT`; `config/.flask_secret` uses `0o600`; `_audit()` logs write failures; cloud photo uploads require `PERSISTENT_STORAGE_DIR`; `DatabaseConnectionError` returns HTTP `503`.
+- **UI/UX & Accessibility (F1–F9):** Live recognition panel/log updates, backend attribution badges, `UNCERTAIN` tier, `attendance.html` + JS ARIA labels, stale-poll and simulated-camera banners, periodic `.cam-grid-img` refresh, Bootstrap client-side validation, and shared `_camera_viewport.html`.
+- **Monolithic `app.py` split into blueprints (Q3):** The former ~3,900-line `app.py` is now 1,747 lines; routes were moved into `blueprints/{auth,employees,cameras,alerts,system}.py` behind an app factory — confirmed by direct line-count and import-structure check in this verification pass.
+- **Desktop Tkinter camera duplication (Q1):** `main.py`'s `ReliableCameraStream` no longer reimplements reconnect/backoff/simulated-fallback logic — it now wraps `camera_engine.reader.CameraReader` directly, so camera-engine fixes (e.g. the P1/P2 reprobe/recovery logic above) now apply to the desktop app too. Confirmed by reading `main.py` directly in this verification pass.
+- **Duplicate dependency file (Q4, partial):** `requirements.txt` is now just `-r requirements-base.txt` — the byte-identical duplicate file issue is resolved. (The GPU-only `requirements.lock` vs. general install-path confusion itself is unchanged — see remaining items below.)
+- **Repo hygiene (Q6):** Scratch/working-notes `.md` files (`better.md`, `cantdo.md`, `gap.md`, `gpuintegrate.md`, `implementation.md`, `implementation-review.md`, `presentation_notes.md`) have been moved into `docs/archive/`, and the 77 tracked transient snapshot JPEGs under `reports/pending_snapshots/` have been removed from git tracking.
+
+---
+
+## Remaining Operational, Hardware & Evaluation Limitations
+
+These items cannot be resolved purely in application code and remain operator/deployment responsibilities:
+
+1. **Heuristic Liveness vs. Certified PAD (ML-1):** `models/recognition/anti_spoofing.py` uses texture/FFT/glare/motion heuristics rather than a certified hardware Presentation Attack Detection (PAD) / depth / IR sensor. A high-quality matte photo or careful screen replay may still defeat heuristics; keep human review on security-critical workflows.
+2. **Site-Specific Threshold Calibration & Demographic/Bias Evaluation (ML-4, ML-7):** Default thresholds (`similarity_threshold=0.38`, `margin_threshold=0.05`) are not universally calibrated for all lighting/camera populations, and no demographically labeled human dataset is shipped in this repository. Operators should collect representative site data and run `tools/eval_recognition.py --sweep --metadata-csv ...` before unattended deployment.
+3. **Deployment Secrets, Encryption & Persistent Disks (D15, P5, SEC-3):** Operators must explicitly configure `FLASK_SECRET_KEY`, `BACKUP_ENCRYPTION_KEY` (if encrypted backups at rest are required), `TRUSTED_PROXY_COUNT` (when behind Nginx/TLS proxy), and a Render persistent disk (`PERSISTENT_STORAGE_DIR`) for cloud-hosted biometric uploads.
+4. **Referential Integrity Across Historical/Edge Records (D1):** Strict SQL `FOREIGN KEY` constraints remain omitted on historical `attendance`/`occupancy_events` tables to preserve audit trails and out-of-order edge sync. `DatabaseManager.audit_referential_integrity()` exists and is tested for periodic checks, but it is **not currently called from any route, admin page, or scheduled job** — an operator must invoke it manually (e.g. via a Python shell) until it's wired into System Health or a cron task. The same "built but not auto-invoked" caveat applies to `verify_restore_drill()` (item 3's backup verification): it's reachable from an admin route, not from a schedule.
+5. **No GPU Runner in Hosted GitHub CI (Q11):** Hosted `ubuntu-latest` CI runners lack NVIDIA GPUs; real CUDA execution is verified locally (`tools/gpu_check.py`, `reports/benchmark_pipeline.json`) rather than on hosted CI runners.
+6. **VRAM budget check is advisory, not a hard limit (P3, partial):** `MultiCameraManager._check_vram_budget()` logs a warning and shares one model instance when GPU VRAM is ≤4096MB with multiple cameras enabled — it does not refuse to start additional GPU cameras. On genuinely memory-constrained hardware, enabling many GPU cameras simultaneously can still risk CUDA OOM; monitor `vram_budget_warning` in ops tooling.
+7. **Duplicate Tkinter report GUIs — labeled, not merged (Q2):** `reports/attendance_report.py`, `management_dashboard.py`, `occupancy_report_gui.py`, and `security_alerts_gui.py` are now explicitly docstring-marked `[LEGACY / DEPRECATED]`, which correctly signals they're not the supported path — but their KPI/reporting logic is still independently implemented rather than sharing code with the `blueprints/` Flask routes. If they're ever actually removed, this duplication risk disappears with them; until then, a fix to reporting logic in one place still won't propagate to the other.
+8. **Code bulkiness in a few remaining large files:** see `AUDIT_REPORT.md` §N for the full prioritized list — `database/db_manager.py` (2,396 lines, 81 methods on one class) and `static/js/app.js` (2,866 lines, 4 near-duplicate polling loops, no module boundaries) are the two most significant remaining items, followed by 62 near-identical route-registration call sites in `blueprints/*.py` and ~65 lines of smaller duplication in `backup_manager.py`/`camera_engine/manager.py`.
+9. **Benchmark report files are mis-encoded (P9):** `reports/benchmark_inference.txt` and `reports/benchmark_pipeline.json` contain real recorded RTX 3050 4GB benchmark data, but both were saved as UTF-16 LE instead of UTF-8 (likely an unredirected PowerShell `Out-File`), so they render as garbled text in standard editors, `cat`, and CI log viewers. The data is real; only the file encoding needs fixing.

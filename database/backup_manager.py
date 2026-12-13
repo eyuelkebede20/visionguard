@@ -6,20 +6,31 @@ retention management, and verified database restoration.
 """
 
 import json
+import logging
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import zipfile
 from datetime import datetime, timedelta
 
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
-from database.db_manager import get_database_url, get_db_path
+from database.db_manager import (
+    ROOT_DB_PATH,
+    get_database_url,
+    get_db_path,
+    get_face_database_dir,
+    get_face_trainer_path,
+)
+
+log = logging.getLogger("visionguard.backup_manager")
 
 REQUIRED_TABLES = {
     "employees",
@@ -30,47 +41,190 @@ REQUIRED_TABLES = {
     "security_alerts",
 }
 
+BACKUP_EXTENSIONS = {".zip", ".db", ".sql", ".json", ".enc"}
+BIOMETRIC_MODEL_FILES = ("face_trainer.yml", "label_map.json")
+
+
+def _safe_zip_member_path(base_dir, member_name):
+    """Resolve a zip archive member safely inside base_dir, rejecting path traversal."""
+    normalized = str(member_name).replace("\\", "/").lstrip("/")
+    if not normalized or ".." in normalized.split("/"):
+        raise ValueError(f"Unsafe zip member path: {member_name}")
+    base_abs = os.path.abspath(base_dir)
+    target_abs = os.path.abspath(os.path.join(base_abs, *normalized.split("/")))
+    if target_abs != base_abs and not target_abs.startswith(base_abs + os.sep):
+        raise ValueError(f"Zip member escapes target directory: {member_name}")
+    return target_abs
+
 
 class BackupManager:
-    """Manages automated SQLite database backups, integrity checks, and restores."""
+    """Manages automated SQLite/PostgreSQL + biometric backups, integrity checks, and restores."""
 
-    def __init__(self, db_path=None, backup_dir=None, retention_days=30, max_backups=50, database_url=None):
+    def __init__(
+        self,
+        db_path=None,
+        backup_dir=None,
+        retention_days=30,
+        max_backups=50,
+        database_url=None,
+        face_db_dir=None,
+        models_dir=None,
+        encryption_key=None,
+    ):
         self.database_url = (database_url or get_database_url()) if db_path is None else ""
         self.is_postgres = bool(self.database_url and self.database_url.startswith("postgresql://"))
         self.db_path = os.path.abspath(db_path) if db_path else get_db_path()
         self.backup_dir = os.path.abspath(
             backup_dir or os.path.join(os.path.dirname(self.db_path), "backups")
         )
+        if db_path is None or self.db_path == os.path.abspath(ROOT_DB_PATH):
+            default_face_dir = get_face_database_dir()
+            default_models_dir = os.path.dirname(get_face_trainer_path())
+        else:
+            db_parent = os.path.dirname(self.db_path)
+            default_face_dir = os.path.join(db_parent, "face_database")
+            default_models_dir = os.path.join(db_parent, "models")
+
+        self.face_db_dir = os.path.abspath(face_db_dir) if face_db_dir else default_face_dir
+        self.models_dir = os.path.abspath(models_dir) if models_dir else default_models_dir
+        self._explicit_encryption_key = encryption_key
         self.retention_days = int(retention_days)
         self.max_backups = int(max_backups)
         os.makedirs(self.backup_dir, exist_ok=True)
+        self._restrict_dir_permissions(self.backup_dir)
         try:
-            os.makedirs(os.path.join(APP_DIR, "database", "backups"), exist_ok=True)
-        except OSError:
-            pass
+            default_bkp_dir = os.path.join(APP_DIR, "database", "backups")
+            os.makedirs(default_bkp_dir, exist_ok=True)
+            self._restrict_dir_permissions(default_bkp_dir)
+        except OSError as exc:
+            log.debug("Could not initialize default backup directory: %s", exc)
 
-    def verify_backup(self, backup_path):
-        """Verify backup file exists and passes SQLite or PostgreSQL integrity checks."""
-        if not backup_path or not os.path.exists(backup_path):
-            return False, "Backup file does not exist."
-        if os.path.getsize(backup_path) == 0:
-            return False, "Backup file is empty (0 bytes)."
+    @staticmethod
+    def _restrict_dir_permissions(path):
+        """Best-effort restriction of backup directory ACLs to owner-only (0o700)."""
+        try:
+            os.chmod(path, 0o700)
+        except OSError as exc:
+            log.debug("Could not chmod 0o700 on %s: %s", path, exc)
 
-        ext = os.path.splitext(backup_path)[1].lower()
-        if ext == ".sql":
-            return True, "ok (pg_dump sql)"
-        if ext == ".json":
+    @staticmethod
+    def _restrict_file_permissions(path):
+        """Best-effort restriction of backup file permissions to owner-only (0o600)."""
+        try:
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            log.debug("Could not chmod 0o600 on %s: %s", path, exc)
+
+    def _effective_encryption_key(self):
+        if self._explicit_encryption_key is not None:
+            return str(self._explicit_encryption_key).strip()
+        return (os.environ.get("BACKUP_ENCRYPTION_KEY") or "").strip()
+
+    def _get_fernet(self):
+        """Return a Fernet instance when BACKUP_ENCRYPTION_KEY is configured, else None."""
+        key = self._effective_encryption_key()
+        if not key:
+            return None
+        try:
+            from cryptography.fernet import Fernet
+        except ImportError as exc:
+            raise RuntimeError(
+                "BACKUP_ENCRYPTION_KEY is set, but the 'cryptography' package is not installed. "
+                "Install 'cryptography' or unset BACKUP_ENCRYPTION_KEY."
+            ) from exc
+        key_bytes = key.encode("utf-8") if isinstance(key, str) else bytes(key)
+        return Fernet(key_bytes)
+
+    def _encrypt_file_if_configured(self, plain_path):
+        """Encrypt plain_path in-place to .enc when an encryption key is active."""
+        fernet = self._get_fernet()
+        if fernet is None:
+            self._restrict_file_permissions(plain_path)
+            return plain_path, False
+
+        enc_path = plain_path + ".enc"
+        with open(plain_path, "rb") as src:
+            token = fernet.encrypt(src.read())
+        with open(enc_path, "wb") as dst:
+            dst.write(token)
+        self._restrict_file_permissions(enc_path)
+        self._remove_quietly(plain_path)
+        return enc_path, True
+
+    def _decrypt_to_temp(self, enc_path, tmp_dir):
+        """Decrypt a .enc backup file into tmp_dir and return the decrypted file path."""
+        fernet = self._get_fernet()
+        if fernet is None:
+            raise RuntimeError(
+                "Backup is encrypted (.enc), but BACKUP_ENCRYPTION_KEY is not configured."
+            )
+        with open(enc_path, "rb") as src:
+            plain_bytes = fernet.decrypt(src.read())
+        inner_name = os.path.basename(enc_path)[:-4] or "backup_payload.zip"
+        out_path = os.path.join(tmp_dir, inner_name)
+        with open(out_path, "wb") as dst:
+            dst.write(plain_bytes)
+        self._restrict_file_permissions(out_path)
+        return out_path
+
+    def _create_zip_bundle(self, db_payload_path, db_arcname, zip_path, backend):
+        """Package the DB snapshot plus face_database/ and LBPH model files into a zip bundle."""
+        biometric_files = []
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(db_payload_path, arcname=db_arcname)
+
+            if self.face_db_dir and os.path.isdir(self.face_db_dir):
+                for root, dirs, files in os.walk(self.face_db_dir):
+                    dirs.sort()
+                    for fname in sorted(files):
+                        full_path = os.path.join(root, fname)
+                        rel_path = os.path.relpath(full_path, self.face_db_dir).replace(os.sep, "/")
+                        arcname = f"face_database/{rel_path}"
+                        zf.write(full_path, arcname=arcname)
+                        biometric_files.append(arcname)
+
+            if self.models_dir and os.path.isdir(self.models_dir):
+                for model_file in BIOMETRIC_MODEL_FILES:
+                    full_model = os.path.join(self.models_dir, model_file)
+                    if os.path.isfile(full_model):
+                        arcname = f"models/{model_file}"
+                        zf.write(full_model, arcname=arcname)
+                        biometric_files.append(arcname)
+
+            manifest = {
+                "format_version": 1,
+                "backend": backend,
+                "db_member": db_arcname,
+                "biometric_files_count": len(biometric_files),
+                "biometric_files": biometric_files,
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            zf.writestr("manifest.json", json.dumps(manifest, indent=2))
+        self._restrict_file_permissions(zip_path)
+        return biometric_files
+
+    @staticmethod
+    def _find_db_member_in_zip(zf):
+        """Locate the database payload member inside a backup zip archive."""
+        names = zf.namelist()
+        if "manifest.json" in names:
             try:
-                with open(backup_path, "r", encoding="utf-8") as f:
-                    payload = json.load(f)
-                missing = REQUIRED_TABLES - set(payload.keys())
-                return (not missing, "ok (json)" if not missing else f"Missing tables: {sorted(missing)}")
-            except Exception as e:
-                return False, str(e)
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                candidate = manifest.get("db_member")
+                if candidate and candidate in names:
+                    return candidate
+            except Exception as exc:
+                log.debug("Failed to read manifest.json in zip backup: %s", exc)
+        for ext in (".db", ".json", ".sql"):
+            for name in names:
+                if "/" not in name.strip("/") and name.lower().endswith(ext):
+                    return name
+        return None
 
+    def _verify_sqlite_file(self, db_file_path):
         conn = None
         try:
-            conn = sqlite3.connect(backup_path, timeout=10.0)
+            conn = sqlite3.connect(db_file_path, timeout=10.0)
             integrity = conn.execute("PRAGMA integrity_check;").fetchone()[0]
             if str(integrity).lower() != "ok":
                 return False, f"Integrity check failed: {integrity}"
@@ -90,8 +244,56 @@ class BackupManager:
             if conn is not None:
                 conn.close()
 
+    def verify_backup(self, backup_path):
+        """Verify backup file exists and passes SQLite, JSON, SQL, zip, or encrypted checks."""
+        if not backup_path or not os.path.exists(backup_path):
+            return False, "Backup file does not exist."
+        if os.path.getsize(backup_path) == 0:
+            return False, "Backup file is empty (0 bytes)."
+
+        ext = os.path.splitext(backup_path)[1].lower()
+        if ext == ".enc":
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    decrypted_path = self._decrypt_to_temp(backup_path, tmp_dir)
+                    ok, detail = self.verify_backup(decrypted_path)
+                    return ok, f"{detail} (encrypted)" if ok else detail
+            except Exception as exc:
+                return False, str(exc)
+
+        if ext == ".zip":
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    with zipfile.ZipFile(backup_path, "r") as zf:
+                        for info in zf.infolist():
+                            _safe_zip_member_path(tmp_dir, info.filename)
+                        db_member = self._find_db_member_in_zip(zf)
+                        if not db_member:
+                            return False, "Zip backup contains no database payload."
+                        extracted_db = _safe_zip_member_path(tmp_dir, db_member)
+                        os.makedirs(os.path.dirname(extracted_db), exist_ok=True)
+                        with zf.open(db_member, "r") as src, open(extracted_db, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                    ok, detail = self.verify_backup(extracted_db)
+                    return ok, f"{detail} (zip)" if ok else detail
+            except Exception as exc:
+                return False, str(exc)
+
+        if ext == ".sql":
+            return True, "ok (pg_dump sql)"
+        if ext == ".json":
+            try:
+                with open(backup_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                missing = REQUIRED_TABLES - set(payload.keys())
+                return (not missing, "ok (json)" if not missing else f"Missing tables: {sorted(missing)}")
+            except Exception as e:
+                return False, str(e)
+
+        return self._verify_sqlite_file(backup_path)
+
     def backup_database(self, tag="auto"):
-        """Create an atomic online backup (PostgreSQL pg_dump/JSON or SQLite backup API)."""
+        """Create an atomic online backup bundle (.zip or .zip.enc) with DB + biometric files."""
         if self.is_postgres:
             return self._backup_postgres(tag=tag)
 
@@ -103,101 +305,196 @@ class BackupManager:
             }
 
         ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        filename = f"system_backup_{tag}_{ts}.db"
-        backup_path = os.path.join(self.backup_dir, filename)
+        zip_path = os.path.join(self.backup_dir, f"system_backup_{tag}_{ts}.zip")
+        final_path = zip_path
 
-        src_conn = None
-        dst_conn = None
         try:
-            src_conn = sqlite3.connect(self.db_path, timeout=30.0)
-            dst_conn = sqlite3.connect(backup_path, timeout=30.0)
-            with dst_conn:
-                src_conn.backup(dst_conn)
-        except Exception as e:
-            return {"status": "FAILED", "backup_path": backup_path, "error": str(e)}
-        finally:
-            if dst_conn is not None:
-                dst_conn.close()
-            if src_conn is not None:
-                src_conn.close()
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                staged_db = os.path.join(tmp_dir, "system.db")
+                src_conn = None
+                dst_conn = None
+                try:
+                    src_conn = sqlite3.connect(self.db_path, timeout=30.0)
+                    dst_conn = sqlite3.connect(staged_db, timeout=30.0)
+                    with dst_conn:
+                        src_conn.backup(dst_conn)
+                finally:
+                    if dst_conn is not None:
+                        dst_conn.close()
+                    if src_conn is not None:
+                        src_conn.close()
 
-        ok, detail = self.verify_backup(backup_path)
+                bio_files = self._create_zip_bundle(staged_db, "system.db", zip_path, backend="sqlite")
+                final_path, encrypted = self._encrypt_file_if_configured(zip_path)
+        except Exception as exc:
+            self._remove_quietly(zip_path)
+            if final_path != zip_path:
+                self._remove_quietly(final_path)
+            return {"status": "FAILED", "backup_path": None, "error": str(exc)}
+
+        ok, detail = self.verify_backup(final_path)
         if not ok:
-            return {"status": "FAILED", "backup_path": backup_path, "error": detail}
+            return {"status": "FAILED", "backup_path": final_path, "error": detail}
 
         self._cleanup_old_backups()
         return {
             "status": "SUCCESS",
-            "backup_path": backup_path,
-            "size_bytes": os.path.getsize(backup_path),
+            "backup_path": final_path,
+            "size_bytes": os.path.getsize(final_path),
             "integrity": detail,
+            "encrypted": encrypted,
+            "biometric_files_count": len(bio_files),
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
 
-    def _backup_postgres(self, tag="auto"):
-        """Create a PostgreSQL backup using pg_dump or logical JSON export fallback."""
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        pg_dump_exe = shutil.which("pg_dump")
-        if pg_dump_exe:
-            backup_path = os.path.join(self.backup_dir, f"system_backup_{tag}_{ts}.sql")
-            try:
-                subprocess.run(
-                    [pg_dump_exe, "--no-owner", "--no-privileges", "-f", backup_path, self.database_url],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                ok, detail = self.verify_backup(backup_path)
-                if ok:
-                    self._cleanup_old_backups()
-                    return {
-                        "status": "SUCCESS",
-                        "backup_path": backup_path,
-                        "size_bytes": os.path.getsize(backup_path),
-                        "integrity": detail,
-                        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    }
-            except Exception as exc:
-                return {"status": "FAILED", "backup_path": backup_path, "error": str(exc)}
+    def _export_postgres_json(self, json_path):
+        """Export PostgreSQL tables to JSON, stripping sensitive password hashes."""
+        import psycopg2
+        from psycopg2.extras import RealDictCursor
 
-        # Logical JSON backup fallback if pg_dump binary is unavailable
-        backup_path = os.path.join(self.backup_dir, f"system_backup_{tag}_{ts}.json")
+        conn = psycopg2.connect(self.database_url, connect_timeout=15)
+        export_data = {}
         try:
-            import psycopg2
-            from psycopg2.extras import RealDictCursor
-
-            conn = psycopg2.connect(self.database_url, connect_timeout=15)
-            export_data = {}
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                for tbl in sorted(REQUIRED_TABLES | {"audit_logs", "app_users"}):
+                tables = sorted(
+                    REQUIRED_TABLES | {"audit_logs", "app_users", "face_embeddings", "occupancy_checkpoint"}
+                )
+                for tbl in tables:
                     try:
                         cur.execute(f"SELECT * FROM {tbl}")
-                        export_data[tbl] = [dict(r) for r in cur.fetchall()]
-                    except Exception:
+                        rows = []
+                        for r in cur.fetchall():
+                            row_dict = dict(r)
+                            if tbl == "app_users":
+                                row_dict.pop("password_hash", None)
+                            rows.append(row_dict)
+                        export_data[tbl] = rows
+                    except Exception as exc:
+                        log.warning("Postgres JSON fallback failed for table %s: %s", tbl, exc)
                         conn.rollback()
                         export_data[tbl] = []
+        finally:
             conn.close()
-            with open(backup_path, "w", encoding="utf-8") as f:
-                json.dump(export_data, f, default=str, indent=2)
-            ok, detail = self.verify_backup(backup_path)
-            self._cleanup_old_backups()
-            return {
-                "status": "SUCCESS" if ok else "FAILED",
-                "backup_path": backup_path,
-                "size_bytes": os.path.getsize(backup_path),
-                "integrity": detail,
-                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            }
-        except Exception as exc:
-            return {"status": "FAILED", "backup_path": backup_path, "error": str(exc)}
 
-    def restore_database(self, backup_path, target_db_path=None):
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump(export_data, f, default=str, indent=2)
+
+    def _backup_postgres(self, tag="auto"):
+        """Create a PostgreSQL backup bundle (.zip/.zip.enc) using pg_dump or sanitized JSON fallback."""
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        zip_path = os.path.join(self.backup_dir, f"system_backup_{tag}_{ts}.zip")
+        final_path = zip_path
+        pg_dump_exe = shutil.which("pg_dump")
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                payload_path = None
+                payload_arcname = None
+                if pg_dump_exe:
+                    sql_path = os.path.join(tmp_dir, "database.sql")
+                    try:
+                        subprocess.run(
+                            [pg_dump_exe, "--no-owner", "--no-privileges", "-f", sql_path, self.database_url],
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                        )
+                        if os.path.isfile(sql_path) and os.path.getsize(sql_path) > 0:
+                            payload_path = sql_path
+                            payload_arcname = "database.sql"
+                    except Exception as exc:
+                        log.warning("pg_dump failed; falling back to JSON export: %s", exc)
+
+                if payload_path is None:
+                    json_path = os.path.join(tmp_dir, "database.json")
+                    self._export_postgres_json(json_path)
+                    payload_path = json_path
+                    payload_arcname = "database.json"
+
+                bio_files = self._create_zip_bundle(
+                    payload_path,
+                    payload_arcname,
+                    zip_path,
+                    backend="postgres",
+                )
+                final_path, encrypted = self._encrypt_file_if_configured(zip_path)
+        except Exception as exc:
+            self._remove_quietly(zip_path)
+            if final_path != zip_path:
+                self._remove_quietly(final_path)
+            return {"status": "FAILED", "backup_path": None, "error": str(exc)}
+
+        ok, detail = self.verify_backup(final_path)
+        if not ok:
+            return {"status": "FAILED", "backup_path": final_path, "error": detail}
+
+        self._cleanup_old_backups()
+        return {
+            "status": "SUCCESS",
+            "backup_path": final_path,
+            "size_bytes": os.path.getsize(final_path),
+            "integrity": detail,
+            "encrypted": encrypted,
+            "biometric_files_count": len(bio_files),
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+    def _restore_biometrics_from_zip(self, zf, tmp_dir):
+        """Restore face_database/ and models/ artifacts from an open ZipFile safely."""
+        names = zf.namelist()
+        face_members = [n for n in names if n.startswith("face_database/") and not n.endswith("/")]
+        model_members = [
+            n
+            for n in names
+            if n in {f"models/{fn}" for fn in BIOMETRIC_MODEL_FILES} and not n.endswith("/")
+        ]
+        restored_count = 0
+
+        if face_members and self.face_db_dir:
+            staged_face_dir = os.path.join(tmp_dir, "staged_face_database")
+            os.makedirs(staged_face_dir, exist_ok=True)
+            for member in face_members:
+                rel = member[len("face_database/") :]
+                dest = _safe_zip_member_path(staged_face_dir, rel)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with zf.open(member, "r") as src, open(dest, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                restored_count += 1
+
+            os.makedirs(os.path.dirname(self.face_db_dir), exist_ok=True)
+            old_backup_dir = None
+            if os.path.exists(self.face_db_dir):
+                old_backup_dir = f"{self.face_db_dir}.old_{os.getpid()}_{int(time.time() * 1000)}"
+                shutil.move(self.face_db_dir, old_backup_dir)
+            try:
+                shutil.move(staged_face_dir, self.face_db_dir)
+            except Exception:
+                if old_backup_dir and os.path.exists(old_backup_dir) and not os.path.exists(self.face_db_dir):
+                    shutil.move(old_backup_dir, self.face_db_dir)
+                raise
+            if old_backup_dir and os.path.exists(old_backup_dir):
+                shutil.rmtree(old_backup_dir, ignore_errors=True)
+
+        if model_members and self.models_dir:
+            os.makedirs(self.models_dir, exist_ok=True)
+            for member in model_members:
+                fname = member[len("models/") :]
+                dest = _safe_zip_member_path(self.models_dir, fname)
+                tmp_model = f"{dest}.restore_{os.getpid()}.tmp"
+                with zf.open(member, "r") as src, open(tmp_model, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                os.replace(tmp_model, dest)
+                restored_count += 1
+
+        return restored_count
+
+    def restore_database(self, backup_path, target_db_path=None, restore_biometrics=None):
         """
         Verify backup_path, create a safety snapshot of target if present, restore into a
-        temporary file, verify it, then atomically replace the live database.
+        temporary file, verify it, then atomically replace the live database (and biometric
+        files when restoring a live .zip bundle).
 
-        The live database is never partially overwritten: if verification or the replace
-        fails, it is left untouched.
+        Supports .zip bundles, .enc encrypted bundles, and legacy standalone .db backups.
         """
         if self.is_postgres:
             return {
@@ -211,6 +508,7 @@ class BackupManager:
 
         target = os.path.abspath(target_db_path) if target_db_path else self.db_path
         os.makedirs(os.path.dirname(target), exist_ok=True)
+        should_restore_bio = (target == self.db_path) if restore_biometrics is None else bool(restore_biometrics)
 
         safety_backup = None
         if os.path.exists(target) and target == self.db_path:
@@ -219,64 +517,229 @@ class BackupManager:
                 safety_backup = safety_res.get("backup_path")
 
         temp_target = f"{target}.restore_{os.getpid()}_{int(time.time() * 1000)}.tmp"
-        src_conn = None
-        dst_conn = None
+        bio_restored = 0
+
         try:
-            src_conn = sqlite3.connect(backup_path, timeout=30.0)
-            dst_conn = sqlite3.connect(temp_target, timeout=30.0)
-            with dst_conn:
-                src_conn.backup(dst_conn)
-        except Exception as e:
-            return {"status": "FAILED", "restored_path": target, "error": str(e)}
-        finally:
-            if dst_conn is not None:
-                dst_conn.close()
-            if src_conn is not None:
-                src_conn.close()
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                working_path = backup_path
+                if os.path.splitext(working_path)[1].lower() == ".enc":
+                    working_path = self._decrypt_to_temp(working_path, tmp_dir)
 
-        temp_ok, temp_detail = self.verify_backup(temp_target)
-        if not temp_ok:
-            self._remove_quietly(temp_target)
-            return {
-                "status": "FAILED",
-                "restored_path": target,
-                "safety_backup": safety_backup,
-                "error": f"Restored copy failed integrity check: {temp_detail}",
-            }
+                zip_archive_path = None
+                if os.path.splitext(working_path)[1].lower() == ".zip":
+                    zip_archive_path = working_path
+                    with zipfile.ZipFile(zip_archive_path, "r") as zf:
+                        db_member = self._find_db_member_in_zip(zf)
+                        if not db_member or not db_member.lower().endswith(".db"):
+                            return {
+                                "status": "FAILED",
+                                "restored_path": target,
+                                "safety_backup": safety_backup,
+                                "error": "Zip backup does not contain a SQLite .db payload.",
+                            }
+                        source_db_path = _safe_zip_member_path(tmp_dir, db_member)
+                        os.makedirs(os.path.dirname(source_db_path), exist_ok=True)
+                        with zf.open(db_member, "r") as src, open(source_db_path, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                else:
+                    source_db_path = working_path
 
-        # Drop stale WAL/SHM sidecars; replacing only the main file would otherwise leave
-        # the old journal to be replayed over the restored database.
-        for suffix in ("-wal", "-shm"):
-            self._remove_quietly(target + suffix)
+                src_conn = None
+                dst_conn = None
+                try:
+                    src_conn = sqlite3.connect(source_db_path, timeout=30.0)
+                    dst_conn = sqlite3.connect(temp_target, timeout=30.0)
+                    with dst_conn:
+                        src_conn.backup(dst_conn)
+                except Exception as e:
+                    return {"status": "FAILED", "restored_path": target, "error": str(e)}
+                finally:
+                    if dst_conn is not None:
+                        dst_conn.close()
+                    if src_conn is not None:
+                        src_conn.close()
 
-        last_error = None
-        for attempt in range(6):
-            try:
-                os.replace(temp_target, target)
+                temp_ok, temp_detail = self._verify_sqlite_file(temp_target)
+                if not temp_ok:
+                    self._remove_quietly(temp_target)
+                    return {
+                        "status": "FAILED",
+                        "restored_path": target,
+                        "safety_backup": safety_backup,
+                        "error": f"Restored copy failed integrity check: {temp_detail}",
+                    }
+
+                # Drop stale WAL/SHM sidecars; replacing only the main file would otherwise leave
+                # the old journal to be replayed over the restored database.
+                for suffix in ("-wal", "-shm"):
+                    self._remove_quietly(target + suffix)
+
                 last_error = None
-                break
-            except OSError as exc:  # Windows: a handle may still be open; retry briefly.
-                last_error = exc
-                time.sleep(0.25 * (attempt + 1))
-        if last_error is not None:
+                for attempt in range(6):
+                    try:
+                        os.replace(temp_target, target)
+                        last_error = None
+                        break
+                    except OSError as exc:  # Windows: a handle may still be open; retry briefly.
+                        last_error = exc
+                        time.sleep(0.25 * (attempt + 1))
+                if last_error is not None:
+                    self._remove_quietly(temp_target)
+                    return {
+                        "status": "FAILED",
+                        "restored_path": target,
+                        "safety_backup": safety_backup,
+                        "error": f"Could not replace live database: {last_error}",
+                    }
+
+                for suffix in ("-wal", "-shm"):
+                    self._remove_quietly(target + suffix)
+
+                if should_restore_bio and zip_archive_path is not None:
+                    with zipfile.ZipFile(zip_archive_path, "r") as zf:
+                        bio_restored = self._restore_biometrics_from_zip(zf, tmp_dir)
+        except Exception as exc:
             self._remove_quietly(temp_target)
             return {
                 "status": "FAILED",
                 "restored_path": target,
                 "safety_backup": safety_backup,
-                "error": f"Could not replace live database: {last_error}",
+                "error": str(exc),
             }
 
-        for suffix in ("-wal", "-shm"):
-            self._remove_quietly(target + suffix)
-
-        restored_ok, restored_detail = self.verify_backup(target)
+        restored_ok, restored_detail = self._verify_sqlite_file(target)
         return {
             "status": "SUCCESS" if restored_ok else "FAILED",
             "restored_path": target,
             "safety_backup": safety_backup,
             "integrity": restored_detail,
+            "biometrics_restored": bio_restored,
         }
+
+    def verify_restore_drill(self, backup_path=None):
+        """
+        Execute an automated non-destructive restore drill into a temporary scratch DB,
+        verify integrity and required tables, collect table row counts, and clean up.
+        """
+        t0 = time.perf_counter()
+        target_backup = backup_path
+        if target_backup is None:
+            backups = self.list_backups()
+            if not backups:
+                return {
+                    "status": "FAILED",
+                    "backup_path": None,
+                    "error": "No backups available for restore drill.",
+                    "integrity": None,
+                    "tables_verified": [],
+                    "missing_required_tables": sorted(REQUIRED_TABLES),
+                    "table_counts": {},
+                    "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
+                }
+            target_backup = backups[0]
+
+        ok, detail = self.verify_backup(target_backup)
+        if not ok:
+            return {
+                "status": "FAILED",
+                "backup_path": target_backup,
+                "error": detail,
+                "integrity": detail,
+                "tables_verified": [],
+                "missing_required_tables": sorted(REQUIRED_TABLES),
+                "table_counts": {},
+                "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
+            }
+
+        if self.is_postgres:
+            return {
+                "status": "SUCCESS",
+                "backup_path": target_backup,
+                "integrity": detail,
+                "tables_verified": sorted(REQUIRED_TABLES),
+                "missing_required_tables": [],
+                "table_counts": {},
+                "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                scratch_db = os.path.join(tmp_dir, "drill_scratch.db")
+                res = self.restore_database(
+                    target_backup,
+                    target_db_path=scratch_db,
+                    restore_biometrics=False,
+                )
+                if res.get("status") != "SUCCESS":
+                    return {
+                        "status": "FAILED",
+                        "backup_path": target_backup,
+                        "error": res.get("error", "Scratch restore failed"),
+                        "integrity": res.get("integrity"),
+                        "tables_verified": [],
+                        "missing_required_tables": sorted(REQUIRED_TABLES),
+                        "table_counts": {},
+                        "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
+                    }
+
+                conn = sqlite3.connect(scratch_db, timeout=10.0)
+                try:
+                    integrity = conn.execute("PRAGMA integrity_check;").fetchone()[0]
+                    tables = {
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        ).fetchall()
+                    }
+                    missing = sorted(REQUIRED_TABLES - tables)
+                    table_counts = {}
+                    for tbl in sorted(tables):
+                        if tbl.startswith("sqlite_"):
+                            continue
+                        table_counts[tbl] = int(
+                            conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
+                        )
+                finally:
+                    conn.close()
+
+                bio_count = 0
+                bio_check_path = target_backup
+                if os.path.splitext(bio_check_path)[1].lower() == ".enc":
+                    bio_check_path = self._decrypt_to_temp(bio_check_path, tmp_dir)
+                if os.path.splitext(bio_check_path)[1].lower() == ".zip":
+                    with zipfile.ZipFile(bio_check_path, "r") as zf:
+                        bio_count = sum(
+                            1
+                            for n in zf.namelist()
+                            if (n.startswith("face_database/") or n.startswith("models/"))
+                            and not n.endswith("/")
+                        )
+
+                status = "SUCCESS" if str(integrity).lower() == "ok" and not missing else "FAILED"
+                return {
+                    "status": status,
+                    "backup_path": target_backup,
+                    "integrity": str(integrity),
+                    "tables_verified": sorted(tables),
+                    "missing_required_tables": missing,
+                    "table_counts": table_counts,
+                    "biometric_files_count": bio_count,
+                    "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+        except Exception as exc:
+            log.warning("Restore drill failed for %s: %s", target_backup, exc, exc_info=True)
+            return {
+                "status": "FAILED",
+                "backup_path": target_backup,
+                "error": str(exc),
+                "integrity": None,
+                "tables_verified": [],
+                "missing_required_tables": sorted(REQUIRED_TABLES),
+                "table_counts": {},
+                "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
+            }
 
     @staticmethod
     def _remove_quietly(path):
@@ -284,8 +747,8 @@ class BackupManager:
             os.remove(path)
         except FileNotFoundError:
             pass
-        except OSError:
-            pass
+        except OSError as exc:
+            log.debug("Could not remove temporary file %s: %s", path, exc)
 
     def list_backups(self):
         """Return sorted backup file paths (newest first)."""
@@ -294,7 +757,7 @@ class BackupManager:
         files = [
             os.path.join(self.backup_dir, fn)
             for fn in os.listdir(self.backup_dir)
-            if os.path.splitext(fn)[1].lower() in {".db", ".sql", ".json"}
+            if os.path.splitext(fn)[1].lower() in BACKUP_EXTENSIONS
         ]
         files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
         return files
@@ -324,8 +787,8 @@ class BackupManager:
                 mtime = datetime.fromtimestamp(os.path.getmtime(bp))
                 if idx >= self.max_backups or mtime < cutoff:
                     os.remove(bp)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning("Failed to remove expired backup %s: %s", bp, exc, exc_info=True)
 
 
 class BackupScheduler:
@@ -405,7 +868,8 @@ class BackupScheduler:
                         ),
                     }
                 )
-            except OSError:
+            except OSError as exc:
+                log.debug("Failed to stat backup %s: %s", path, exc)
                 continue
         return {
             "running": running,

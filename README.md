@@ -22,9 +22,9 @@ Real-time multi-camera person detection and tracking, low-light / staged facial 
 - **Storage & Automated Backups (`database/`)**:
   - Dual-backend `DatabaseManager` (`database/db_manager.py`): **SQLite** (WAL mode, `database/system.db`) for local deployments or **PostgreSQL** (`DATABASE_URL`).
   - Serialized `DbWriter` (`database/db_writer.py`), `BackupScheduler` (`database/backup_manager.py`), CLI backup/restore (`backup_restore.ps1`), and SQLite-to-PostgreSQL migration (`database/migrate_sqlite_to_postgres.py`).
-- **Web Console (`app.py`, `wsgi.py`)**:
-  - **Flask** + **Waitress WSGI** (24 threads default) + **Bootstrap 5** UI.
-  - First-run `/setup` admin provisioning, RBAC (`Administrator`, `Security Officer`, `Viewer`), CSRF protection (`Flask-WTF`), login rate limiting (`Flask-Limiter`), and security headers.
+- **Web Console (`app.py`, `blueprints/`, `wsgi.py`)**:
+  - **Flask** + **Waitress WSGI** (24 threads default) + **Bootstrap 5** UI, modularized across `blueprints/{auth,employees,cameras,alerts,system}.py`.
+  - First-run `/setup` admin provisioning, RBAC (`Administrator`, `Security Officer`, `Viewer`), CSRF protection (`Flask-WTF`), login rate limiting (`Flask-Limiter` with `TRUSTED_PROXY_COUNT`), and security headers.
   - Live MJPEG stream (`/video_feed`), per-camera snapshots (`/api/cameras/<camera_id>/snapshot.jpg`), live telemetry (`/api/live-status`, `/api/live-telemetry`, `/api/health/gpu`), **Auto Face Capture & Enrollment**, video face extraction, security alert snapshot clustering (`utils/snapshot_clusters.py`), Excel attendance export (`/attendance/export/excel`), and edge-to-cloud sync endpoints (`/api/edge/sync`, `/api/edge/snapshot`).
 - **Desktop & Edge Entry Points**:
   - **Desktop Tkinter Console**: `main.py` / `run_production.ps1`.
@@ -195,11 +195,13 @@ Key sections in [config/settings.yaml](config/settings.yaml):
   - `GET /health` — application & database health check.
   - `GET /api/health/gpu` — compute device, CUDA/VRAM telemetry, and `runtime/compute.json` status.
 - **Database Backup & Restore (`backup_restore.ps1`)**:
+  Backups bundle the SQL database together with `face_database/` and LBPH artifacts into `.zip` archives (with optional `BACKUP_ENCRYPTION_KEY` Fernet encryption at rest):
   ```powershell
   .\backup_restore.ps1 -Action Backup
   .\backup_restore.ps1 -Action List
-  .\backup_restore.ps1 -Action Verify -BackupFile .\database\backups\<backup_file>.db
-  .\backup_restore.ps1 -Action Restore -BackupFile .\database\backups\<backup_file>.db
+  .\backup_restore.ps1 -Action Verify -BackupFile .\database\backups\<backup_file>.zip
+  .\backup_restore.ps1 -Action Drill
+  .\backup_restore.ps1 -Action Restore -BackupFile .\database\backups\<backup_file>.zip
   ```
 - **SQLite to PostgreSQL Migration**:
   ```powershell
@@ -214,7 +216,7 @@ Key sections in [config/settings.yaml](config/settings.yaml):
   - `.\.venv\Scripts\python.exe validate_live_camera.py` — validates camera initialization, recognition, unknown alerts, and occupancy/attendance logging.
   - `.\.venv\Scripts\python.exe tools\benchmark_inference.py` — measures YOLOv8 CPU vs CUDA frame latency, FPS, CPU %, and VRAM.
   - `.\.venv\Scripts\python.exe tools\benchmark_pipeline.py` — benchmarks multi-camera `MultiCameraManager` throughput.
-  - `.\.venv\Scripts\python.exe tools\eval_recognition.py` — evaluates recognition accuracy and threshold sweeps on a labeled test image directory.
+  - `.\.venv\Scripts\python.exe tools\eval_recognition.py --sweep` — evaluates recognition accuracy, FAR/FRR/EER threshold sweeps, and optional `--metadata-csv` subgroup metrics on a labeled test image directory.
 
 ---
 

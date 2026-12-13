@@ -86,7 +86,7 @@ if [ "$(id -u)" -eq 0 ]; then
 
     echo "[GPU] Running container GPU & OpenCV pre-flight check..."
     if [ "${REQUIRE_GPU:-0}" = "1" ]; then
-        gosu appuser python /app/tools/gpu_check.py --skip-warmup --require-cuda
+        gosu appuser python /app/tools/gpu_check.py --require-cuda
     else
         gosu appuser python /app/tools/gpu_check.py --skip-warmup || true
     fi
@@ -97,7 +97,7 @@ fi
 
 echo "[GPU] Running container GPU & OpenCV pre-flight check..."
 if [ "${REQUIRE_GPU:-0}" = "1" ]; then
-    python /app/tools/gpu_check.py --skip-warmup --require-cuda
+    python /app/tools/gpu_check.py --require-cuda
 else
     python /app/tools/gpu_check.py --skip-warmup || true
 fi

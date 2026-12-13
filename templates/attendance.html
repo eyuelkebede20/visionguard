@@ -57,13 +57,14 @@
       <div class="col-12 col-md-3">
         <label for="attendanceSearchInput" class="form-label small fw-semibold mb-1">Employee Search</label>
         <div class="input-group input-group-sm">
-          <span class="input-group-text"><i class="fa-solid fa-magnifying-glass"></i></span>
+          <span class="input-group-text" aria-hidden="true"><i class="fa-solid fa-magnifying-glass"></i></span>
           <input
             type="search"
             id="attendanceSearchInput"
             name="search"
             class="form-control"
             placeholder="Name, Employee ID, Dept..."
+            aria-label="Search attendance by name, employee ID, or department"
             value="{{ search_query|default('') }}"
             data-filter-search
           />
@@ -77,6 +78,7 @@
           id="attendanceDateFilter"
           name="date"
           class="form-control form-control-sm"
+          aria-label="Filter attendance by date"
           value="{{ selected_date|default('') }}"
           data-filter-date
         />
@@ -84,7 +86,7 @@
 
       <div class="col-6 col-md-2">
         <label for="attendanceDeptFilter" class="form-label small fw-semibold mb-1">Department</label>
-        <select id="attendanceDeptFilter" name="department" class="form-select form-select-sm" data-filter-attr="department">
+        <select id="attendanceDeptFilter" name="department" class="form-select form-select-sm" aria-label="Filter attendance by department" data-filter-attr="department">
           <option value="ALL">All Departments</option>
           {% for dept in departments|default([]) %}
             <option value="{{ dept }}" {% if selected_department|default('ALL') == dept %}selected{% endif %}>{{ dept }}</option>
@@ -94,7 +96,7 @@
 
       <div class="col-6 col-md-2">
         <label for="attendanceStatusFilter" class="form-label small fw-semibold mb-1">Status</label>
-        <select id="attendanceStatusFilter" name="status" class="form-select form-select-sm" data-filter-attr="status">
+        <select id="attendanceStatusFilter" name="status" class="form-select form-select-sm" aria-label="Filter attendance by status" data-filter-attr="status">
           <option value="ALL" {% if selected_status|default('ALL') == 'ALL' %}selected{% endif %}>All Statuses</option>
           <option value="ON TIME" {% if selected_status|default('') == 'ON TIME' %}selected{% endif %}>On Time</option>
           <option value="LATE" {% if selected_status|default('') == 'LATE' %}selected{% endif %}>Late</option>
@@ -103,21 +105,22 @@
       </div>
 
       <div class="col-12 col-md-3 d-flex flex-wrap justify-content-md-end gap-2">
-        <button type="submit" class="btn btn-sm btn-primary">
-          <i class="fa-solid fa-filter me-1"></i>Apply
+        <button type="submit" class="btn btn-sm btn-primary" aria-label="Apply attendance filters">
+          <i class="fa-solid fa-filter me-1" aria-hidden="true"></i>Apply
         </button>
-        <button type="button" class="btn btn-sm btn-outline-secondary" data-filter-reset title="Reset Filters">
-          <i class="fa-solid fa-rotate-left"></i>
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-filter-reset title="Reset Filters" aria-label="Reset attendance filters">
+          <i class="fa-solid fa-rotate-left" aria-hidden="true"></i>
         </button>
         <button
           type="button"
           class="btn btn-sm btn-success fw-semibold"
+          aria-label="Export daily attendance to Excel"
           data-export-excel="#attendanceTable"
           data-filename="daily_attendance"
           data-server-url="{{ url_for('export_attendance_excel', date=selected_date|default(''), search=search_query|default(''), department=selected_department|default('ALL'), status=selected_status|default('ALL')) if url_for is defined else '' }}"
           data-prefer-server="true"
         >
-          <i class="fa-solid fa-file-excel me-1"></i>Export to Excel
+          <i class="fa-solid fa-file-excel me-1" aria-hidden="true"></i>Export to Excel
         </button>
         <button
           type="button"
@@ -125,8 +128,9 @@
           data-export-csv="#attendanceTable"
           data-filename="daily_attendance"
           title="Export CSV"
+          aria-label="Export daily attendance to CSV"
         >
-          <i class="fa-solid fa-file-csv"></i>
+          <i class="fa-solid fa-file-csv" aria-hidden="true"></i>
         </button>
       </div>
     </form>
@@ -136,19 +140,19 @@
   <div class="surface-card">
     <div class="surface-card-header">
       <h2 class="surface-card-title">
-        <i class="fa-solid fa-calendar-check text-primary"></i>
+        <i class="fa-solid fa-calendar-check text-primary" aria-hidden="true"></i>
         <span>Daily Attendance Log</span>
       </h2>
       <div class="d-flex align-items-center gap-2">
         <span class="small text-body-secondary">Threshold: <strong>{{ late_threshold|default('09:00:00') }}</strong></span>
-        <span class="badge badge-soft-primary rounded-pill">
+        <span class="badge badge-soft-primary rounded-pill" role="status" aria-live="polite">
           <span id="attendanceVisibleCount">{{ records|length }}</span> record(s)
         </span>
       </div>
     </div>
 
     <div class="table-responsive">
-      <table id="attendanceTable" class="table corporate-table align-middle">
+      <table id="attendanceTable" class="table corporate-table align-middle" aria-label="Daily attendance records">
         <thead>
           <tr>
             <th>Employee ID</th>
@@ -173,7 +177,7 @@
               <td class="fw-bold text-primary fw-semibold-num">{{ row.employee_id }}</td>
               <td>
                 <div class="d-flex align-items-center gap-2">
-                  <span class="avatar-circle">{{ (row.name or row.employee_id)[:2]|upper }}</span>
+                  <span class="avatar-circle" aria-hidden="true">{{ (row.name or row.employee_id)[:2]|upper }}</span>
                   <span class="fw-semibold">{{ row.name }}</span>
                 </div>
               </td>
@@ -202,8 +206,10 @@
 
           <tr data-empty-row class="{% if records|length > 0 %}d-none{% endif %}">
             <td colspan="8" class="text-center py-5 text-body-secondary">
-              <i class="fa-regular fa-calendar-xmark fa-2x mb-2 d-block opacity-50"></i>
-              No attendance records match the selected date or search criteria.
+              <div role="alert">
+                <i class="fa-regular fa-calendar-xmark fa-2x mb-2 d-block opacity-50" aria-hidden="true"></i>
+                No attendance records match the selected date or search criteria.
+              </div>
             </td>
           </tr>
         </tbody>

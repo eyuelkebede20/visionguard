@@ -1,8 +1,8 @@
 """
-Occupancy & Recognition Event Report GUI
-========================================
-Provides an interactive Tkinter viewer for real-time and historical occupancy events,
-recognition event reporting, date/search/type filters, status badges, and CSV export.
+Occupancy & Recognition Event Report GUI [LEGACY / DEPRECATED]
+==============================================================
+Legacy Tkinter desktop viewer superseded by the Flask web console (/occupancy, /recognition).
+Retained for backwards compatibility with main.py; queries DatabaseManager directly.
 """
 
 import csv

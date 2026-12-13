@@ -1,0 +1,105 @@
+{% set vp_mode = viewport_mode|default('dashboard') %}
+{% set is_rec = (vp_mode == 'recognition') %}
+{% set multi_cam = (cameras|default([])|length > 1) %}
+<div id="multiCameraGrid" class="row g-2 {{ '' if multi_cam else 'd-none' }}" data-snapshot-base="/api/cameras/__CAM__/snapshot.jpg">
+  {% for cam in cameras|default([]) %}
+    {% set cid = cam.id|default(cam.index) %}
+    {% set cam_status = cam.status|default('ONLINE' if cam.online else 'OFFLINE')|upper %}
+    {% set is_sim = cam.using_simulated|default(False) or cam.simulated|default(False) or (cam_status == 'SIMULATED') %}
+    <div class="{{ 'col-12 col-md-6' if is_rec else 'col-6' }}">
+      <div
+        class="border rounded-3 overflow-hidden bg-dark position-relative cam-grid-tile"
+        style="cursor: pointer;"
+        role="button"
+        tabindex="0"
+        data-cam-id="{{ cid }}"
+        data-cam-name="{{ cam.name }}"
+        title="Click to focus {{ cam.name }}"
+        aria-label="Focus camera {{ cam.name }} ({{ cam_status }})"
+      >
+        <div class="d-flex justify-content-between align-items-center px-2 py-1 bg-dark bg-opacity-75 text-light small" {% if not is_rec %}style="font-size: 0.72rem;"{% endif %}>
+          <span class="text-truncate fw-semibold">{{ cam.name }}</span>
+          <span
+            class="badge rounded-pill {{ 'bg-warning text-dark' if is_sim else ('bg-success' if cam.online else 'bg-secondary') }}"
+            data-cam-badge="{{ cid }}"
+          >{{ cam_status }}</span>
+        </div>
+        <img
+          class="w-100 d-block cam-grid-img"
+          style="aspect-ratio: 16 / 9; object-fit: cover;"
+          data-cam-id="{{ cid }}"
+          src="{{ url_for('api_camera_snapshot', camera_id=cid) }}"
+          alt="{{ cam.name }}"
+        />
+        <div class="px-2 py-1 bg-dark bg-opacity-75 text-light d-flex justify-content-between {{ 'small' if is_rec else '' }}" {% if not is_rec %}style="font-size: 0.68rem;"{% endif %}>
+          <span data-cam-fps="{{ cid }}">{{ cam.pipeline_fps|default(0) }} FPS</span>
+          <span data-cam-ms="{{ cid }}">{{ cam.inference_ms|default(0) }} ms</span>
+        </div>
+      </div>
+    </div>
+  {% endfor %}
+</div>
+
+<div id="singleFocusViewport" class="camera-viewport {{ 'd-none' if multi_cam else '' }}">
+  <div class="camera-hud-top">
+    <span id="cameraFeedStatusPill" class="hud-pill">
+      <span class="status-dot online"></span>
+      <span>{{ 'LIVE AI STREAM' if is_rec else 'LIVE AI PREVIEW' }}</span>
+    </span>
+    <span class="hud-pill">
+      {% if is_rec %}
+        <i class="fa-solid fa-eye text-info" aria-hidden="true"></i>
+        <span>CLAHE Low-Light Enhancement Active</span>
+      {% else %}
+        <i class="fa-solid fa-microchip text-info" aria-hidden="true"></i>
+        <span>YOLOv8 + GPU/CPU</span>
+      {% endif %}
+    </span>
+  </div>
+
+  {% if is_rec %}
+    <!-- Dual Boundary Reference Overlay -->
+    <div class="camera-boundary-line camera-boundary-entry {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui title="Entry Boundary (0.42)"></div>
+    <div class="camera-boundary-line camera-boundary-exit {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui title="Exit Boundary (0.58)"></div>
+  {% endif %}
+
+  <img
+    id="liveCameraStream"
+    src="{{ '' if multi_cam else camera_stream_url|default(url_for('video_feed')) }}"
+    data-stream-base="{{ camera_stream_url|default(url_for('video_feed')) }}"
+    alt="{{ 'Live Face Recognition Video Feed' if is_rec else 'Live AI Surveillance Stream' }}"
+  />
+  <video id="browserWebcamVideo" class="d-none" autoplay playsinline muted></video>
+
+  <div id="cameraOfflinePlaceholder" class="d-none text-center text-light p-4" role="status">
+    {% if is_rec %}
+      <i class="fa-solid fa-video-slash fa-3x text-secondary mb-3" aria-hidden="true"></i>
+      <h3 class="h6 fw-bold mb-1">Camera Feed Standby</h3>
+      <p class="small text-secondary mb-3">
+        Awaiting MJPEG video stream from Flask <code>/video_feed</code>, or click <strong>Browser Cam</strong> to preview using your local webcam.
+      </p>
+    {% else %}
+      <i class="fa-solid fa-video-slash fa-2x text-secondary mb-2" aria-hidden="true"></i>
+      <p class="fw-semibold mb-1">Flask Video Stream Standby</p>
+      <p class="small text-secondary mb-3">
+        Connect your backend <code>/video_feed</code> stream or activate local browser webcam for testing.
+      </p>
+      <button type="button" id="useBrowserWebcamBtn" class="btn btn-sm btn-outline-light">
+        <i class="fa-solid fa-camera me-1" aria-hidden="true"></i>Browser Cam
+      </button>
+    {% endif %}
+  </div>
+
+  {% if is_rec %}
+    <div class="camera-hud-bottom">
+      <span class="hud-pill {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui><span class="text-success">&#9632;</span> Entry Zone (42%)</span>
+      <span class="hud-pill {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui><span class="text-danger">&#9632;</span> Exit Zone (58%)</span>
+      <span class="hud-pill">Resolution: 1040 &times; 560</span>
+    </div>
+  {% else %}
+    <div class="camera-hud-bottom {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui>
+      <span class="hud-pill">Occupancy: <span id="hudOccText">{{ kpi.get('current_occupancy', 0) }}</span></span>
+      <span class="hud-pill" id="hudFlowText">Entries: {{ kpi.get('total_entries', 0) }} &middot; Exits: {{ kpi.get('total_exits', 0) }}</span>
+    </div>
+  {% endif %}
+</div>

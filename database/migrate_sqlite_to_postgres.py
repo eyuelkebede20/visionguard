@@ -11,6 +11,7 @@ Usage:
 """
 
 import argparse
+import logging
 import os
 import sqlite3
 import sys
@@ -21,16 +22,27 @@ if APP_DIR not in sys.path:
 
 from database.db_manager import DatabaseManager, get_database_url, get_db_path
 
+log = logging.getLogger("visionguard.migrate")
+
 TABLE_SPECS = [
     (
         "employees",
-        ["employee_id", "name", "department", "position"],
+        [
+            "employee_id",
+            "name",
+            "department",
+            "position",
+            "is_active",
+            "deleted_at",
+            "consent_recorded_at",
+            "retention_days",
+        ],
         "employee_id",
         False,
     ),
     (
         "attendance",
-        ["id", "employee_id", "date", "time"],
+        ["id", "employee_id", "date", "time", "camera_id", "site_id"],
         "id",
         True,
     ),
@@ -48,6 +60,10 @@ TABLE_SPECS = [
             "time",
             "current_occupancy",
             "confidence",
+            "edge_site_id",
+            "edge_row_id",
+            "camera_id",
+            "camera_name",
         ],
         "id",
         True,
@@ -56,6 +72,7 @@ TABLE_SPECS = [
         "occupancy_daily_summary",
         [
             "date",
+            "site_id",
             "total_entries",
             "total_exits",
             "peak_occupancy",
@@ -64,12 +81,26 @@ TABLE_SPECS = [
             "unknown_inside",
             "last_updated",
         ],
-        "date",
+        "date, site_id",
+        False,
+    ),
+    (
+        "occupancy_checkpoint",
+        [
+            "site_id",
+            "date",
+            "known_inside",
+            "seeded_known",
+            "unknown_inside",
+            "last_event_id",
+            "updated_at",
+        ],
+        "site_id, date",
         False,
     ),
     (
         "pending_snapshots",
-        ["id", "track_id", "snapshot_path", "status", "date", "time", "timestamp"],
+        ["id", "track_id", "snapshot_path", "status", "date", "time", "timestamp", "camera_id", "camera_name"],
         "id",
         True,
     ),
@@ -89,6 +120,10 @@ TABLE_SPECS = [
             "date",
             "time",
             "timestamp",
+            "edge_site_id",
+            "edge_row_id",
+            "camera_id",
+            "camera_name",
         ],
         "id",
         True,
@@ -112,6 +147,22 @@ TABLE_SPECS = [
         True,
     ),
     (
+        "face_embeddings",
+        [
+            "id",
+            "employee_id",
+            "model_name",
+            "model_version",
+            "embedding",
+            "dim",
+            "quality_score",
+            "source_file",
+            "created_at",
+        ],
+        "id",
+        True,
+    ),
+    (
         "app_users",
         [
             "id",
@@ -127,6 +178,17 @@ TABLE_SPECS = [
         True,
     ),
 ]
+
+
+def _normalize_pg_row(row, selected_cols):
+    """Ensure BLOBs (bytes/memoryview/bytearray) are clean bytes and backfill dim if needed."""
+    values = [bytes(v) if isinstance(v, (bytes, bytearray, memoryview)) else v for v in row]
+    if "embedding" in selected_cols and "dim" in selected_cols:
+        emb_idx = selected_cols.index("embedding")
+        dim_idx = selected_cols.index("dim")
+        if values[dim_idx] is None and isinstance(values[emb_idx], bytes):
+            values[dim_idx] = len(values[emb_idx]) // 4
+    return tuple(values)
 
 
 def _read_sqlite_rows(sqlite_conn, table, cols):
@@ -184,24 +246,38 @@ def migrate_sqlite_to_postgres(sqlite_path, database_url="", dry_run=False):
             raw_cur = conn._conn._conn.cursor()
             for table, cols, conflict_col, has_serial in TABLE_SPECS:
                 selected, rows = _read_sqlite_rows(sq_conn, table, cols)
-                if not selected or not rows:
-                    summary[table] = 0
-                    continue
-
-                placeholders = ", ".join(["%s"] * len(selected))
-                col_list = ", ".join(selected)
-                insert_sql = (
-                    f"INSERT INTO {table} ({col_list}) VALUES ({placeholders}) "
-                    f"ON CONFLICT ({conflict_col}) DO NOTHING"
-                )
-                raw_cur.executemany(insert_sql, rows)
-
-                if has_serial:
-                    raw_cur.execute(
-                        f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
-                        f"COALESCE((SELECT MAX(id) FROM {table}), 1), true)"
+                source_count = len(rows)
+                if selected and rows:
+                    prepared_rows = [_normalize_pg_row(r, selected) for r in rows]
+                    placeholders = ", ".join(["%s"] * len(selected))
+                    col_list = ", ".join(selected)
+                    insert_sql = (
+                        f"INSERT INTO {table} ({col_list}) VALUES ({placeholders}) "
+                        f"ON CONFLICT ({conflict_col}) DO NOTHING"
                     )
-                summary[table] = len(rows)
+                    raw_cur.executemany(insert_sql, prepared_rows)
+
+                    if has_serial:
+                        raw_cur.execute(
+                            f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
+                            f"COALESCE((SELECT MAX(id) FROM {table}), 1), true)"
+                        )
+
+                raw_cur.execute(f"SELECT COUNT(*) FROM {table}")
+                target_count = int(raw_cur.fetchone()[0])
+                verified = target_count >= source_count
+                if not verified:
+                    log.warning(
+                        "Post-migration count mismatch for %s: source=%d, target=%d",
+                        table,
+                        source_count,
+                        target_count,
+                    )
+                summary[table] = {
+                    "source": source_count,
+                    "target": target_count,
+                    "verified": verified,
+                }
         return summary
     finally:
         sq_conn.close()
@@ -221,8 +297,13 @@ def main():
     )
     mode = "DRY-RUN" if args.dry_run else "MIGRATED"
     print(f"[{mode}] Source SQLite: {args.sqlite_path}")
-    for table, count in result.items():
-        print(f"  - {table}: {count} row(s)")
+    for table, info in result.items():
+        if isinstance(info, dict):
+            print(
+                f"  - {table}: source={info['source']} target={info['target']} verified={info['verified']}"
+            )
+        else:
+            print(f"  - {table}: {info} row(s)")
 
 
 if __name__ == "__main__":

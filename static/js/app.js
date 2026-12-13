@@ -143,10 +143,12 @@
     const toastEl = document.createElement("div");
     toastEl.className = `toast align-items-center text-bg-${variant} border-0 shadow`;
     toastEl.setAttribute("role", "alert");
+    toastEl.setAttribute("aria-live", "assertive");
+    toastEl.setAttribute("aria-atomic", "true");
     toastEl.innerHTML = `
       <div class="d-flex">
         <div class="toast-body d-flex align-items-center gap-2">
-          <i class="fa-solid ${icon}"></i>
+          <i class="fa-solid ${icon}" aria-hidden="true"></i>
           <span></span>
         </div>
         <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast" aria-label="Close"></button>
@@ -161,7 +163,7 @@
   }
 
   /* ------------------------------------------------------------------------
-     4. Login Form Enhancements (Password Toggle + Submit State)
+     4. Login & Setup Form Enhancements (Password Toggle + Bootstrap Validation)
      ------------------------------------------------------------------------ */
   function initLoginPage() {
     const toggleBtn = document.getElementById("togglePasswordBtn");
@@ -177,23 +179,44 @@
       });
     }
 
-    const loginForm = document.getElementById("loginForm");
-    if (loginForm) {
-      loginForm.addEventListener("submit", (e) => {
-        if (!loginForm.checkValidity()) {
+    const setupForm = document.getElementById("setupForm");
+    const setupPass = document.getElementById("setupPassword");
+    const setupConfirm = document.getElementById("setupConfirmPassword");
+    const syncSetupPasswordMatch = () => {
+      if (!setupPass || !setupConfirm) return;
+      if (setupConfirm.value && setupConfirm.value !== setupPass.value) {
+        setupConfirm.setCustomValidity("Passwords do not match.");
+      } else {
+        setupConfirm.setCustomValidity("");
+      }
+    };
+    if (setupPass && setupConfirm) {
+      setupPass.addEventListener("input", syncSetupPasswordMatch);
+      setupConfirm.addEventListener("input", syncSetupPasswordMatch);
+    }
+
+    document.querySelectorAll("form.needs-validation, #loginForm, #setupForm").forEach((formEl) => {
+      if (formEl.dataset.validationWired === "1") return;
+      formEl.dataset.validationWired = "1";
+      formEl.addEventListener("submit", (e) => {
+        if (formEl === setupForm) syncSetupPasswordMatch();
+        formEl.classList.add("was-validated");
+        if (!formEl.checkValidity()) {
           e.preventDefault();
           e.stopPropagation();
-          loginForm.classList.add("was-validated");
           return;
         }
-        const submitBtn = document.getElementById("loginSubmitBtn");
+        const submitBtn =
+          formEl.querySelector("#loginSubmitBtn") ||
+          formEl.querySelector("#setupSubmitBtn");
         if (submitBtn) {
           submitBtn.disabled = true;
+          const busyText = formEl === setupForm ? "Provisioning..." : "Signing in...";
           submitBtn.innerHTML =
-            '<span class="spinner-border spinner-border-sm me-2" role="status"></span>Signing in...';
+            `<span class="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true"></span>${busyText}`;
         }
       });
-    }
+    });
   }
 
   /* ------------------------------------------------------------------------
@@ -295,6 +318,7 @@
         emptyResetBtn.addEventListener("click", () => resetBtn.click());
       }
 
+      table._ahrApplyFilters = applyFilters;
       applyFilters();
     });
   }
@@ -682,8 +706,9 @@
           const removeBtn = document.createElement("button");
           removeBtn.type = "button";
           removeBtn.className = "face-preview-remove";
-          removeBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+          removeBtn.innerHTML = '<i class="fa-solid fa-xmark" aria-hidden="true"></i>';
           removeBtn.title = "Remove image";
+          removeBtn.setAttribute("aria-label", `Remove ${file.name || "selected image"}`);
           removeBtn.addEventListener("click", (ev) => {
             ev.stopPropagation();
             selectedFiles.splice(idx, 1);
@@ -744,6 +769,243 @@
   /* ------------------------------------------------------------------------
      8. Live Camera Feed & Face Recognition Page Controls
      ------------------------------------------------------------------------ */
+  function normalizeBackendInfo(rawBackend) {
+    const key = String(rawBackend || "lbph").trim().toLowerCase();
+    if (key === "sface") return { key: "sface", label: "SFace", isFallback: false };
+    if (key === "arcface_onnx" || key === "arcface") {
+      return { key: "arcface_onnx", label: "ArcFace", isFallback: false };
+    }
+    return { key: "lbph", label: "LBPH", isFallback: true };
+  }
+
+  function getDefaultRecognitionBackend() {
+    const table = document.getElementById("recognitionLogTable");
+    return (table && table.getAttribute("data-default-backend")) || "lbph";
+  }
+
+  function updateDetectedPersonPanel(det) {
+    if (!det) return;
+    const personId = det.person_id || det.employee_id || "UNKNOWN";
+    const personName = det.person_name || det.name || (personId !== "UNKNOWN" ? personId : "Unknown Person");
+    const rawType = det.person_type || (personId && personId !== "UNKNOWN" ? "KNOWN" : "UNKNOWN");
+    const personType = String(rawType).toUpperCase();
+    const isKnown = personType === "KNOWN";
+    const isUncertain = personType === "UNCERTAIN";
+    const dept = det.department || (isKnown ? "Unassigned" : "Visitor / N/A");
+    const pos = det.position || (isKnown ? "Staff" : "Visitor / Unregistered");
+    const camName = det.camera_name || det.camera_id || "Main Camera";
+    const timeStr = det.time || new Date().toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const trackId = det.track_id !== undefined && det.track_id !== null ? String(det.track_id) : "-";
+    const eventType = String(det.event_type || "ENTRY").toUpperCase();
+    const pct = Math.max(0, Math.min(100, Math.round(Number(det.confidence || 0))));
+    const backendInfo = normalizeBackendInfo(det.backend || getDefaultRecognitionBackend());
+
+    const setText = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = val;
+    };
+
+    setText("detectedPersonName", personName);
+    setText("detectedPersonId", personId);
+    setText("detectedPersonDept", dept);
+    setText("detectedPersonPos", pos);
+    setText("detectedPersonCamera", camName);
+    setText("detectedPersonTime", timeStr);
+    setText("detectedTrackId", `#${trackId}`);
+    setText("detectedEventDirection", eventType);
+
+    const avatarEl = document.getElementById("detectedPersonAvatar");
+    if (avatarEl) {
+      avatarEl.innerHTML = "";
+      if (det.snapshot_url) {
+        const img = document.createElement("img");
+        img.src = det.snapshot_url;
+        img.alt = `Detected face of ${personName}`;
+        avatarEl.appendChild(img);
+      } else {
+        const icon = document.createElement("i");
+        icon.className = isKnown ? "fa-solid fa-user-check" : (isUncertain ? "fa-solid fa-user-clock" : "fa-solid fa-user-secret");
+        icon.setAttribute("aria-hidden", "true");
+        avatarEl.appendChild(icon);
+      }
+    }
+
+    const badge = document.getElementById("detectedStatusBadge");
+    if (badge) {
+      if (isKnown) {
+        badge.className = "badge rounded-pill badge-soft-success";
+        badge.textContent = "VERIFIED EMPLOYEE";
+      } else if (isUncertain) {
+        badge.className = "badge rounded-pill badge-soft-warning";
+        badge.textContent = "LOW CONFIDENCE \u00b7 NEEDS REVIEW";
+      } else {
+        badge.className = "badge rounded-pill badge-soft-danger";
+        badge.textContent = "UNKNOWN VISITOR";
+      }
+    }
+
+    const backendBadge = document.getElementById("confidenceBackendBadge");
+    if (backendBadge) {
+      backendBadge.className = `badge rounded-pill backend-badge ${backendInfo.isFallback ? "badge-soft-warning" : "badge-soft-info"}`;
+      backendBadge.textContent = backendInfo.label;
+    }
+
+    setText("confidenceScoreValue", `${pct}%`);
+    const bar = document.getElementById("confidenceScoreBar");
+    if (bar) {
+      bar.style.width = `${pct}%`;
+      bar.setAttribute("aria-valuenow", String(pct));
+      bar.className = "progress-bar";
+      if (isUncertain) bar.classList.add("bg-warning");
+      else if (pct >= 80) bar.classList.add("bg-success");
+      else if (pct >= 55) bar.classList.add("bg-warning");
+      else bar.classList.add("bg-danger");
+    }
+
+    const tierEl = document.getElementById("confidenceTierLabel");
+    if (tierEl) {
+      tierEl.textContent = isUncertain
+        ? "Low Confidence \u2014 Needs Review"
+        : pct >= 80
+          ? "High Match Confidence"
+          : pct >= 55
+            ? "Moderate Confidence"
+            : "Below Match Threshold";
+    }
+  }
+
+  function prependRecognitionLogRow(det) {
+    const table = document.getElementById("recognitionLogTable");
+    const tbody = table ? table.querySelector("tbody") : null;
+    if (!table || !tbody || !det) return;
+
+    const personId = det.person_id || det.employee_id || "UNKNOWN";
+    const personName = det.person_name || det.name || (personId !== "UNKNOWN" ? personId : "Unknown Person");
+    const rawType = det.person_type || (personId && personId !== "UNKNOWN" ? "KNOWN" : "UNKNOWN");
+    const personType = String(rawType).toUpperCase();
+    const isKnown = personType === "KNOWN";
+    const isUncertain = personType === "UNCERTAIN";
+    const dept = det.department || (isKnown ? "Unassigned" : "Visitor / N/A");
+    const pos = det.position || (isKnown ? "Staff" : "Visitor");
+    const camName = det.camera_name || det.camera_id || "Main Camera";
+    const eventType = String(det.event_type || "ENTRY").toUpperCase();
+    const pct = Math.max(0, Math.min(100, Math.round(Number(det.confidence || 0))));
+    const trackId = det.track_id !== undefined && det.track_id !== null ? String(det.track_id) : "-";
+    const dateStr = det.date || new Date().toISOString().slice(0, 10);
+    const timeStr = det.time || new Date().toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const backendInfo = normalizeBackendInfo(det.backend || getDefaultRecognitionBackend());
+
+    const tr = document.createElement("tr");
+    tr.style.cursor = "pointer";
+    tr.setAttribute("role", "button");
+    tr.setAttribute("tabindex", "0");
+    tr.setAttribute("aria-label", `Inspect detection ${personName} (${personType}, ${pct}% confidence)`);
+    tr.setAttribute("data-filter-row", "");
+    tr.setAttribute("data-recognition-row", "");
+    tr.setAttribute("data-person-type", personType);
+    tr.setAttribute("data-event-type", eventType);
+    tr.setAttribute("data-person-name", personName);
+    tr.setAttribute("data-person-id", personId);
+    tr.setAttribute("data-department", dept);
+    tr.setAttribute("data-position", pos);
+    tr.setAttribute("data-confidence", String(pct));
+    tr.setAttribute("data-backend", backendInfo.key);
+    tr.setAttribute("data-camera-name", camName);
+    tr.setAttribute("data-time", timeStr);
+    tr.setAttribute("data-track-id", trackId);
+
+    const tdTrack = document.createElement("td");
+    tdTrack.className = "fw-semibold fw-semibold-num";
+    tdTrack.textContent = `#${trackId}`;
+
+    const tdPerson = document.createElement("td");
+    const divName = document.createElement("div");
+    divName.className = "fw-semibold";
+    divName.textContent = personName;
+    const divId = document.createElement("div");
+    divId.className = "small text-body-secondary";
+    divId.textContent = personId;
+    tdPerson.append(divName, divId);
+
+    const tdDept = document.createElement("td");
+    tdDept.textContent = dept;
+
+    const tdIdentity = document.createElement("td");
+    const idBadge = document.createElement("span");
+    if (isKnown) {
+      idBadge.className = "badge rounded-pill badge-soft-success";
+      idBadge.textContent = "KNOWN";
+    } else if (isUncertain) {
+      idBadge.className = "badge rounded-pill badge-soft-warning";
+      idBadge.title = "Low Confidence / Needs Review";
+      idBadge.textContent = "UNCERTAIN \u00b7 REVIEW";
+    } else {
+      idBadge.className = "badge rounded-pill badge-soft-danger";
+      idBadge.textContent = "UNKNOWN";
+    }
+    tdIdentity.appendChild(idBadge);
+
+    const tdEvent = document.createElement("td");
+    const evBadge = document.createElement("span");
+    evBadge.className = `badge rounded-pill ${eventType === "ENTRY" ? "badge-soft-info" : "badge-soft-secondary"}`;
+    const evIcon = document.createElement("i");
+    evIcon.className = `fa-solid ${eventType === "ENTRY" ? "fa-arrow-right-to-bracket" : "fa-arrow-right-from-bracket"} me-1`;
+    evIcon.setAttribute("aria-hidden", "true");
+    evBadge.append(evIcon, document.createTextNode(eventType));
+    tdEvent.appendChild(evBadge);
+
+    const tdConf = document.createElement("td");
+    const confWrap = document.createElement("div");
+    confWrap.className = "d-flex align-items-center gap-2";
+    const progWrap = document.createElement("div");
+    progWrap.className = "progress flex-grow-1";
+    progWrap.style.height = "7px";
+    const progBar = document.createElement("div");
+    const barColor = isUncertain ? "bg-warning" : (pct >= 80 ? "bg-success" : (pct >= 55 ? "bg-warning" : "bg-danger"));
+    progBar.className = `progress-bar ${barColor}`;
+    progBar.style.width = `${pct}%`;
+    progBar.setAttribute("role", "progressbar");
+    progBar.setAttribute("aria-label", `Confidence ${pct}%`);
+    progBar.setAttribute("aria-valuenow", String(pct));
+    progBar.setAttribute("aria-valuemin", "0");
+    progBar.setAttribute("aria-valuemax", "100");
+    progWrap.appendChild(progBar);
+
+    const pctSpan = document.createElement("span");
+    pctSpan.className = "small fw-semibold fw-semibold-num";
+    pctSpan.textContent = `${pct}%`;
+
+    const bkBadge = document.createElement("span");
+    bkBadge.className = `badge rounded-pill backend-badge ${backendInfo.isFallback ? "badge-soft-warning" : "badge-soft-info"}`;
+    bkBadge.textContent = backendInfo.label;
+
+    confWrap.append(progWrap, pctSpan, bkBadge);
+    tdConf.appendChild(confWrap);
+
+    const tdTime = document.createElement("td");
+    tdTime.className = "small fw-semibold-num";
+    tdTime.textContent = `${dateStr} \u00b7 ${timeStr}`;
+
+    tr.append(tdTrack, tdPerson, tdDept, tdIdentity, tdEvent, tdConf, tdTime);
+
+    const firstRow = tbody.querySelector("tr[data-recognition-row]");
+    if (firstRow) {
+      tbody.insertBefore(tr, firstRow);
+    } else {
+      const emptyRow = tbody.querySelector("tr[data-empty-row]");
+      tbody.insertBefore(tr, emptyRow || null);
+    }
+
+    const allRows = tbody.querySelectorAll("tr[data-recognition-row]");
+    for (let i = 200; i < allRows.length; i++) {
+      allRows[i].remove();
+    }
+
+    if (typeof table._ahrApplyFilters === "function") {
+      table._ahrApplyFilters();
+    }
+  }
+
   function initCameraAndRecognition() {
     const streamImg = document.getElementById("liveCameraStream");
     const webcamVideo = document.getElementById("browserWebcamVideo");
@@ -865,11 +1127,8 @@
                   });
                   if (resp.ok) {
                     const data = await resp.json();
-                    if (data.latest_detection && data.latest_detection.employee_id) {
-                      const nameEl = document.getElementById("detectedPersonName");
-                      const idEl = document.getElementById("detectedPersonId");
-                      if (nameEl) nameEl.textContent = data.latest_detection.name || data.latest_detection.employee_id;
-                      if (idEl) idEl.textContent = data.latest_detection.employee_id;
+                    if (data.latest_detection) {
+                      updateDetectedPersonPanel(data.latest_detection);
                     }
                   }
                 }
@@ -912,60 +1171,41 @@
       });
     }
 
-    // Recognition Log Row Selection -> Updates Detected Person Panel
-    const recRows = document.querySelectorAll("[data-recognition-row]");
-    recRows.forEach((row) => {
-      row.addEventListener("click", () => {
-        recRows.forEach((r) => r.classList.remove("table-active"));
-        row.classList.add("table-active");
-
-        const name = row.getAttribute("data-person-name") || "Unknown Person";
-        const personId = row.getAttribute("data-person-id") || "UNKNOWN";
-        const dept = row.getAttribute("data-department") || "Unassigned";
-        const pos = row.getAttribute("data-position") || "Visitor / Unregistered";
-        const type = row.getAttribute("data-person-type") || "UNKNOWN";
-        const eventType = row.getAttribute("data-event-type") || "ENTRY";
-        const conf = parseFloat(row.getAttribute("data-confidence") || "0");
-        const time = row.getAttribute("data-time") || "--:--:--";
-        const trackId = row.getAttribute("data-track-id") || "-";
-
-        const setText = (id, val) => {
-          const el = document.getElementById(id);
-          if (el) el.textContent = val;
-        };
-
-        setText("detectedPersonName", name);
-        setText("detectedPersonId", personId);
-        setText("detectedPersonDept", dept);
-        setText("detectedPersonPos", pos);
-        setText("detectedPersonTime", time);
-        setText("detectedTrackId", `#${trackId}`);
-        setText("detectedEventDirection", eventType);
-
-        const badge = document.getElementById("detectedStatusBadge");
-        if (badge) {
-          const isKnown = type.toUpperCase() === "KNOWN";
-          badge.className = `badge rounded-pill ${isKnown ? "badge-soft-success" : "badge-soft-danger"}`;
-          badge.textContent = isKnown ? "VERIFIED EMPLOYEE" : "UNKNOWN VISITOR";
-        }
-
-        const pct = Math.max(0, Math.min(100, Math.round(conf)));
-        setText("confidenceScoreValue", `${pct}%`);
-        const bar = document.getElementById("confidenceScoreBar");
-        if (bar) {
-          bar.style.width = `${pct}%`;
-          bar.className = "progress-bar";
-          if (pct >= 80) bar.classList.add("bg-success");
-          else if (pct >= 55) bar.classList.add("bg-warning");
-          else bar.classList.add("bg-danger");
-        }
-        const tierEl = document.getElementById("confidenceTierLabel");
-        if (tierEl) {
-          tierEl.textContent =
-            pct >= 80 ? "High Match Confidence" : pct >= 55 ? "Moderate Confidence" : "Below Match Threshold";
+    // Recognition Log Row Selection -> Updates Detected Person Panel (delegated for live rows)
+    const recTable = document.getElementById("recognitionLogTable");
+    const recTbody = recTable ? recTable.querySelector("tbody") : null;
+    const selectRecognitionRow = (row) => {
+      if (!row || !recTbody) return;
+      recTbody.querySelectorAll("tr[data-recognition-row]").forEach((r) => r.classList.remove("table-active"));
+      row.classList.add("table-active");
+      updateDetectedPersonPanel({
+        person_name: row.getAttribute("data-person-name") || "Unknown Person",
+        person_id: row.getAttribute("data-person-id") || "UNKNOWN",
+        department: row.getAttribute("data-department") || "Unassigned",
+        position: row.getAttribute("data-position") || "Visitor / Unregistered",
+        person_type: row.getAttribute("data-person-type") || "UNKNOWN",
+        event_type: row.getAttribute("data-event-type") || "ENTRY",
+        confidence: parseFloat(row.getAttribute("data-confidence") || "0"),
+        backend: row.getAttribute("data-backend") || getDefaultRecognitionBackend(),
+        camera_name: row.getAttribute("data-camera-name") || "Main Camera",
+        time: row.getAttribute("data-time") || "--:--:--",
+        track_id: row.getAttribute("data-track-id") || "-",
+      });
+    };
+    if (recTbody) {
+      recTbody.addEventListener("click", (e) => {
+        const row = e.target.closest("tr[data-recognition-row]");
+        if (row) selectRecognitionRow(row);
+      });
+      recTbody.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        const row = e.target.closest("tr[data-recognition-row]");
+        if (row) {
+          e.preventDefault();
+          selectRecognitionRow(row);
         }
       });
-    });
+    }
   }
 
   /* ------------------------------------------------------------------------
@@ -1284,44 +1524,68 @@
 
       const renderGalleryGrid = () => {
         if (!galleryGrid || !activeCluster) return;
+        galleryGrid.setAttribute("role", "list");
+        galleryGrid.setAttribute("aria-label", "Cluster snapshot thumbnails");
         galleryGrid.innerHTML = "";
         activeCluster.captures.forEach((item, idx) => {
           const isKept = keptIds.has(item.alert_id);
           const card = document.createElement("div");
           card.className = `cluster-thumb-card ${idx === activeIndex ? "is-active" : ""} ${isKept ? "" : "is-skipped"}`;
           card.setAttribute("data-thumb-idx", String(idx));
-          card.innerHTML = `
-            <img src="${item.snapshot_url}" alt="Alert #${item.alert_id}" />
-            <div class="position-absolute top-0 start-0 p-1">
-              <input type="checkbox" class="form-check-input shadow-sm" data-keep-id="${item.alert_id}" ${isKept ? "checked" : ""} title="Include photo in assignment" />
-            </div>
-            <button type="button" class="btn btn-danger btn-xs position-absolute top-0 end-0 m-1 py-0 px-1" data-del-id="${item.alert_id}" title="Delete photo" style="font-size: 0.7rem;">
-              <i class="fa-solid fa-trash-can"></i>
-            </button>
-            <div class="bg-dark bg-opacity-75 text-light px-1 text-truncate" style="font-size: 0.65rem;">
-              #${item.alert_id} &middot; ${item.time}
-            </div>
-          `;
-          const thumbImg = card.querySelector("img");
-          if (thumbImg) {
-            thumbImg.addEventListener("click", () => {
-              activeIndex = idx;
-              renderViewerItem();
-            });
-          }
-          const cb = card.querySelector("[data-keep-id]");
-          if (cb) {
-            cb.addEventListener("change", () => {
-              if (cb.checked) keptIds.add(item.alert_id);
-              else keptIds.delete(item.alert_id);
-              card.classList.toggle("is-skipped", !cb.checked);
-              updateKeptCounters();
-            });
-          }
-          const delBtn = card.querySelector("[data-del-id]");
-          if (delBtn) {
-            delBtn.addEventListener("click", () => removePhotoFromCluster(item.alert_id));
-          }
+          card.setAttribute("role", "listitem");
+
+          const thumbImg = document.createElement("img");
+          thumbImg.src = item.snapshot_url;
+          thumbImg.alt = `Alert #${item.alert_id} snapshot`;
+          thumbImg.setAttribute("role", "button");
+          thumbImg.setAttribute("tabindex", "0");
+          thumbImg.setAttribute("aria-label", `View Alert #${item.alert_id} snapshot (${item.time || ""})`);
+
+          const cbWrap = document.createElement("div");
+          cbWrap.className = "position-absolute top-0 start-0 p-1";
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.className = "form-check-input shadow-sm";
+          cb.setAttribute("data-keep-id", String(item.alert_id));
+          cb.checked = isKept;
+          cb.title = "Include photo in assignment";
+          cb.setAttribute("aria-label", `Include Alert #${item.alert_id} photo in assignment`);
+          cbWrap.appendChild(cb);
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn btn-danger btn-xs position-absolute top-0 end-0 m-1 py-0 px-1";
+          delBtn.setAttribute("data-del-id", String(item.alert_id));
+          delBtn.title = "Delete photo";
+          delBtn.setAttribute("aria-label", `Delete photo for Alert #${item.alert_id}`);
+          delBtn.style.fontSize = "0.7rem";
+          delBtn.innerHTML = '<i class="fa-solid fa-trash-can" aria-hidden="true"></i>';
+
+          const caption = document.createElement("div");
+          caption.className = "bg-dark bg-opacity-75 text-light px-1 text-truncate";
+          caption.style.fontSize = "0.65rem";
+          caption.textContent = `#${item.alert_id} \u00b7 ${item.time}`;
+
+          card.append(thumbImg, cbWrap, delBtn, caption);
+
+          const openThumb = () => {
+            activeIndex = idx;
+            renderViewerItem();
+          };
+          thumbImg.addEventListener("click", openThumb);
+          thumbImg.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              openThumb();
+            }
+          });
+          cb.addEventListener("change", () => {
+            if (cb.checked) keptIds.add(item.alert_id);
+            else keptIds.delete(item.alert_id);
+            card.classList.toggle("is-skipped", !cb.checked);
+            updateKeptCounters();
+          });
+          delBtn.addEventListener("click", () => removePhotoFromCluster(item.alert_id));
           galleryGrid.appendChild(card);
         });
       };
@@ -1772,9 +2036,10 @@
           if (data.preview_data_url && thumbGrid) {
             const box = document.createElement("div");
             box.className = "face-preview-item";
+            box.setAttribute("role", "listitem");
             const im = document.createElement("img");
             im.src = data.preview_data_url;
-            im.alt = `Capture ${data.count}`;
+            im.alt = `Captured face sample ${data.count}`;
             box.appendChild(im);
             thumbGrid.appendChild(box);
           }
@@ -1860,9 +2125,10 @@
                 if (!src || !thumbGrid) return;
                 const box = document.createElement("div");
                 box.className = "face-preview-item";
+                box.setAttribute("role", "listitem");
                 const im = document.createElement("img");
                 im.src = src;
-                im.alt = `Extracted ${i + 1}`;
+                im.alt = `Extracted face sample ${i + 1}`;
                 box.appendChild(im);
                 thumbGrid.appendChild(box);
               });
@@ -1996,8 +2262,21 @@
     };
 
     grid.querySelectorAll(".cam-grid-tile").forEach((tile) => {
+      const cid = tile.getAttribute("data-cam-id");
+      if (!tile.hasAttribute("role")) tile.setAttribute("role", "button");
+      if (!tile.hasAttribute("tabindex")) tile.setAttribute("tabindex", "0");
+      if (!tile.getAttribute("aria-label")) {
+        const camName = tile.getAttribute("data-cam-name") || cid || "Camera";
+        tile.setAttribute("aria-label", `Focus camera ${camName}`);
+      }
       tile.addEventListener("click", () => {
-        showFocus(tile.getAttribute("data-cam-id"));
+        showFocus(cid);
+      });
+      tile.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          showFocus(cid);
+        }
       });
     });
 
@@ -2040,20 +2319,131 @@
     const hasDash = Boolean(document.getElementById("kpiTotalEmp"));
     const hasOcc = Boolean(document.getElementById("occCurrentVal"));
     const hasGrid = Boolean(document.getElementById("multiCameraGrid"));
-    if (!hasDash && !hasOcc && !hasGrid) return;
+    const hasRec = Boolean(
+      document.getElementById("recognitionLogTable") || document.getElementById("detectedPersonName")
+    );
+    if (!hasDash && !hasOcc && !hasGrid && !hasRec) return;
 
     const setText = (id, val) => {
       const el = document.getElementById(id);
       if (el && val !== undefined && val !== null) el.textContent = String(val);
     };
 
-    setInterval(async () => {
+    const getBannerHost = () => document.querySelector("main.app-content") || document.body;
+
+    const removeBanner = (id) => {
+      const existing = document.getElementById(id);
+      if (existing) existing.remove();
+    };
+
+    const upsertWarningBanner = (id, titleText, detailText, dismissible, onDismiss) => {
+      const host = getBannerHost();
+      if (!host) return;
+      let banner = document.getElementById(id);
+      if (!banner) {
+        banner = document.createElement("div");
+        banner.id = id;
+        banner.className =
+          "alert alert-warning d-flex align-items-center justify-content-between gap-2 shadow-sm mb-3 ahr-telemetry-banner";
+        banner.setAttribute("role", "alert");
+        banner.setAttribute("aria-live", "polite");
+
+        const body = document.createElement("div");
+        body.className = "d-flex align-items-center gap-2";
+        const icon = document.createElement("i");
+        icon.className = "fa-solid fa-triangle-exclamation flex-shrink-0";
+        icon.setAttribute("aria-hidden", "true");
+        const msgWrap = document.createElement("div");
+        const strongEl = document.createElement("strong");
+        strongEl.setAttribute("data-banner-title", "");
+        const detailEl = document.createElement("span");
+        detailEl.setAttribute("data-banner-detail", "");
+        msgWrap.append(strongEl, document.createTextNode(" "), detailEl);
+        body.append(icon, msgWrap);
+        banner.appendChild(body);
+
+        if (dismissible) {
+          const closeBtn = document.createElement("button");
+          closeBtn.type = "button";
+          closeBtn.className = "btn-close";
+          closeBtn.setAttribute("aria-label", "Dismiss warning");
+          closeBtn.addEventListener("click", () => {
+            banner.remove();
+            if (typeof onDismiss === "function") onDismiss();
+          });
+          banner.appendChild(closeBtn);
+        }
+
+        host.insertBefore(banner, host.firstChild);
+      }
+      const titleEl = banner.querySelector("[data-banner-title]");
+      const detailEl = banner.querySelector("[data-banner-detail]");
+      if (titleEl) titleEl.textContent = titleText;
+      if (detailEl) detailEl.textContent = detailText;
+    };
+
+    let consecutiveFailures = 0;
+    let staleBannerDismissed = false;
+    let lastUpdatedStr = new Date().toLocaleTimeString([], {
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+
+    // Seed initial detection signature from top server-rendered row to avoid duplicate prepend on first poll
+    let lastDetectionSig = null;
+    const firstExistingRow = document.querySelector("#recognitionLogTable tbody tr[data-recognition-row]");
+    if (firstExistingRow) {
+      lastDetectionSig = [
+        firstExistingRow.getAttribute("data-person-id") || "",
+        firstExistingRow.getAttribute("data-person-name") || "",
+        firstExistingRow.getAttribute("data-person-type") || "",
+        firstExistingRow.getAttribute("data-track-id") || "",
+        firstExistingRow.getAttribute("data-confidence") || "",
+        firstExistingRow.getAttribute("data-camera-name") || "",
+      ].join("|");
+    }
+
+    const recordPollFailure = () => {
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= 3 && !staleBannerDismissed) {
+        upsertWarningBanner(
+          "ahrStaleDataBanner",
+          "Live data unavailable",
+          `\u2014 last updated ${lastUpdatedStr}`,
+          true,
+          () => {
+            staleBannerDismissed = true;
+          }
+        );
+      }
+    };
+
+    const pollLiveStatus = async () => {
       if (document.hidden) return;
       try {
-        const resp = await fetch("/api/live-status");
-        if (!resp.ok) return;
+        const resp = await fetch("/api/live-status", { cache: "no-store" });
+        if (!resp.ok) {
+          recordPollFailure();
+          return;
+        }
         const data = await resp.json();
-        if (!data.ok || !data.kpis) return;
+        if (!data || !data.ok || !data.kpis) {
+          recordPollFailure();
+          return;
+        }
+
+        consecutiveFailures = 0;
+        staleBannerDismissed = false;
+        lastUpdatedStr = new Date().toLocaleTimeString([], {
+          hour12: false,
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        });
+        removeBanner("ahrStaleDataBanner");
+
         const k = data.kpis;
         if (hasDash) {
           setText("kpiTotalEmp", k.total_employees);
@@ -2076,24 +2466,93 @@
           setText("occKnownVal", k.known_inside);
           setText("occUnknownVal", k.unknown_inside);
         }
+
         if (Array.isArray(data.cameras)) {
+          const grid = document.getElementById("multiCameraGrid");
+          const snapTemplate = grid ? grid.getAttribute("data-snapshot-base") : null;
+          const gridVisible = Boolean(grid && !grid.classList.contains("d-none"));
+          const simCams = [];
+          const nowTs = Date.now();
+
           data.cameras.forEach((cam) => {
             const cid = cam.id || cam.index;
+            const statusText = String(cam.status || (cam.online ? "ONLINE" : "OFFLINE")).toUpperCase();
+            const isSim =
+              Boolean(cam.using_simulated) ||
+              Boolean(cam.simulated) ||
+              statusText === "SIMULATED";
+            if (isSim) {
+              simCams.push(cam.name || String(cid));
+            }
+
             const badge = document.querySelector(`[data-cam-badge="${cid}"]`);
             if (badge) {
-              badge.textContent = cam.status || (cam.online ? "ONLINE" : "OFFLINE");
-              badge.className = `badge rounded-pill ${cam.online ? "bg-success" : "bg-secondary"}`;
+              badge.textContent = statusText;
+              badge.className = `badge rounded-pill ${
+                isSim ? "bg-warning text-dark" : (cam.online ? "bg-success" : "bg-secondary")
+              }`;
+            }
+            const tile = document.querySelector(`.cam-grid-tile[data-cam-id="${cid}"]`);
+            if (tile) {
+              const camLabel = cam.name || tile.getAttribute("data-cam-name") || String(cid);
+              tile.setAttribute("aria-label", `Focus camera ${camLabel} (${statusText})`);
             }
             const fpsEl = document.querySelector(`[data-cam-fps="${cid}"]`);
             if (fpsEl) fpsEl.textContent = `${cam.pipeline_fps ?? 0} FPS`;
             const msEl = document.querySelector(`[data-cam-ms="${cid}"]`);
             if (msEl) msEl.textContent = `${cam.inference_ms ?? 0} ms`;
+
+            if (gridVisible && cid) {
+              const imgEl = grid.querySelector(`.cam-grid-img[data-cam-id="${cid}"]`);
+              if (imgEl) {
+                const baseSnap = snapTemplate
+                  ? snapTemplate.replace("__CAM__", encodeURIComponent(cid))
+                  : (imgEl.getAttribute("src") || "").split("?")[0];
+                if (baseSnap) {
+                  imgEl.src = `${baseSnap}?t=${nowTs}`;
+                }
+              }
+            }
           });
+
+          if (simCams.length > 0) {
+            upsertWarningBanner(
+              "ahrSimulatedCameraBanner",
+              "Simulated Failover Video Active:",
+              `Camera(s) running on synthetic failover feed instead of live hardware (${simCams.join(", ")}).`,
+              false
+            );
+          } else {
+            removeBanner("ahrSimulatedCameraBanner");
+          }
+        }
+
+        if (hasRec && data.latest_detection) {
+          const det = data.latest_detection;
+          const pId = det.person_id || det.employee_id || "UNKNOWN";
+          const pName = det.person_name || det.name || (pId !== "UNKNOWN" ? pId : "Unknown Person");
+          const pType = String(det.person_type || (pId !== "UNKNOWN" ? "KNOWN" : "UNKNOWN")).toUpperCase();
+          const track = det.track_id !== undefined && det.track_id !== null ? String(det.track_id) : "-";
+          const conf = String(Math.max(0, Math.min(100, Math.round(Number(det.confidence || 0)))));
+          const camLabel = det.camera_name || det.camera_id || "Main Camera";
+          const sigParts = [pId, pName, pType, track, conf, camLabel];
+          if (det.event_id !== undefined && det.event_id !== null) sigParts.push(String(det.event_id));
+          if (det.detected_at) sigParts.push(String(det.detected_at));
+          const sig = sigParts.join("|");
+
+          updateDetectedPersonPanel(det);
+          if (sig !== lastDetectionSig) {
+            prependRecognitionLogRow(det);
+            lastDetectionSig = sig;
+          }
         }
       } catch (_) {
-        /* silent polling fallback */
+        recordPollFailure();
       }
-    }, 4000);
+    };
+
+    pollLiveStatus();
+    setInterval(pollLiveStatus, 4000);
   }
 
   /* ------------------------------------------------------------------------

@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import threading
+from collections import Counter
 
 import cv2
 import numpy as np
@@ -19,6 +20,7 @@ log = logging.getLogger("visionguard.recognition")
 
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 _YUNET_INPUT_SIZE = 320
+_EXPECTED_EMBEDDING_DIMS = {"sface": 128, "arcface_onnx": 512}
 # OpenCV 5.x's new graph engine can abort natively if concurrent threads mutate/run DNN graphs together.
 _OPENCV_DNN_LOCK = threading.RLock()
 
@@ -55,6 +57,12 @@ class StagedFaceRecognizer:
         self.low_light_luma_threshold = float(cfg.get("low_light_luma_threshold", 75.0))
 
         self.similarity_threshold = float(cfg.get("similarity_threshold", 0.38))
+        raw_small_thresh = cfg.get("small_gallery_similarity_threshold")
+        self.small_gallery_similarity_threshold = (
+            float(raw_small_thresh)
+            if raw_small_thresh is not None
+            else max(self.similarity_threshold, 0.50)
+        )
         self.margin_threshold = float(cfg.get("margin_threshold", 0.05))
         self.onnx_dir = cfg.get("onnx_dir") or _default_onnx_dir()
 
@@ -79,6 +87,9 @@ class StagedFaceRecognizer:
         self._ort_provider = None
         self.execution_provider = "CPU"
         self._gallery = {}  # employee_id -> list[np.ndarray]
+        self._gallery_matrix = None  # pre-stacked (M, d) float32 unit vectors
+        self._gallery_emp_ids = []  # employee_id per row of _gallery_matrix
+        self._gallery_snapshot = (0, 0)
 
         self.reload()
 
@@ -143,7 +154,20 @@ class StagedFaceRecognizer:
                         self.label_map = {str(k): str(v) for k, v in raw.items()}
                         break
                     except Exception:
-                        pass
+                        log.debug("Failed reading LBPH label_map %s", lm_path, exc_info=True)
+
+            if self.label_map and hasattr(self.db, "get_employee"):
+                orphaned = [
+                    f"{lbl}->{eid}"
+                    for lbl, eid in sorted(self.label_map.items())
+                    if self.db.get_employee(eid) is None
+                ]
+                if orphaned:
+                    log.warning(
+                        "Stale LBPH label_map entries without active employee records (%d): %s",
+                        len(orphaned),
+                        ", ".join(orphaned),
+                    )
 
             if trainer_path and os.path.exists(trainer_path):
                 rec.read(trainer_path)
@@ -251,14 +275,14 @@ class StagedFaceRecognizer:
             try:
                 import torch  # noqa: F401
             except Exception:
-                pass
+                log.debug("Optional torch preload skipped", exc_info=True)
             import onnxruntime as ort
 
             if hasattr(ort, "preload_dlls"):
                 try:
                     ort.preload_dlls()
                 except Exception:
-                    pass
+                    log.debug("ONNX Runtime DLL preload skipped", exc_info=True)
 
             sess_opts = ort.SessionOptions()
             sess_opts.log_severity_level = 3
@@ -441,47 +465,190 @@ class StagedFaceRecognizer:
 
         return None
 
+    def _rebuild_gallery_index_locked(self):
+        """Stack gallery vectors into a contiguous L2-normalized (M, d) float32 matrix."""
+        rows = []
+        emp_ids = []
+        target_dim = None
+        for eid, vecs in self._gallery.items():
+            for vec in vecs:
+                arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+                if arr.size == 0 or not np.all(np.isfinite(arr)):
+                    log.warning("Skipping non-finite or empty gallery vector for employee '%s'", eid)
+                    continue
+                norm = float(np.linalg.norm(arr))
+                if norm <= 1e-8:
+                    log.warning("Skipping zero-norm gallery vector for employee '%s'", eid)
+                    continue
+                if target_dim is None:
+                    target_dim = arr.size
+                elif arr.size != target_dim:
+                    log.warning(
+                        "Skipping mismatched gallery vector for employee '%s' (dim=%d, expected=%d)",
+                        eid,
+                        arr.size,
+                        target_dim,
+                    )
+                    continue
+                rows.append((arr / norm).astype(np.float32))
+                emp_ids.append(str(eid))
+        if rows:
+            self._gallery_matrix = np.vstack(rows).astype(np.float32, copy=False)
+            self._gallery_emp_ids = emp_ids
+        else:
+            self._gallery_matrix = None
+            self._gallery_emp_ids = []
+        self._gallery_snapshot = (len(self._gallery), sum(len(v) for v in self._gallery.values()))
+
     def _load_gallery(self, model_name):
-        gallery = {}
+        parsed = []
         if hasattr(self.db, "get_face_embeddings"):
             rows = self.db.get_face_embeddings(model_name=model_name)
             for r in rows:
-                eid = r["employee_id"]
-                vec = np.frombuffer(r["embedding"], dtype=np.float32).copy()
-                if vec.size > 0:
-                    gallery.setdefault(eid, []).append(vec)
+                eid = str(r["employee_id"])
+                raw = r.get("embedding")
+                if not raw:
+                    log.warning("Skipping empty embedding BLOB for employee '%s'", eid)
+                    continue
+                try:
+                    raw_bytes = bytes(raw)
+                except (TypeError, ValueError):
+                    log.warning("Skipping unreadable embedding BLOB for employee '%s'", eid)
+                    continue
+                if len(raw_bytes) == 0 or len(raw_bytes) % 4 != 0:
+                    log.warning(
+                        "Skipping corrupted embedding BLOB for employee '%s' (byte_len=%d)",
+                        eid,
+                        len(raw_bytes),
+                    )
+                    continue
+                vec = np.frombuffer(raw_bytes, dtype=np.float32).copy()
+                if vec.size == 0 or not np.all(np.isfinite(vec)):
+                    log.warning("Skipping non-finite embedding for employee '%s'", eid)
+                    continue
+                norm = float(np.linalg.norm(vec))
+                if norm <= 1e-8:
+                    log.warning("Skipping zero-norm embedding for employee '%s'", eid)
+                    continue
+                row_dim = r.get("dim")
+                if row_dim is not None:
+                    try:
+                        if vec.size != int(row_dim):
+                            log.warning(
+                                "Skipping embedding for employee '%s' (dim=%d != declared dim=%s)",
+                                eid,
+                                vec.size,
+                                row_dim,
+                            )
+                            continue
+                    except (TypeError, ValueError):
+                        log.warning("Skipping embedding with invalid declared dim=%r for '%s'", row_dim, eid)
+                        continue
+                parsed.append((eid, (vec / norm).astype(np.float32)))
+
+        expected_dim = _EXPECTED_EMBEDDING_DIMS.get(model_name)
+        if expected_dim is None and parsed:
+            expected_dim = Counter(v.size for _, v in parsed).most_common(1)[0][0]
+
+        gallery = {}
+        for eid, vec in parsed:
+            if expected_dim is not None and vec.size != expected_dim:
+                log.warning(
+                    "Skipping embedding for employee '%s' with mismatched dim=%d (expected=%d for model '%s')",
+                    eid,
+                    vec.size,
+                    expected_dim,
+                    model_name,
+                )
+                continue
+            gallery.setdefault(eid, []).append(vec)
+
         with self._infer_lock:
             self._gallery = gallery
+            self._rebuild_gallery_index_locked()
+
+    def _match_embedding_internal(self, query_vec):
+        """
+        Match embedding against gallery using vectorized cosine similarity, returning
+        (person_type, person_id, person_name, score, margin).
+        """
+        with self._infer_lock:
+            if not self._gallery:
+                return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0, None
+            snapshot = (len(self._gallery), sum(len(v) for v in self._gallery.values()))
+            if self._gallery_matrix is None or self._gallery_snapshot != snapshot:
+                self._rebuild_gallery_index_locked()
+            matrix = self._gallery_matrix
+            emp_ids = self._gallery_emp_ids
+            num_employees = len(self._gallery)
+
+        if query_vec is None or matrix is None or not emp_ids:
+            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0, None
+
+        q = np.asarray(query_vec, dtype=np.float32).reshape(-1)
+        if q.size == 0 or not np.all(np.isfinite(q)):
+            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0, None
+        q_norm = float(np.linalg.norm(q))
+        if q_norm <= 1e-8:
+            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0, None
+        q = (q / q_norm).astype(np.float32, copy=False)
+
+        if q.size != matrix.shape[1]:
+            log.warning(
+                "Query embedding dim=%d does not match gallery dim=%d; returning UNKNOWN",
+                q.size,
+                matrix.shape[1],
+            )
+            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0, None
+
+        try:
+            sims = matrix @ q
+        except Exception as exc:
+            log.warning("Vectorized gallery matmul failed: %s", exc)
+            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0, None
+
+        best_by_emp = {}
+        for idx, sim_val in enumerate(sims.tolist()):
+            eid = emp_ids[idx]
+            prev = best_by_emp.get(eid)
+            if prev is None or sim_val > prev:
+                best_by_emp[eid] = sim_val
+
+        scores = sorted(((score, eid) for eid, score in best_by_emp.items()), reverse=True)
+        if not scores:
+            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0, None
+
+        best_score, best_eid = scores[0]
+        second_score = scores[1][0] if len(scores) > 1 else -1.0
+        margin = round(float(best_score - second_score), 4) if len(scores) > 1 else None
+
+        effective_threshold = (
+            max(self.similarity_threshold, self.small_gallery_similarity_threshold)
+            if num_employees < 2
+            else self.similarity_threshold
+        )
+
+        if best_score < effective_threshold:
+            return "UNKNOWN", "UNKNOWN", "Unknown Person", float(best_score), margin
+
+        emp = self.db.get_employee(best_eid)
+        raw_active = emp.get("is_active", 1) if emp is not None else 0
+        is_active = 1 if raw_active is None else int(raw_active)
+        if emp is None or is_active == 0:
+            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0, margin
+
+        if len(scores) > 1 and (best_score - second_score) < self.margin_threshold:
+            return "UNCERTAIN", best_eid, emp["name"], round(float(best_score), 4), margin
+
+        return "KNOWN", best_eid, emp["name"], round(float(best_score), 4), margin
 
     def match_embedding(self, query_vec):
         """
         Match embedding against gallery using max similarity per employee,
-        requiring score >= similarity_threshold and best - second_best >= margin_threshold.
+        enforcing small-gallery floor when <2 employees and UNCERTAIN on small margin.
         """
-        with self._infer_lock:
-            gallery_items = list(self._gallery.items())
-        if query_vec is None or not gallery_items:
-            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
-
-        scores = []
-        for eid, vecs in gallery_items:
-            best_for_emp = max(_cosine_similarity(query_vec, v) for v in vecs)
-            scores.append((best_for_emp, eid))
-        scores.sort(reverse=True)
-
-        best_score, best_eid = scores[0]
-        second_score = scores[1][0] if len(scores) > 1 else -1.0
-
-        if best_score < self.similarity_threshold:
-            return "UNKNOWN", "UNKNOWN", "Unknown Person", float(best_score)
-        if len(scores) > 1 and (best_score - second_score) < self.margin_threshold:
-            return "UNKNOWN", "UNKNOWN", "Unknown Person", float(best_score)
-
-        emp = self.db.get_employee(best_eid)
-        if emp is None or int(emp.get("is_active", 1) or 1) == 0:
-            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
-
-        return "KNOWN", best_eid, emp["name"], round(float(best_score), 4)
+        p_type, p_id, p_name, score, _ = self._match_embedding_internal(query_vec)
+        return p_type, p_id, p_name, score
 
     def rebuild_embeddings(self, face_db_dir=None, incremental=False):
         """
@@ -580,22 +747,83 @@ class StagedFaceRecognizer:
                 quality_score=1.0,
                 source_file=str(source_file or ""),
             )
-        self._gallery.setdefault(str(employee_id), []).append(vec)
+        with self._infer_lock:
+            if not np.all(np.isfinite(vec)) or float(np.linalg.norm(vec)) <= 1e-8:
+                return False
+            if self._gallery_matrix is not None and vec.size != self._gallery_matrix.shape[1]:
+                log.warning(
+                    "Skipping add_gallery_embedding for '%s': dim=%d != gallery dim=%d",
+                    employee_id,
+                    vec.size,
+                    self._gallery_matrix.shape[1],
+                )
+                return False
+            self._gallery.setdefault(str(employee_id), []).append(vec)
+            self._rebuild_gallery_index_locked()
         return True
 
-    def recognize_crop(self, bgr_crop):
-        """Recognize a person inside a BGR bounding-box crop."""
+    def recognize_crop_detailed(self, bgr_crop):
+        """Recognize a person in a BGR crop and return result dict with backend and margin attribution."""
         if bgr_crop is None or getattr(bgr_crop, "size", 0) == 0:
-            return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
+            return {
+                "person_type": "UNKNOWN",
+                "person_id": "UNKNOWN",
+                "person_name": "Unknown Person",
+                "score": 0.0,
+                "backend": self.active_backend,
+                "margin": None,
+            }
         if self.active_backend in ("sface", "arcface_onnx"):
             vec = self.extract_embedding(bgr_crop, allow_unaligned=False)
             if vec is None:
-                return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
-            res = self.match_embedding(vec)
-            if res[0] == "KNOWN":
-                return res
-            # Fallback to LBPH if gallery is empty for embedding backend
+                return {
+                    "person_type": "UNKNOWN",
+                    "person_id": "UNKNOWN",
+                    "person_name": "Unknown Person",
+                    "score": 0.0,
+                    "backend": self.active_backend,
+                    "margin": None,
+                }
+            p_type, p_id, p_name, score, margin = self._match_embedding_internal(vec)
+            if p_type == "KNOWN":
+                return {
+                    "person_type": p_type,
+                    "person_id": p_id,
+                    "person_name": p_name,
+                    "score": score,
+                    "backend": self.active_backend,
+                    "margin": margin,
+                }
             if not self._gallery:
-                return self._recognize_lbph(bgr_crop)
-            return res
-        return self._recognize_lbph(bgr_crop)
+                lbph_type, lbph_id, lbph_name, lbph_score = self._recognize_lbph(bgr_crop)
+                return {
+                    "person_type": lbph_type,
+                    "person_id": lbph_id,
+                    "person_name": lbph_name,
+                    "score": lbph_score,
+                    "backend": "lbph" if lbph_type == "KNOWN" else self.active_backend,
+                    "margin": None,
+                }
+            return {
+                "person_type": p_type,
+                "person_id": p_id,
+                "person_name": p_name,
+                "score": score,
+                "backend": self.active_backend,
+                "margin": margin,
+            }
+
+        p_type, p_id, p_name, score = self._recognize_lbph(bgr_crop)
+        return {
+            "person_type": p_type,
+            "person_id": p_id,
+            "person_name": p_name,
+            "score": score,
+            "backend": self.active_backend,
+            "margin": None,
+        }
+
+    def recognize_crop(self, bgr_crop):
+        """Recognize a person inside a BGR bounding-box crop."""
+        detail = self.recognize_crop_detailed(bgr_crop)
+        return detail["person_type"], detail["person_id"], detail["person_name"], detail["score"]

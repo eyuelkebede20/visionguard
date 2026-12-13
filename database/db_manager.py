@@ -1,8 +1,12 @@
 import json
+import logging
 import os
 import re
 import sqlite3
+import time
 from datetime import datetime, timedelta
+
+log = logging.getLogger("visionguard.db_manager")
 
 # Canonical project and application directory paths (CWD-independent)
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -221,12 +225,27 @@ def load_settings(strict_env=False):
                         defaults[k].update(v)
                     else:
                         defaults[k] = v
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Failed to load settings from %s: %s", cfg_path, exc, exc_info=True)
 
     if strict_env:
         defaults["cameras"] = validate_camera_configs(defaults, strict=True)
     return defaults
+
+
+class DatabaseConnectionError(RuntimeError):
+    """Raised when acquiring a SQLite or PostgreSQL database connection fails."""
+
+
+def _sanitize_db_error(exc, database_url=""):
+    """Strip credentials from database connection errors before logging or raising."""
+    msg = str(exc) if exc is not None else "unknown database error"
+    msg = re.sub(r"(://[^:/@]+:)([^/@]+)(@)", r"\1***\3", msg)
+    if database_url:
+        masked_url = mask_camera_source(database_url)
+        if database_url in msg:
+            msg = msg.replace(database_url, masked_url)
+    return msg
 
 
 class DuplicatePersonError(ValueError):
@@ -269,6 +288,19 @@ def _replace_qmarks_with_percent_s(sql):
     return "".join(out)
 
 
+POSTGRES_SERIAL_TABLES = frozenset(
+    {
+        "attendance",
+        "occupancy_events",
+        "pending_snapshots",
+        "security_alerts",
+        "audit_logs",
+        "app_users",
+        "face_embeddings",
+    }
+)
+
+
 def _translate_sql_for_postgres(sql):
     """Translate SQLite DDL/DML syntax in DatabaseManager to valid PostgreSQL SQL."""
     stripped = sql.strip()
@@ -291,15 +323,7 @@ def _translate_sql_for_postgres(sql):
     wants_id = False
     if upper.startswith("INSERT INTO ") and "RETURNING " not in upper:
         tbl_match = re.match(r"INSERT\s+INTO\s+([a-zA-Z0-9_]+)", stripped, flags=re.IGNORECASE)
-        if tbl_match and tbl_match.group(1).lower() in {
-            "attendance",
-            "occupancy_events",
-            "pending_snapshots",
-            "security_alerts",
-            "audit_logs",
-            "app_users",
-            "face_embeddings",
-        }:
+        if tbl_match and tbl_match.group(1).lower() in POSTGRES_SERIAL_TABLES:
             pg_sql = pg_sql.rstrip().rstrip(";") + " RETURNING id"
             wants_id = True
     return pg_sql, wants_id
@@ -415,19 +439,36 @@ class DatabaseManager:
 
     def get_connection(self):
         """Create and return a configured database connection (PostgreSQL or SQLite WAL)."""
-        if self.is_postgres:
-            import psycopg2
+        last_exc = None
+        for attempt in range(2):
+            try:
+                if self.is_postgres:
+                    import psycopg2
 
-            raw_conn = psycopg2.connect(self.database_url, connect_timeout=15)
-            return ManagedConnection(PostgresConnectionWrapper(raw_conn))
+                    raw_conn = psycopg2.connect(self.database_url, connect_timeout=15)
+                    return ManagedConnection(PostgresConnectionWrapper(raw_conn))
 
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 10000;")
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA foreign_keys = ON;")
-        return ManagedConnection(conn)
+                conn = sqlite3.connect(self.db_path, timeout=30.0)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout = 10000;")
+                conn.execute("PRAGMA journal_mode = WAL;")
+                conn.execute("PRAGMA synchronous = NORMAL;")
+                # Historical attendance/occupancy/embedding rows intentionally omit strict
+                # FOREIGN KEY clauses so audit trails and edge-sync replays can precede or
+                # outlive employee records; use audit_referential_integrity() to inspect.
+                conn.execute("PRAGMA foreign_keys = ON;")
+                return ManagedConnection(conn)
+            except Exception as exc:
+                last_exc = exc
+                sanitized = _sanitize_db_error(exc, self.database_url)
+                if attempt == 0:
+                    log.warning("%s connection attempt 1 failed (%s); retrying briefly", self.backend_name, sanitized)
+                    time.sleep(0.1)
+                else:
+                    log.error("%s connection failed after retry: %s", self.backend_name, sanitized)
+        raise DatabaseConnectionError(
+            f"{self.backend_name} connection failed: {_sanitize_db_error(last_exc, self.database_url)}"
+        ) from last_exc
 
     def get_table_columns(self, table_name):
         """Return column names for a table across both SQLite and PostgreSQL."""
@@ -455,7 +496,9 @@ class DatabaseManager:
                 department TEXT,
                 position TEXT,
                 is_active INTEGER DEFAULT 1,
-                deleted_at TEXT
+                deleted_at TEXT,
+                consent_recorded_at TEXT,
+                retention_days INTEGER DEFAULT 365
             )
             """)
 
@@ -579,6 +622,7 @@ class DatabaseManager:
                 model_name TEXT NOT NULL,
                 model_version TEXT NOT NULL,
                 embedding BLOB NOT NULL,
+                dim INTEGER,
                 quality_score REAL,
                 source_file TEXT,
                 created_at TEXT NOT NULL
@@ -608,6 +652,8 @@ class DatabaseManager:
             "employees": (
                 ("is_active", "ALTER TABLE employees ADD COLUMN is_active INTEGER DEFAULT 1"),
                 ("deleted_at", "ALTER TABLE employees ADD COLUMN deleted_at TEXT"),
+                ("consent_recorded_at", "ALTER TABLE employees ADD COLUMN consent_recorded_at TEXT"),
+                ("retention_days", "ALTER TABLE employees ADD COLUMN retention_days INTEGER DEFAULT 365"),
             ),
             "attendance": (
                 ("camera_id", "ALTER TABLE attendance ADD COLUMN camera_id TEXT"),
@@ -628,6 +674,9 @@ class DatabaseManager:
                 ("edge_row_id", "ALTER TABLE security_alerts ADD COLUMN edge_row_id INTEGER"),
                 ("camera_id", "ALTER TABLE security_alerts ADD COLUMN camera_id TEXT"),
                 ("camera_name", "ALTER TABLE security_alerts ADD COLUMN camera_name TEXT"),
+            ),
+            "face_embeddings": (
+                ("dim", "ALTER TABLE face_embeddings ADD COLUMN dim INTEGER"),
             ),
         }
         for table_name, cols_ddl in migrations.items():
@@ -975,7 +1024,25 @@ class DatabaseManager:
         clean_pos = str(position or "").strip()
         if not clean_id:
             raise ValueError("Employee ID is required.")
+        norm_name = self._normalize_text(clean_name)
         with self.get_connection() as conn:
+            if norm_name and int(is_active or 0) == 1:
+                other_rows = conn.execute(
+                    "SELECT employee_id, name FROM employees WHERE LOWER(employee_id) != LOWER(?) AND COALESCE(is_active, 1) = 1",
+                    (clean_id,),
+                ).fetchall()
+                collisions = [
+                    r["employee_id"]
+                    for r in other_rows
+                    if self._normalize_text(r["name"]) == norm_name
+                ]
+                if collisions:
+                    log.warning(
+                        "upsert_employee name collision for %s ('%s'): matches existing active employee(s) %s",
+                        clean_id,
+                        clean_name,
+                        ", ".join(collisions),
+                    )
             conn.execute(
                 """
                 INSERT INTO employees (employee_id, name, department, position, is_active)
@@ -988,6 +1055,153 @@ class DatabaseManager:
                 """,
                 (clean_id, clean_name, clean_dept, clean_pos, int(is_active)),
             )
+
+    def record_employee_consent(self, employee_id, retention_days=None, consent_recorded_at=None):
+        """Record biometric consent timestamp and optional retention window (days) for an employee."""
+        clean_id = (employee_id or "").strip()
+        if not clean_id:
+            raise ValueError("Employee ID is required to record consent.")
+        ts = consent_recorded_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if retention_days is not None:
+            ret_val = int(retention_days)
+            if ret_val <= 0:
+                raise ValueError("retention_days must be a positive integer.")
+        else:
+            ret_val = None
+
+        with self.get_connection() as conn:
+            existing = conn.execute(
+                "SELECT employee_id, retention_days FROM employees WHERE LOWER(employee_id) = LOWER(?)",
+                (clean_id,),
+            ).fetchone()
+            if not existing:
+                return None
+            canonical_id = existing["employee_id"]
+            effective_retention = ret_val if ret_val is not None else int(existing["retention_days"] or 365)
+            conn.execute(
+                """
+                UPDATE employees
+                SET consent_recorded_at = ?, retention_days = ?
+                WHERE employee_id = ?
+                """,
+                (ts, effective_retention, canonical_id),
+            )
+        return {
+            "employee_id": canonical_id,
+            "consent_recorded_at": ts,
+            "retention_days": effective_retention,
+        }
+
+    def get_stale_biometric_employees(self, default_retention_days=365, reference_time=None):
+        """
+        Return employees whose biometric/consent/soft-delete retention period has expired.
+        """
+        if isinstance(reference_time, str):
+            ref_dt = self._parse_summary_timestamp(reference_time) or datetime.now()
+        else:
+            ref_dt = reference_time or datetime.now()
+
+        with self.get_connection() as conn:
+            employees = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM employees ORDER BY employee_id ASC").fetchall()
+            ]
+            emb_rows = conn.execute(
+                """
+                SELECT employee_id, MAX(created_at) AS last_emb_at, COUNT(*) AS emb_count
+                FROM face_embeddings
+                GROUP BY employee_id
+                """
+            ).fetchall()
+
+        emb_map = {
+            r["employee_id"]: {
+                "last_emb_at": r["last_emb_at"],
+                "emb_count": int(r["emb_count"] or 0),
+            }
+            for r in emb_rows
+        }
+
+        stale = []
+        for emp in employees:
+            eid = emp["employee_id"]
+            eff_retention = int(emp.get("retention_days") or default_retention_days)
+            cutoff = ref_dt - timedelta(days=eff_retention)
+            emb_info = emb_map.get(eid, {"last_emb_at": None, "emb_count": 0})
+
+            deleted_dt = self._parse_summary_timestamp(emp.get("deleted_at"))
+            consent_dt = self._parse_summary_timestamp(emp.get("consent_recorded_at"))
+            last_emb_dt = self._parse_summary_timestamp(emb_info["last_emb_at"])
+
+            stale_reason = None
+            if int(emp.get("is_active", 1) or 0) == 0 and deleted_dt is not None and deleted_dt <= cutoff:
+                stale_reason = "deleted_retention_expired"
+            elif consent_dt is not None and consent_dt <= cutoff:
+                stale_reason = "consent_retention_expired"
+            elif consent_dt is None and last_emb_dt is not None and last_emb_dt <= cutoff:
+                stale_reason = "embedding_retention_expired"
+
+            if stale_reason:
+                item = dict(emp)
+                item["effective_retention_days"] = eff_retention
+                item["stale_reason"] = stale_reason
+                item["embedding_count"] = emb_info["emb_count"]
+                item["last_embedding_at"] = emb_info["last_emb_at"]
+                stale.append(item)
+        return stale
+
+    def audit_referential_integrity(self):
+        """
+        Inspect operational tables for orphaned employee_id/person_id references.
+        Strict DB foreign keys are intentionally omitted so historical audit rows and
+        out-of-order edge-sync replays succeed; this helper surfaces orphans on demand.
+        """
+        with self.get_connection() as conn:
+            att_rows = conn.execute(
+                """
+                SELECT DISTINCT a.employee_id
+                FROM attendance a
+                LEFT JOIN employees e ON a.employee_id = e.employee_id
+                WHERE e.employee_id IS NULL
+                ORDER BY a.employee_id ASC
+                """
+            ).fetchall()
+            emb_rows = conn.execute(
+                """
+                SELECT DISTINCT f.employee_id
+                FROM face_embeddings f
+                LEFT JOIN employees e ON f.employee_id = e.employee_id
+                WHERE e.employee_id IS NULL
+                ORDER BY f.employee_id ASC
+                """
+            ).fetchall()
+            occ_rows = conn.execute(
+                """
+                SELECT DISTINCT o.person_id
+                FROM occupancy_events o
+                LEFT JOIN employees e ON o.person_id = e.employee_id
+                WHERE o.person_type = 'KNOWN'
+                  AND COALESCE(o.person_id, '') != ''
+                  AND o.person_id != 'UNKNOWN'
+                  AND e.employee_id IS NULL
+                ORDER BY o.person_id ASC
+                """
+            ).fetchall()
+
+        att_ids = [r[0] for r in att_rows]
+        emb_ids = [r[0] for r in emb_rows]
+        occ_ids = [r[0] for r in occ_rows]
+        return {
+            "clean": not (att_ids or emb_ids or occ_ids),
+            "orphaned_attendance_ids": att_ids,
+            "orphaned_embedding_ids": emb_ids,
+            "orphaned_occupancy_person_ids": occ_ids,
+            "counts": {
+                "attendance": len(att_ids),
+                "face_embeddings": len(emb_ids),
+                "occupancy_events": len(occ_ids),
+            },
+        }
 
     def soft_delete_employee(self, employee_id):
         """Mark an employee inactive while preserving historical attendance/occupancy records."""
@@ -1458,7 +1672,8 @@ class DatabaseManager:
             t_thr = datetime.strptime(str(late_threshold).strip(), "%H:%M:%S")
             diff_sec = (t_arr - t_thr).total_seconds()
             return int(diff_sec // 60) if diff_sec > 0 else 0
-        except Exception:
+        except (TypeError, ValueError) as exc:
+            log.debug("Could not parse late minutes for arrival=%r: %s", arrival_time_str, exc)
             return 0
 
     def get_attendance_records(
@@ -1958,20 +2173,32 @@ class DatabaseManager:
     # -------------------------------------------------------------------------
     # FACE EMBEDDINGS GALLERY STORAGE (STAGED RECOGNITION)
     # -------------------------------------------------------------------------
-    def save_face_embedding(self, employee_id, model_name, model_version, embedding_bytes, quality_score=1.0, source_file=""):
+    def save_face_embedding(
+        self,
+        employee_id,
+        model_name,
+        model_version,
+        embedding_bytes,
+        quality_score=1.0,
+        source_file="",
+        dim=None,
+    ):
         created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        raw_bytes = bytes(embedding_bytes)
+        computed_dim = int(dim) if dim is not None else (len(raw_bytes) // 4)
         with self.get_connection() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO face_embeddings (
-                    employee_id, model_name, model_version, embedding, quality_score, source_file, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    employee_id, model_name, model_version, embedding, dim, quality_score, source_file, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(employee_id),
                     str(model_name),
                     str(model_version),
-                    bytes(embedding_bytes),
+                    raw_bytes,
+                    computed_dim,
                     float(quality_score or 0.0),
                     str(source_file or ""),
                     created_at,
@@ -1990,7 +2217,80 @@ class DatabaseManager:
             params.append(str(employee_id))
         sql += " ORDER BY id ASC"
         with self.get_connection() as conn:
-            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+            rows = []
+            for r in conn.execute(sql, params).fetchall():
+                item = dict(r)
+                if item.get("dim") is None and item.get("embedding") is not None:
+                    item["dim"] = len(bytes(item["embedding"])) // 4
+                rows.append(item)
+            return rows
+
+    def find_similar_employee_embedding(
+        self,
+        query_vec,
+        model_name="sface",
+        threshold=0.52,
+        exclude_employee_id=None,
+    ):
+        """
+        Compare a candidate float32 embedding against stored active employee embeddings
+        to detect potential duplicate-person enrollments across different IDs.
+        """
+        if query_vec is None:
+            return []
+        import numpy as np
+
+        q = np.asarray(query_vec, dtype=np.float32).ravel()
+        q_norm = float(np.linalg.norm(q))
+        if q.size == 0 or q_norm <= 1e-8:
+            return []
+        q = q / q_norm
+
+        exclude_norm = str(exclude_employee_id).strip().lower() if exclude_employee_id else None
+        rows = self.get_face_embeddings(model_name=model_name)
+        best_by_emp = {}
+
+        for row in rows:
+            eid = str(row.get("employee_id") or "")
+            if not eid or (exclude_norm and eid.strip().lower() == exclude_norm):
+                continue
+            raw_emb = row.get("embedding")
+            if not raw_emb:
+                continue
+            expected_dim = row.get("dim")
+            vec = np.frombuffer(bytes(raw_emb), dtype=np.float32)
+            if expected_dim is not None and vec.size != int(expected_dim):
+                log.warning("Skipping embedding id=%s for %s: dim mismatch (%s vs %s)", row.get("id"), eid, vec.size, expected_dim)
+                continue
+            if vec.size != q.size:
+                log.debug("Skipping embedding id=%s for %s: size %s != query size %s", row.get("id"), eid, vec.size, q.size)
+                continue
+            v_norm = float(np.linalg.norm(vec))
+            if v_norm <= 1e-8:
+                continue
+            sim = float(np.dot(q, vec / v_norm))
+            if eid not in best_by_emp or sim > best_by_emp[eid]:
+                best_by_emp[eid] = sim
+
+        matches = []
+        thr = float(threshold)
+        for eid, sim in best_by_emp.items():
+            if sim < thr:
+                continue
+            emp = self.get_employee(eid)
+            if emp is None:
+                continue
+            matches.append(
+                {
+                    "employee_id": eid,
+                    "name": emp.get("name", ""),
+                    "department": emp.get("department", ""),
+                    "position": emp.get("position", ""),
+                    "similarity": round(sim, 4),
+                }
+            )
+        matches.sort(key=lambda item: item["similarity"], reverse=True)
+        return matches
 
     def clear_face_embeddings(self, model_name=None, employee_id=None):
         sql = "DELETE FROM face_embeddings WHERE 1=1"
@@ -2077,11 +2377,13 @@ class DatabaseManager:
             for tbl in table_names:
                 try:
                     counts[tbl] = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
-                except Exception:
+                except Exception as exc:
+                    log.debug("Failed to count rows in table %s: %s", tbl, exc)
                     counts[tbl] = 0
             try:
                 counts["app_users"] = conn.execute("SELECT COUNT(*) FROM app_users").fetchone()[0]
-            except Exception:
+            except Exception as exc:
+                log.debug("Failed to count rows in table app_users: %s", exc)
                 counts["app_users"] = 0
         return counts
 

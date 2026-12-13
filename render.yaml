@@ -38,7 +38,21 @@ services:
         value: "INFO"
       - key: BACKUP_CHECK_INTERVAL_SEC
         value: "3600"
+      # Persistent Storage Guidance (P5):
+      # Render free-tier instances use ephemeral disk storage, so face photos in
+      # /app/face_database and model files in /app/models are lost on redeploy.
+      # To persist biometric uploads and models, upgrade to plan: starter (or above),
+      # uncomment the disk block below, and set PERSISTENT_STORAGE_DIR:
+      # - key: PERSISTENT_STORAGE_DIR
+      #   value: /var/data
       - key: DATABASE_URL
         fromDatabase:
           name: visionguard-db
           property: connectionString
+    # Persistent Disk Configuration (requires plan: starter or higher on Render):
+    # Mounts persistent storage for /app/face_database and /app/models via PERSISTENT_STORAGE_DIR=/var/data
+    # (or mount directly to /app/face_database if only storing uploaded face datasets).
+    # disk:
+    #   name: visionguard-storage
+    #   mountPath: /var/data
+    #   sizeGB: 5

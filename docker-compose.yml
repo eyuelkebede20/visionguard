@@ -29,13 +29,13 @@ services:
     env_file:
       - .env
     environment:
+      # Note: Dockerfile sets CLOUD_DASHBOARD_ONLY=1, which disables local cameras / MultiCameraManager.
       DATABASE_URL: postgresql://${POSTGRES_USER:-visionguard_user}:${POSTGRES_PASSWORD:-ChangeMeStrongPostgresPass99}@db:5432/${POSTGRES_DB:-visionguard}
       FLASK_HOST: 0.0.0.0
       FLASK_PORT: 5000
       FORCE_HTTPS: ${FORCE_HTTPS:-1}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-1}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      CAMERA_SOURCE: ${CAMERA_SOURCE:-0}
     volumes:
       - ./face_database:/app/face_database
       - ./models:/app/models

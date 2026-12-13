@@ -1,9 +1,8 @@
 """
-Attendance Analytics & Reporting GUI
-====================================
-Provides daily attendance KPIs, late arrival detection & late minutes calculation,
-absent employee reporting, multi-criteria filtering (Name, ID, Department, Status, Search),
-status badges, and CSV export.
+Attendance Analytics & Reporting GUI [LEGACY / DEPRECATED]
+========================================================
+Legacy Tkinter desktop viewer superseded by the Flask web console (/attendance).
+Retained for backwards compatibility with main.py; queries DatabaseManager directly.
 """
 
 import csv

@@ -1,8 +1,8 @@
 """
-Security Alerts & Unknown Visitor Monitoring GUI
-================================================
-Displays unknown person alerts, capacity threshold warnings, pending snapshots,
-and provides alert acknowledgement/dismissal workflows and CSV export.
+Security Alerts & Unknown Visitor Monitoring GUI [LEGACY / DEPRECATED]
+======================================================================
+Legacy Tkinter desktop viewer superseded by the Flask web console (/security-alerts).
+Retained for backwards compatibility with main.py; queries DatabaseManager directly.
 """
 
 import csv

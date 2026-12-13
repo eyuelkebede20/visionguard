@@ -4,11 +4,12 @@
 .EXAMPLE
     .\backup_restore.ps1 -Action Backup
     .\backup_restore.ps1 -Action List
-    .\backup_restore.ps1 -Action Verify -BackupFile .\database\backups\system_backup_manual_20261206.db
-    .\backup_restore.ps1 -Action Restore -BackupFile .\database\backups\system_backup_manual_20261206.db
+    .\backup_restore.ps1 -Action Verify -BackupFile .\database\backups\system_backup_manual_20261206.zip
+    .\backup_restore.ps1 -Action Restore -BackupFile .\database\backups\system_backup_manual_20261206.zip
+    .\backup_restore.ps1 -Action Drill
 #>
 param(
-    [ValidateSet("Backup", "Restore", "List", "Verify")]
+    [ValidateSet("Backup", "Restore", "List", "Verify", "Drill")]
     [string]$Action = "Backup",
     [string]$BackupFile = "",
     [string]$Tag = "cli"
@@ -72,6 +73,21 @@ from database.backup_manager import BackupManager
 mgr = BackupManager()
 res = mgr.restore_database(r'$Resolved')
 print(res)
+assert res.get('status') == 'SUCCESS', res
+"
+    }
+    "Drill" {
+        $Resolved = ""
+        if ($BackupFile) {
+            $Resolved = (Resolve-Path $BackupFile).Path
+        }
+        & $PythonExe -c "
+import json
+from database.backup_manager import BackupManager
+mgr = BackupManager()
+target = r'$Resolved' or None
+res = mgr.verify_restore_drill(target)
+print(json.dumps(res, indent=2, default=str))
 assert res.get('status') == 'SUCCESS', res
 "
     }

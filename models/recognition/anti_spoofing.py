@@ -1,11 +1,17 @@
 """
-Passive Anti-Spoofing / Liveness Detection
-==========================================
-Evaluates face crops and track motion history for presentation attacks
-(printed photos, digital screen replays, and static cutouts):
-1. High-frequency FFT texture & Laplacian sharpness analysis
+Heuristic Spoof-Resistance Check (NOT Certified PAD / Liveness Detection)
+=======================================================================
+Advisory heuristic spoof-resistance filter that scores face crops and track
+motion history using classical image-processing signals:
+1. Laplacian sharpness & high-frequency FFT texture ratio
 2. Screen glare / specular clipping ratio in HSV color space
 3. Multi-frame micro-motion consistency across tracked bounding boxes
+
+IMPORTANT: This module is a lightweight heuristic spoof-resistance check and is
+NOT certified Presentation Attack Detection (PAD) or ISO/IEC 30107 biometric
+liveness detection. High-quality glare-free printed photos or controlled screen
+replays may pass these heuristics; do not rely on it alone for security-critical
+or unattended access-control decisions.
 """
 
 import cv2
@@ -20,7 +26,11 @@ def check_face_liveness(
     min_high_freq_ratio=0.08,
 ):
     """
-    Evaluate whether a detected person/face crop represents a live subject.
+    Run heuristic spoof-resistance checks (sharpness, FFT frequency ratio, HSV glare,
+    and track micro-motion) on a detected person/face crop.
+
+    Note: This is an advisory heuristic spoof-resistance check and NOT certified
+    PAD/liveness detection.
 
     Returns (is_live: bool, liveness_score: float [0-1], reason: str).
     """

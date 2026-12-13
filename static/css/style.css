@@ -868,3 +868,24 @@ body.sidebar-collapsed .app-main {
     transition: none;
   }
 }
+
+/* ==========================================================================
+   Backend Attribution Badges, Focus Outlines & Live Telemetry Banners
+   ========================================================================== */
+
+.backend-badge {
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.cam-grid-tile:focus-visible,
+[data-recognition-row]:focus-visible {
+  outline: 2px solid var(--ahr-accent);
+  outline-offset: -2px;
+}
+
+.ahr-telemetry-banner {
+  border-left: 4px solid var(--ahr-warning);
+}

@@ -1,9 +1,8 @@
 """
-Executive Management Dashboard
-==============================
-Displays institutional KPIs (Total Employees, Present Today, Absent Today,
-Current Occupancy, Attendance Rate %, Active Alerts) and department-level
-attendance breakdown with search and CSV export.
+Executive Management Dashboard [LEGACY / DEPRECATED]
+====================================================
+Legacy Tkinter desktop viewer superseded by the Flask web console (/dashboard).
+Retained for backwards compatibility with main.py; queries DatabaseManager directly.
 """
 
 import csv

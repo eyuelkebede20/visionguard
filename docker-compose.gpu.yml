@@ -18,7 +18,7 @@ services:
       MULTI_CAMERA_ENABLED: 1
       NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
-      REQUIRE_GPU: ${REQUIRE_GPU:-0}
+      REQUIRE_GPU: ${REQUIRE_GPU:-1}
       PUID: ${PUID:-1000}
       PGID: ${PGID:-1000}
     ports:

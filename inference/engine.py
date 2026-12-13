@@ -33,6 +33,7 @@ class InferenceEngine:
         self._lock = threading.Lock()
         self.model = YOLO(self.model_path)
         self.oom_fallbacks = 0
+        self._trackers_by_key = {}
         self._use_quantize_arg = self._detect_quantize_support()
 
     @staticmethod
@@ -42,6 +43,7 @@ class InferenceEngine:
 
             return "quantize" in DEFAULT_CFG_DICT
         except Exception:
+            log.debug("Failed to probe Ultralytics quantize support", exc_info=True)
             return False
 
     def _precision_kwargs(self, use_half):
@@ -63,7 +65,7 @@ class InferenceEngine:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
         except Exception:
-            pass
+            log.debug("CUDA cache clear skipped", exc_info=True)
 
     def warmup(self, width=640, height=480):
         """Run a single dummy inference so weights/CUDA kernels initialize upfront."""
@@ -100,8 +102,18 @@ class InferenceEngine:
             self.half = False
             return fn("cpu", False, smaller)
 
-    def track(self, frame, conf=None, iou=None, imgsz=None, classes=(0,), tracker="bytetrack.yaml", persist=True):
-        """Run person detection + ByteTrack tracking with OOM safety."""
+    def track(
+        self,
+        frame,
+        conf=None,
+        iou=None,
+        imgsz=None,
+        classes=(0,),
+        tracker="bytetrack.yaml",
+        persist=True,
+        tracker_key=None,
+    ):
+        """Run person detection + ByteTrack tracking with OOM safety and optional per-camera tracker isolation."""
         eff_conf = self.conf if conf is None else float(conf)
         eff_iou = self.iou if iou is None else float(iou)
         eff_imgsz = self.imgsz if imgsz is None else int(imgsz)
@@ -122,7 +134,23 @@ class InferenceEngine:
             )
 
         with self._lock:
-            return self._run_with_oom_fallback(_invoke, eff_imgsz)
+            if tracker_key is not None:
+                predictor = getattr(self.model, "predictor", None)
+                if predictor is not None:
+                    if tracker_key in self._trackers_by_key:
+                        predictor.trackers = self._trackers_by_key[tracker_key]
+                    else:
+                        predictor.trackers = []
+                        if hasattr(predictor, "vid_path"):
+                            predictor.vid_path = [""]
+
+            res = self._run_with_oom_fallback(_invoke, eff_imgsz)
+
+            if tracker_key is not None:
+                predictor = getattr(self.model, "predictor", None)
+                if predictor is not None and hasattr(predictor, "trackers"):
+                    self._trackers_by_key[tracker_key] = list(predictor.trackers)
+            return res
 
     def predict(self, source, conf=None, iou=None, imgsz=None, classes=(0,)):
         """Run detection without stateful tracking (supports single frame or batch list)."""

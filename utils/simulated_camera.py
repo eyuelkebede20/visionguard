@@ -1,6 +1,7 @@
 """Shared failover simulated camera stream used by both Flask and Tkinter entrypoints."""
 
 import os
+import time
 from datetime import datetime
 
 import cv2
@@ -19,6 +20,8 @@ class SimulatedCamera:
         self.height = int(height)
         self.label = label
         self.is_open = True
+        self.is_simulated = True
+        self.started_at = time.time()
         self.person_y = -40
         self.dir_y = 3
         self.pw, self.ph = 180, 280

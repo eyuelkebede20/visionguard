@@ -96,6 +96,8 @@ class CameraPipeline:
         target_fps=15,
         inference_device="auto",
         half_precision=True,
+        shared_engine=None,
+        shared_face_recognizer=None,
     ):
         self.cfg = dict(cam_cfg)
         self.camera_id = self.cfg["id"]
@@ -120,6 +122,8 @@ class CameraPipeline:
             coordinator=coordinator,
             db_writer=db_writer,
             flow_counting_enabled=cam_cfg.get("flow_counting_enabled"),
+            shared_engine=shared_engine,
+            shared_face_recognizer=shared_face_recognizer,
         )
 
         self._stop_event = threading.Event()
@@ -144,6 +148,11 @@ class CameraPipeline:
         if self._thread is not None:
             self._thread.join(timeout=timeout)
             self._thread = None
+        if hasattr(self.tracker, "shutdown"):
+            try:
+                self.tracker.shutdown(timeout=min(2.0, float(timeout)))
+            except Exception:
+                log.warning("Tracker shutdown warning on camera '%s'", self.camera_id, exc_info=True)
 
     def reload_face_model(self):
         if hasattr(self.tracker, "refresh_face_gallery"):

@@ -11,7 +11,13 @@
   {% set events = recognition_events|default([]) %}
   {% set active_det = current_detection|default(events[0] if events|length > 0 else {}) %}
   {% set det_conf = (active_det.confidence|default(0)|float)|round|int %}
-  {% set det_known = (active_det.person_type|default('UNKNOWN')|upper == 'KNOWN') %}
+  {% set det_type = active_det.person_type|default('UNKNOWN')|upper %}
+  {% set has_active_det = (active_det|length > 0) %}
+  {% set det_known = (det_type == 'KNOWN') %}
+  {% set det_uncertain = (det_type == 'UNCERTAIN') %}
+  {% set rec_backend = (recognition_config.backend|default('lbph'))|lower if recognition_config is defined else 'lbph' %}
+  {% set det_backend_raw = (active_det.backend|default(rec_backend))|lower %}
+  {% set det_backend_label = 'SFace' if det_backend_raw == 'sface' else ('ArcFace' if det_backend_raw in ('arcface_onnx', 'arcface') else 'LBPH') %}
 
   <div class="row g-4 mb-4">
     <!-- Live Camera Feed (8 cols) -->
@@ -59,78 +65,15 @@
         </div>
 
         <div class="p-3 flex-grow-1 d-flex flex-column gap-3">
-          {% set multi_cam = (cameras|default([])|length > 1) %}
-          <div id="multiCameraGrid" class="row g-2 {{ '' if multi_cam else 'd-none' }}" data-snapshot-base="/api/cameras/__CAM__/snapshot.jpg">
-            {% for cam in cameras|default([]) %}
-              {% set cid = cam.id|default(cam.index) %}
-              <div class="col-12 col-md-6">
-                <div class="border rounded-3 overflow-hidden bg-dark position-relative cam-grid-tile" style="cursor: pointer;" data-cam-id="{{ cid }}" title="Click to focus {{ cam.name }}">
-                  <div class="d-flex justify-content-between align-items-center px-2 py-1 bg-dark bg-opacity-75 text-light small">
-                    <span class="text-truncate fw-semibold">{{ cam.name }}</span>
-                    <span class="badge rounded-pill {{ 'bg-success' if cam.online else 'bg-secondary' }}" data-cam-badge="{{ cid }}">{{ cam.status|default('ONLINE' if cam.online else 'OFFLINE') }}</span>
-                  </div>
-                  <img
-                    class="w-100 d-block cam-grid-img"
-                    style="aspect-ratio: 16 / 9; object-fit: cover;"
-                    data-cam-id="{{ cid }}"
-                    src="{{ url_for('api_camera_snapshot', camera_id=cid) }}"
-                    alt="{{ cam.name }}"
-                  />
-                  <div class="px-2 py-1 bg-dark bg-opacity-75 text-light d-flex justify-content-between small">
-                    <span data-cam-fps="{{ cid }}">{{ cam.pipeline_fps|default(0) }} FPS</span>
-                    <span data-cam-ms="{{ cid }}">{{ cam.inference_ms|default(0) }} ms</span>
-                  </div>
-                </div>
-              </div>
-            {% endfor %}
-          </div>
-
-          <div id="singleFocusViewport" class="camera-viewport {{ 'd-none' if multi_cam else '' }}">
-            <div class="camera-hud-top">
-              <span id="cameraFeedStatusPill" class="hud-pill">
-                <span class="status-dot online"></span>
-                <span>LIVE AI STREAM</span>
-              </span>
-              <span class="hud-pill">
-                <i class="fa-solid fa-eye text-info"></i>
-                <span>CLAHE Low-Light Enhancement Active</span>
-              </span>
-            </div>
-
-            <!-- Dual Boundary Reference Overlay -->
-            <div class="camera-boundary-line camera-boundary-entry {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui title="Entry Boundary (0.42)"></div>
-            <div class="camera-boundary-line camera-boundary-exit {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui title="Exit Boundary (0.58)"></div>
-
-            <img
-              id="liveCameraStream"
-              src="{{ '' if multi_cam else camera_stream_url|default(url_for('video_feed')) }}"
-              data-stream-base="{{ camera_stream_url|default(url_for('video_feed')) }}"
-              alt="Live Face Recognition Video Feed"
-            />
-            <video id="browserWebcamVideo" class="d-none" autoplay playsinline muted></video>
-
-            <div id="cameraOfflinePlaceholder" class="d-none text-center text-light p-4">
-              <i class="fa-solid fa-video-slash fa-3x text-secondary mb-3"></i>
-              <h3 class="h6 fw-bold mb-1">Camera Feed Standby</h3>
-              <p class="small text-secondary mb-3">
-                Awaiting MJPEG video stream from Flask <code>/video_feed</code>, or click <strong>Browser Cam</strong> to preview using your local webcam.
-              </p>
-            </div>
-
-            <div class="camera-hud-bottom">
-              <span class="hud-pill {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui><span class="text-success">&#9632;</span> Entry Zone (42%)</span>
-              <span class="hud-pill {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui><span class="text-danger">&#9632;</span> Exit Zone (58%)</span>
-              <span class="hud-pill">Resolution: 1040 &times; 560</span>
-            </div>
-          </div>
+          {% set viewport_mode = 'recognition' %}
+          {% include "_camera_viewport.html" %}
 
           <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 small text-body-secondary px-1">
-            <span><i class="fa-solid fa-circle-info text-primary me-1"></i>Click any row in the Recognition Log below to inspect that detection's biometric details.</span>
-            {% set rec_backend = (recognition_config.backend|default('lbph')) if recognition_config is defined else 'lbph' %}
+            <span><i class="fa-solid fa-circle-info text-primary me-1" aria-hidden="true"></i>Click any row in the Recognition Log below to inspect that detection's biometric details.</span>
             {% if rec_backend == 'lbph' %}
-            <span>LBPH Distance: <strong>{{ recognition_config.confidence_threshold|default('150.0') if recognition_config is defined else '150.0' }}</strong> &middot; Vote Frames: <strong>{{ recognition_config.vote_threshold|default('2') if recognition_config is defined else '2' }}</strong></span>
+            <span>Backend: <span class="badge rounded-pill badge-soft-warning">LBPH</span> &middot; Distance: <strong>{{ recognition_config.confidence_threshold|default('150.0') if recognition_config is defined else '150.0' }}</strong> &middot; Vote Frames: <strong>{{ recognition_config.vote_threshold|default('2') if recognition_config is defined else '2' }}</strong></span>
             {% else %}
-            <span>Similarity Threshold: <strong>{{ recognition_config.similarity_threshold|default('0.38') if recognition_config is defined else '0.38' }}</strong> &middot; Vote Frames: <strong>{{ recognition_config.vote_threshold|default('2') if recognition_config is defined else '2' }}</strong></span>
+            <span>Backend: <span class="badge rounded-pill badge-soft-info">{{ 'ArcFace' if rec_backend in ('arcface_onnx', 'arcface') else 'SFace' }}</span> &middot; Similarity Threshold: <strong>{{ recognition_config.similarity_threshold|default('0.38') if recognition_config is defined else '0.38' }}</strong> &middot; Vote Frames: <strong>{{ recognition_config.vote_threshold|default('2') if recognition_config is defined else '2' }}</strong></span>
             {% endif %}
           </div>
         </div>
@@ -142,22 +85,27 @@
       <div class="surface-card h-100 d-flex flex-column">
         <div class="surface-card-header">
           <h2 class="surface-card-title">
-            <i class="fa-solid fa-id-badge text-success"></i>
+            <i class="fa-solid fa-id-badge text-success" aria-hidden="true"></i>
             <span>Detected Person Information</span>
           </h2>
-          <span id="detectedStatusBadge" class="badge rounded-pill {{ 'badge-soft-success' if det_known else 'badge-soft-danger' }}">
-            {{ 'VERIFIED EMPLOYEE' if det_known else 'AWAITING DETECTION' }}
+          <span
+            id="detectedStatusBadge"
+            class="badge rounded-pill {{ 'badge-soft-success' if det_known else ('badge-soft-warning' if det_uncertain else 'badge-soft-danger') }}"
+            role="status"
+            aria-live="polite"
+          >
+            {{ 'VERIFIED EMPLOYEE' if det_known else ('LOW CONFIDENCE · NEEDS REVIEW' if det_uncertain else ('UNKNOWN VISITOR' if has_active_det else 'AWAITING DETECTION')) }}
           </span>
         </div>
 
         <div class="p-4 flex-grow-1 d-flex flex-column justify-content-between gap-4">
           <!-- Profile Header -->
           <div class="d-flex align-items-center gap-3">
-            <div class="avatar-circle" style="width: 68px; height: 68px; font-size: 1.4rem;">
+            <div id="detectedPersonAvatar" class="avatar-circle" style="width: 68px; height: 68px; font-size: 1.4rem;">
               {% if active_det.snapshot_url is defined and active_det.snapshot_url %}
-                <img src="{{ active_det.snapshot_url }}" alt="Detected Face" />
+                <img src="{{ active_det.snapshot_url }}" alt="Detected face of {{ active_det.person_name|default('Visitor') }}" />
               {% else %}
-                <i class="fa-solid fa-user-check"></i>
+                <i class="fa-solid fa-user-check" aria-hidden="true"></i>
               {% endif %}
             </div>
             <div class="min-w-0">
@@ -184,13 +132,17 @@
                 <div class="text-body-secondary">Position</div>
                 <div id="detectedPersonPos" class="fw-semibold">{{ active_det.position|default('---') }}</div>
               </div>
-              <div class="col-6 pt-2 {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui>
-                <div class="text-body-secondary">Movement Event</div>
-                <div id="detectedEventDirection" class="fw-semibold">{{ active_det.event_type|default('---') }}</div>
+              <div class="col-6 pt-2">
+                <div class="text-body-secondary">Camera</div>
+                <div id="detectedPersonCamera" class="fw-semibold text-truncate">{{ active_det.camera_name|default('Main Camera' if has_active_det else '---') }}</div>
               </div>
               <div class="col-6 pt-2">
                 <div class="text-body-secondary">Detected Time</div>
                 <div id="detectedPersonTime" class="fw-semibold fw-semibold-num">{{ active_det.time|default('--:--:--') }}</div>
+              </div>
+              <div class="col-12 pt-2 {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui>
+                <div class="text-body-secondary">Movement Event</div>
+                <div id="detectedEventDirection" class="fw-semibold">{{ active_det.event_type|default('---') }}</div>
               </div>
             </div>
           </div>
@@ -199,9 +151,16 @@
           <div class="p-3 rounded-3 border">
             <div class="d-flex justify-content-between align-items-end mb-2">
               <div>
-                <div class="kpi-label mb-0">Confidence Score</div>
+                <div class="d-flex align-items-center gap-2 mb-1">
+                  <span class="kpi-label mb-0">Confidence Score</span>
+                  <span
+                    id="confidenceBackendBadge"
+                    class="badge rounded-pill backend-badge {{ 'badge-soft-warning' if det_backend_raw == 'lbph' else 'badge-soft-info' }}"
+                    title="Recognition backend producing this score"
+                  >{{ det_backend_label }}</span>
+                </div>
                 <div id="confidenceTierLabel" class="small text-body-secondary">
-                  {% if det_conf >= 80 %}High Match Confidence{% elif det_conf >= 55 %}Moderate Confidence{% else %}Awaiting Verified Match{% endif %}
+                  {% if det_uncertain %}Low Confidence &mdash; Needs Review{% elif det_conf >= 80 %}High Match Confidence{% elif det_conf >= 55 %}Moderate Confidence{% else %}Awaiting Verified Match{% endif %}
                 </div>
               </div>
               <div id="confidenceScoreValue" class="display-6 fw-bold text-primary fw-semibold-num mb-0" style="line-height: 1;">
@@ -211,8 +170,9 @@
             <div class="progress confidence-bar">
               <div
                 id="confidenceScoreBar"
-                class="progress-bar {{ 'bg-success' if det_conf >= 80 else ('bg-warning' if det_conf >= 55 else 'bg-danger') }}"
+                class="progress-bar {{ 'bg-warning' if det_uncertain else ('bg-success' if det_conf >= 80 else ('bg-warning' if det_conf >= 55 else 'bg-danger')) }}"
                 role="progressbar"
+                aria-label="Recognition confidence score"
                 style="width: {{ det_conf }}%;"
                 aria-valuenow="{{ det_conf }}"
                 aria-valuemin="0"
@@ -229,15 +189,16 @@
   <div class="surface-card">
     <div class="surface-card-header" data-filter-table="#recognitionLogTable" data-count-target="#recognitionVisibleCount">
       <h2 class="surface-card-title">
-        <i class="fa-solid fa-list-check text-info"></i>
+        <i class="fa-solid fa-list-check text-info" aria-hidden="true"></i>
         <span>Recognition Log</span>
         <span class="badge badge-soft-info rounded-pill ms-1" id="recognitionVisibleCount">{{ events|length }}</span>
       </h2>
       <div class="d-flex flex-wrap align-items-center gap-2">
-        <input type="search" class="form-control form-control-sm" style="width: 210px;" placeholder="Search name, ID, track..." data-filter-search />
+        <input type="search" class="form-control form-control-sm" style="width: 210px;" placeholder="Search name, ID, track..." aria-label="Search recognition log by name, ID, or track" data-filter-search />
         <select class="form-select form-select-sm" style="width: auto;" data-filter-attr="person-type" aria-label="Filter by Person Type">
           <option value="ALL">All Identifications</option>
           <option value="KNOWN">Known Employees</option>
+          <option value="UNCERTAIN">Uncertain / Needs Review</option>
           <option value="UNKNOWN">Unknown Faces</option>
         </select>
         <select class="form-select form-select-sm {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" style="width: auto;" data-filter-attr="event-type" data-flow-ui aria-label="Filter by Event Direction">
@@ -245,14 +206,14 @@
           <option value="ENTRY">Entry</option>
           <option value="EXIT">Exit</option>
         </select>
-        <button type="button" class="btn btn-sm btn-outline-secondary" data-filter-reset>
-          <i class="fa-solid fa-rotate-left"></i>
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-filter-reset title="Reset Filters" aria-label="Reset recognition log filters">
+          <i class="fa-solid fa-rotate-left" aria-hidden="true"></i>
         </button>
       </div>
     </div>
 
     <div class="table-responsive">
-      <table id="recognitionLogTable" class="table corporate-table align-middle">
+      <table id="recognitionLogTable" class="table corporate-table align-middle" data-default-backend="{{ rec_backend }}" aria-label="Face Recognition Event Log">
         <thead>
           <tr>
             <th>Track ID</th>
@@ -260,7 +221,7 @@
             <th>Department</th>
             <th>Identity</th>
             <th>Event</th>
-            <th style="min-width: 150px;">Confidence Score</th>
+            <th style="min-width: 190px;">Confidence Score</th>
             <th>Date &amp; Time</th>
           </tr>
         </thead>
@@ -269,8 +230,14 @@
             {% set conf_val = (ev.confidence|default(0)|float)|round|int %}
             {% set p_type = ev.person_type|default('UNKNOWN')|upper %}
             {% set e_type = ev.event_type|default('ENTRY')|upper %}
+            {% set row_backend_raw = (ev.backend|default(rec_backend))|lower %}
+            {% set row_backend_label = 'SFace' if row_backend_raw == 'sface' else ('ArcFace' if row_backend_raw in ('arcface_onnx', 'arcface') else 'LBPH') %}
+            {% set row_cam_name = ev.camera_name|default('Main Camera') %}
             <tr
               style="cursor: pointer;"
+              role="button"
+              tabindex="0"
+              aria-label="Inspect detection {{ ev.person_name|default('Unknown Person') }} ({{ p_type }}, {{ conf_val }}% confidence)"
               data-filter-row
               data-recognition-row
               data-person-type="{{ p_type }}"
@@ -280,6 +247,8 @@
               data-department="{{ ev.department|default('Unassigned') }}"
               data-position="{{ ev.position|default('Visitor') }}"
               data-confidence="{{ conf_val }}"
+              data-backend="{{ row_backend_raw }}"
+              data-camera-name="{{ row_cam_name }}"
               data-time="{{ ev.time|default('--:--:--') }}"
               data-track-id="{{ ev.track_id|default('-') }}"
             >
@@ -292,23 +261,34 @@
               <td>
                 {% if p_type == 'KNOWN' %}
                   <span class="badge rounded-pill badge-soft-success">KNOWN</span>
+                {% elif p_type == 'UNCERTAIN' %}
+                  <span class="badge rounded-pill badge-soft-warning" title="Low Confidence / Needs Review">UNCERTAIN &middot; REVIEW</span>
                 {% else %}
                   <span class="badge rounded-pill badge-soft-danger">UNKNOWN</span>
                 {% endif %}
               </td>
               <td>
                 {% if e_type == 'ENTRY' %}
-                  <span class="badge rounded-pill badge-soft-info"><i class="fa-solid fa-arrow-right-to-bracket me-1"></i>ENTRY</span>
+                  <span class="badge rounded-pill badge-soft-info"><i class="fa-solid fa-arrow-right-to-bracket me-1" aria-hidden="true"></i>ENTRY</span>
                 {% else %}
-                  <span class="badge rounded-pill badge-soft-secondary"><i class="fa-solid fa-arrow-right-from-bracket me-1"></i>EXIT</span>
+                  <span class="badge rounded-pill badge-soft-secondary"><i class="fa-solid fa-arrow-right-from-bracket me-1" aria-hidden="true"></i>EXIT</span>
                 {% endif %}
               </td>
               <td>
                 <div class="d-flex align-items-center gap-2">
                   <div class="progress flex-grow-1" style="height: 7px;">
-                    <div class="progress-bar {{ 'bg-success' if conf_val >= 80 else ('bg-warning' if conf_val >= 55 else 'bg-danger') }}" style="width: {{ conf_val }}%;"></div>
+                    <div
+                      class="progress-bar {{ 'bg-warning' if p_type == 'UNCERTAIN' else ('bg-success' if conf_val >= 80 else ('bg-warning' if conf_val >= 55 else 'bg-danger')) }}"
+                      role="progressbar"
+                      aria-label="Confidence {{ conf_val }}%"
+                      aria-valuenow="{{ conf_val }}"
+                      aria-valuemin="0"
+                      aria-valuemax="100"
+                      style="width: {{ conf_val }}%;"
+                    ></div>
                   </div>
                   <span class="small fw-semibold fw-semibold-num">{{ conf_val }}%</span>
+                  <span class="badge rounded-pill backend-badge {{ 'badge-soft-warning' if row_backend_raw == 'lbph' else 'badge-soft-info' }}">{{ row_backend_label }}</span>
                 </div>
               </td>
               <td class="small fw-semibold-num">{{ ev.date }} &middot; {{ ev.time }}</td>
@@ -317,7 +297,7 @@
 
           <tr data-empty-row class="{% if events|length > 0 %}d-none{% endif %}">
             <td colspan="7" class="text-center py-5 text-body-secondary">
-              <i class="fa-solid fa-crosshairs fa-2x mb-2 d-block opacity-50"></i>
+              <i class="fa-solid fa-crosshairs fa-2x mb-2 d-block opacity-50" aria-hidden="true"></i>
               No face recognition events recorded yet.
             </td>
           </tr>

@@ -7,14 +7,19 @@ mtime caching) so operators can review a whole photo gallery, remove non-matchin
 images, and approve & assign all matching alerts in one bulk operation.
 """
 
+import logging
 import os
 import threading
+from collections import OrderedDict
 
 import cv2
 import numpy as np
 
+log = logging.getLogger(__name__)
+
+_MAX_FEATURE_CACHE_ENTRIES = 2000
 _CACHE_LOCK = threading.Lock()
-_FEATURE_CACHE = {}  # (abs_path, mtime_ns) -> (kind, np.ndarray)
+_FEATURE_CACHE: OrderedDict[tuple[str, int], tuple[str, np.ndarray]] = OrderedDict()
 
 
 def _cosine(a, b):
@@ -38,6 +43,7 @@ def _extract_feature(abs_path, recognizer=None):
     with _CACHE_LOCK:
         cached = _FEATURE_CACHE.get(key)
         if cached is not None:
+            _FEATURE_CACHE.move_to_end(key)
             return cached
 
     img = cv2.imread(abs_path)
@@ -50,7 +56,8 @@ def _extract_feature(abs_path, recognizer=None):
             emb = recognizer.extract_embedding(img, allow_unaligned=False)
             if emb is not None:
                 feat = ("emb", emb.astype(np.float32))
-        except Exception:
+        except Exception as exc:
+            log.debug("SFace/ArcFace embedding extraction failed for %s: %s", abs_path, exc, exc_info=True)
             feat = None
 
     if feat is None:
@@ -63,9 +70,11 @@ def _extract_feature(abs_path, recognizer=None):
 
     if feat is not None:
         with _CACHE_LOCK:
-            if len(_FEATURE_CACHE) > 2000:
-                _FEATURE_CACHE.clear()
+            if key in _FEATURE_CACHE:
+                _FEATURE_CACHE.move_to_end(key)
             _FEATURE_CACHE[key] = feat
+            while len(_FEATURE_CACHE) > _MAX_FEATURE_CACHE_ENTRIES:
+                _FEATURE_CACHE.popitem(last=False)
     return feat
 
 
@@ -190,8 +199,8 @@ def cluster_active_identity_alerts(
                     p_type, pid, pname, sim = recognizer.match_embedding(grp["_rep_feat"][1])
                     if p_type == "KNOWN" and pid and pid != "UNKNOWN":
                         suggestion = {"employee_id": pid, "name": pname, "similarity": round(float(sim), 3)}
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("Cluster match hint lookup failed: %s", exc, exc_info=True)
 
         final_clusters.append({
             "cluster_id": grp["cluster_id"],
