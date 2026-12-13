@@ -8,6 +8,7 @@ providing a unified `recognize_in_person_crop()` and embedding gallery pipeline.
 import json
 import logging
 import os
+import threading
 
 import cv2
 import numpy as np
@@ -17,6 +18,9 @@ from database.db_manager import get_face_database_dir, get_face_trainer_path, ge
 log = logging.getLogger("visionguard.recognition")
 
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+_YUNET_INPUT_SIZE = 320
+# OpenCV 5.x's new graph engine can abort natively if concurrent threads mutate/run DNN graphs together.
+_OPENCV_DNN_LOCK = threading.RLock()
 
 
 def _default_onnx_dir():
@@ -64,11 +68,16 @@ class StagedFaceRecognizer:
         self._unknown_emp_warned = set()
 
         # Stage B / C state
+        self._infer_lock = threading.RLock()
         self._yunet = None
         self._sface = None
+        self._sface_ort_session = None
+        self._sface_ort_input_name = None
+        self._sface_ort_provider = None
         self._ort_session = None
         self._ort_input_name = None
         self._ort_provider = None
+        self.execution_provider = "CPU"
         self._gallery = {}  # employee_id -> list[np.ndarray]
 
         self.reload()
@@ -77,21 +86,33 @@ class StagedFaceRecognizer:
         """Initialize the requested backend (and always load LBPH as fallback)."""
         self._init_lbph()
         self.active_backend = "lbph"
+        self.execution_provider = "CPU"
 
         if self.requested_backend == "sface":
             if self._init_sface():
                 self.active_backend = "sface"
+                self.execution_provider = self._sface_ort_provider or "OpenCV CPU"
                 self._load_gallery("sface")
             else:
                 log.warning("Requested 'sface' backend unavailable; falling back to 'lbph'")
         elif self.requested_backend == "arcface_onnx":
             if self._init_arcface_onnx():
                 self.active_backend = "arcface_onnx"
+                self.execution_provider = self._ort_provider or "CPUExecutionProvider"
                 self._load_gallery("arcface_onnx")
             else:
                 log.warning("Requested 'arcface_onnx' backend unavailable; falling back to 'lbph'")
 
         return self.active_backend
+
+    def refresh_gallery(self):
+        """Reload ONLY the in-memory embedding gallery (and LBPH fallback if active) without re-creating ONNX sessions."""
+        with self._infer_lock:
+            if self.active_backend in ("sface", "arcface_onnx"):
+                self._load_gallery(self.active_backend)
+                return sum(len(v) for v in self._gallery.values())
+            self._init_lbph()
+            return len(self.label_map)
 
     # ------------------------------------------------------------------
     # Stage A: LBPH (Baseline & Fallback)
@@ -214,36 +235,19 @@ class StagedFaceRecognizer:
         if not os.path.isfile(det_path):
             return False
         try:
-            self._yunet = cv2.FaceDetectorYN.create(det_path, "", (320, 320), 0.55, 0.3, 5000)
+            with _OPENCV_DNN_LOCK:
+                self._yunet = cv2.FaceDetectorYN.create(
+                    det_path, "", (_YUNET_INPUT_SIZE, _YUNET_INPUT_SIZE), 0.55, 0.3, 5000
+                )
             return True
         except Exception as exc:
             log.warning("YuNet init failed: %s", exc)
             self._yunet = None
             return False
 
-    def _init_sface(self):
-        if not hasattr(cv2, "FaceRecognizerSF") or not self._init_yunet():
-            return False
-        rec_path = os.path.join(self.onnx_dir, "face_recognition_sface_2021dec.onnx")
-        if not os.path.isfile(rec_path):
-            return False
+    def _create_ort_cuda_session(self, onnx_path):
+        """Initialize an ONNX Runtime session preferring CUDAExecutionProvider when available."""
         try:
-            self._sface = cv2.FaceRecognizerSF.create(rec_path, "")
-            return True
-        except Exception as exc:
-            log.warning("SFace init failed: %s", exc)
-            self._sface = None
-            return False
-
-    # ------------------------------------------------------------------
-    # Stage C: ONNX Runtime GPU ArcFace
-    # ------------------------------------------------------------------
-    def _init_arcface_onnx(self):
-        rec_path = os.path.join(self.onnx_dir, "arcface.onnx")
-        if not os.path.isfile(rec_path):
-            return False
-        try:
-            # Preload PyTorch CUDA/cuDNN DLLs when available before importing onnxruntime
             try:
                 import torch  # noqa: F401
             except Exception:
@@ -256,116 +260,211 @@ class StagedFaceRecognizer:
                 except Exception:
                     pass
 
+            sess_opts = ort.SessionOptions()
+            sess_opts.log_severity_level = 3
             providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-            self._ort_session = ort.InferenceSession(rec_path, providers=providers)
-            active = self._ort_session.get_providers()
-            self._ort_provider = active[0] if active else "CPUExecutionProvider"
-            self._ort_input_name = self._ort_session.get_inputs()[0].name
-            log.info("ArcFace ONNX initialized with provider: %s", self._ort_provider)
-            self._init_yunet()
-            return True
+            session = ort.InferenceSession(onnx_path, sess_options=sess_opts, providers=providers)
+            active = session.get_providers()
+            provider_name = active[0] if active else "CPUExecutionProvider"
+            input_name = session.get_inputs()[0].name
+            return session, input_name, provider_name
         except Exception as exc:
-            log.warning("ArcFace ONNX init failed: %s", exc)
+            log.debug("ORT session init skipped for %s: %s", os.path.basename(onnx_path), exc)
+            return None, None, None
+
+    def _init_sface(self):
+        if not hasattr(cv2, "FaceRecognizerSF") or not self._init_yunet():
+            return False
+        rec_path = os.path.join(self.onnx_dir, "face_recognition_sface_2021dec.onnx")
+        if not os.path.isfile(rec_path):
+            return False
+        try:
+            with _OPENCV_DNN_LOCK:
+                self._sface = cv2.FaceRecognizerSF.create(rec_path, "")
+        except Exception as exc:
+            log.warning("SFace init failed: %s", exc)
+            self._sface = None
+            return False
+
+        # Prefer CUDA ONNX Runtime for GPU-accelerated SFace feature extraction (1.0 cosine parity with RGB [0..255])
+        self._sface_ort_session = None
+        self._sface_ort_input_name = None
+        self._sface_ort_provider = "OpenCV CPU"
+        session, inp_name, provider_name = self._create_ort_cuda_session(rec_path)
+        if session is not None and provider_name == "CUDAExecutionProvider":
+            self._sface_ort_session = session
+            self._sface_ort_input_name = inp_name
+            self._sface_ort_provider = provider_name
+            log.info("SFace ONNX initialized with GPU provider: %s", provider_name)
+        return True
+
+    # ------------------------------------------------------------------
+    # Stage C: ONNX Runtime GPU ArcFace
+    # ------------------------------------------------------------------
+    def _init_arcface_onnx(self):
+        rec_path = os.path.join(self.onnx_dir, "arcface.onnx")
+        if not os.path.isfile(rec_path):
+            return False
+        session, inp_name, provider_name = self._create_ort_cuda_session(rec_path)
+        if session is None:
+            log.warning("ArcFace ONNX init failed for %s", rec_path)
             self._ort_session = None
             return False
+        self._ort_session = session
+        self._ort_input_name = inp_name
+        self._ort_provider = provider_name
+        log.info("ArcFace ONNX initialized with provider: %s", self._ort_provider)
+        self._init_yunet()
+        return True
 
     # ------------------------------------------------------------------
     # Embedding Extraction & Margin-Checked Gallery Matching
     # ------------------------------------------------------------------
+    def _yunet_detect_fixed(self, img):
+        """Run YuNet on a fixed 320x320 letterboxed canvas so graph tensor shapes never mutate."""
+        if img is None or getattr(img, "size", 0) == 0 or self._yunet is None:
+            return None
+        h, w = img.shape[:2]
+        if h < 20 or w < 20:
+            return None
+        target = _YUNET_INPUT_SIZE
+        scale = min(float(target) / float(w), float(target) / float(h))
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        canvas = np.full((target, target, 3), 114, dtype=np.uint8)
+        ox = (target - nw) // 2
+        oy = (target - nh) // 2
+        canvas[oy : oy + nh, ox : ox + nw] = resized
+
+        with _OPENCV_DNN_LOCK:
+            _, faces = self._yunet.detect(canvas)
+        if faces is None or len(faces) == 0:
+            return None
+
+        best = max(faces, key=lambda r: float(r[2]) * float(r[3])).copy()
+        for idx in (0, 4, 6, 8, 10, 12):
+            best[idx] = (best[idx] - ox) / scale
+        for idx in (1, 5, 7, 9, 11, 13):
+            best[idx] = (best[idx] - oy) / scale
+        best[2] = best[2] / scale
+        best[3] = best[3] / scale
+        return best
+
     def _detect_largest_face_sface(self, bgr_img):
+        if bgr_img is None or getattr(bgr_img, "size", 0) == 0 or self._yunet is None:
+            return None, bgr_img
         h, w = bgr_img.shape[:2]
-        if h < 20 or w < 20 or self._yunet is None:
+        if h < 20 or w < 20:
             return None, bgr_img
 
-        # Try full crop first
-        self._yunet.setInputSize((w, h))
-        _, faces = self._yunet.detect(bgr_img)
-        if faces is not None and len(faces) > 0:
-            best = max(faces, key=lambda r: float(r[2]) * float(r[3]))
-            return best, bgr_img
+        try:
+            # Try full crop first
+            best = self._yunet_detect_fixed(bgr_img)
+            if best is not None:
+                return best, bgr_img
 
-        # If full-body portrait, focus on upper 60% head region
-        if h > w * 1.25:
-            head_crop = bgr_img[: max(40, int(h * 0.62)), :]
-            hh, hw = head_crop.shape[:2]
-            self._yunet.setInputSize((hw, hh))
-            _, faces_h = self._yunet.detect(head_crop)
-            if faces_h is not None and len(faces_h) > 0:
-                best = max(faces_h, key=lambda r: float(r[2]) * float(r[3]))
-                return best, head_crop
+            # If full-body portrait, focus on upper 62% head region
+            if h > w * 1.25:
+                head_crop = np.ascontiguousarray(bgr_img[: max(40, int(h * 0.62)), :])
+                best_h = self._yunet_detect_fixed(head_crop)
+                if best_h is not None:
+                    return best_h, head_crop
 
-        # Padded fallback for tightly cropped enrollment portraits
-        pad = max(24, int(min(h, w) * 0.25))
-        padded = cv2.copyMakeBorder(bgr_img, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
-        ph, pw = padded.shape[:2]
-        self._yunet.setInputSize((pw, ph))
-        _, faces_p = self._yunet.detect(padded)
-        if faces_p is not None and len(faces_p) > 0:
-            best = max(faces_p, key=lambda r: float(r[2]) * float(r[3]))
-            return best, padded
+            # Padded fallback for tightly cropped enrollment portraits
+            pad = max(24, int(min(h, w) * 0.25))
+            padded = cv2.copyMakeBorder(bgr_img, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+            best_p = self._yunet_detect_fixed(padded)
+            if best_p is not None:
+                return best_p, padded
+        except cv2.error as exc:
+            log.warning("YuNet detection error (w=%s, h=%s): %s", w, h, exc)
 
         return None, bgr_img
 
+    def detect_largest_face(self, bgr_img):
+        """Thread-safe public helper returning (face_row, ref_img) when a face is detected."""
+        with self._infer_lock:
+            return self._detect_largest_face_sface(bgr_img)
+
     def extract_embedding(self, bgr_img, allow_unaligned=True):
-        """Extract a normalized 1D float32 embedding for the active embedding backend."""
+        """Extract a normalized 1D float32 embedding for the active embedding backend (using CUDA ORT when active)."""
         if bgr_img is None or getattr(bgr_img, "size", 0) == 0:
             return None
 
         if self.active_backend == "sface" and self._sface is not None:
-            face_row, ref_img = self._detect_largest_face_sface(bgr_img)
-            if face_row is not None:
-                aligned = self._sface.alignCrop(ref_img, face_row)
-            elif allow_unaligned:
-                aligned = cv2.resize(bgr_img, (112, 112))
-            else:
-                return None
-            feat = self._sface.feature(aligned).reshape(-1).astype(np.float32)
+            with self._infer_lock, _OPENCV_DNN_LOCK:
+                face_row, ref_img = self._detect_largest_face_sface(bgr_img)
+                if face_row is not None:
+                    aligned = self._sface.alignCrop(ref_img, face_row)
+                elif allow_unaligned:
+                    aligned = cv2.resize(bgr_img, (112, 112))
+                else:
+                    return None
+                if self._sface_ort_session is not None:
+                    rgb = cv2.cvtColor(aligned, cv2.COLOR_BGR2RGB).astype(np.float32)
+                    blob = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...]
+                    feat = (
+                        self._sface_ort_session.run(None, {self._sface_ort_input_name: blob})[0]
+                        .reshape(-1)
+                        .astype(np.float32)
+                    )
+                else:
+                    feat = self._sface.feature(aligned).reshape(-1).astype(np.float32)
             norm = float(np.linalg.norm(feat))
             return (feat / norm) if norm > 1e-8 else None
 
         if self.active_backend == "arcface_onnx" and self._ort_session is not None:
-            face_row, ref_img = self._detect_largest_face_sface(bgr_img)
-            if face_row is not None:
-                x, y, fw, fh = [int(v) for v in face_row[:4]]
-                x1, y1 = max(0, x), max(0, y)
-                x2, y2 = min(ref_img.shape[1], x1 + max(1, fw)), min(ref_img.shape[0], y1 + max(1, fh))
-                roi = ref_img[y1:y2, x1:x2]
-            elif allow_unaligned:
-                roi = bgr_img
-            else:
-                return None
-            if roi.size == 0:
-                return None
-            rgb = cv2.cvtColor(cv2.resize(roi, (112, 112)), cv2.COLOR_BGR2RGB).astype(np.float32)
-            rgb = (rgb - 127.5) / 128.0
-            blob = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...]
-            out = self._ort_session.run(None, {self._ort_input_name: blob})[0].reshape(-1).astype(np.float32)
+            with self._infer_lock, _OPENCV_DNN_LOCK:
+                face_row, ref_img = self._detect_largest_face_sface(bgr_img)
+                if face_row is not None:
+                    x, y, fw, fh = [int(v) for v in face_row[:4]]
+                    x1, y1 = max(0, x), max(0, y)
+                    x2, y2 = min(ref_img.shape[1], x1 + max(1, fw)), min(ref_img.shape[0], y1 + max(1, fh))
+                    roi = ref_img[y1:y2, x1:x2]
+                elif allow_unaligned:
+                    roi = bgr_img
+                else:
+                    return None
+                if roi.size == 0:
+                    return None
+                rgb = cv2.cvtColor(cv2.resize(roi, (112, 112)), cv2.COLOR_BGR2RGB).astype(np.float32)
+                rgb = (rgb - 127.5) / 128.0
+                blob = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...]
+                out = (
+                    self._ort_session.run(None, {self._ort_input_name: blob})[0]
+                    .reshape(-1)
+                    .astype(np.float32)
+                )
             norm = float(np.linalg.norm(out))
             return (out / norm) if norm > 1e-8 else None
 
         return None
 
     def _load_gallery(self, model_name):
-        self._gallery = {}
-        if not hasattr(self.db, "get_face_embeddings"):
-            return
-        rows = self.db.get_face_embeddings(model_name=model_name)
-        for r in rows:
-            eid = r["employee_id"]
-            vec = np.frombuffer(r["embedding"], dtype=np.float32).copy()
-            if vec.size > 0:
-                self._gallery.setdefault(eid, []).append(vec)
+        gallery = {}
+        if hasattr(self.db, "get_face_embeddings"):
+            rows = self.db.get_face_embeddings(model_name=model_name)
+            for r in rows:
+                eid = r["employee_id"]
+                vec = np.frombuffer(r["embedding"], dtype=np.float32).copy()
+                if vec.size > 0:
+                    gallery.setdefault(eid, []).append(vec)
+        with self._infer_lock:
+            self._gallery = gallery
 
     def match_embedding(self, query_vec):
         """
         Match embedding against gallery using max similarity per employee,
         requiring score >= similarity_threshold and best - second_best >= margin_threshold.
         """
-        if query_vec is None or not self._gallery:
+        with self._infer_lock:
+            gallery_items = list(self._gallery.items())
+        if query_vec is None or not gallery_items:
             return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
 
         scores = []
-        for eid, vecs in self._gallery.items():
+        for eid, vecs in gallery_items:
             best_for_emp = max(_cosine_similarity(query_vec, v) for v in vecs)
             scores.append((best_for_emp, eid))
         scores.sort(reverse=True)
@@ -382,29 +481,60 @@ class StagedFaceRecognizer:
         if emp is None or int(emp.get("is_active", 1) or 1) == 0:
             return "UNKNOWN", "UNKNOWN", "Unknown Person", 0.0
 
-        # Convert cosine similarity [0..1] to pseudo-distance compatible with confidence display
-        # OR store raw similarity; keep negative/scaled metric cleanly via db/UI.
         return "KNOWN", best_eid, emp["name"], round(float(best_score), 4)
 
-    def rebuild_embeddings(self, face_db_dir=None):
-        """Extract and persist embeddings for all employees in face_database/."""
+    def rebuild_embeddings(self, face_db_dir=None, incremental=False):
+        """
+        Extract and persist embeddings for employees in face_database/.
+        When incremental=True, reuses existing DB embeddings for unchanged (employee_id, source_file)
+        pairs and prunes deleted files/employees instead of re-encoding the entire dataset.
+        """
         if self.active_backend not in ("sface", "arcface_onnx"):
             return 0
         root = face_db_dir or get_face_database_dir()
         if not os.path.isdir(root):
             return 0
-        if hasattr(self.db, "clear_face_embeddings"):
+
+        existing_by_emp = {}
+        if incremental and hasattr(self.db, "get_face_embeddings"):
+            for r in self.db.get_face_embeddings(model_name=self.active_backend):
+                eid = str(r["employee_id"])
+                existing_by_emp.setdefault(eid, set()).add(str(r.get("source_file") or ""))
+        elif hasattr(self.db, "clear_face_embeddings"):
             self.db.clear_face_embeddings(model_name=self.active_backend)
 
-        saved = 0
+        disk_by_emp = {}
         for emp_id in sorted(os.listdir(root)):
             emp_dir = os.path.join(root, emp_id)
             if not os.path.isdir(emp_dir):
                 continue
             if self.db.get_employee(emp_id) is None:
                 continue
-            for fname in sorted(os.listdir(emp_dir)):
-                if os.path.splitext(fname)[1].lower() not in ALLOWED_IMAGE_EXTENSIONS:
+            files = [
+                fn
+                for fn in sorted(os.listdir(emp_dir))
+                if os.path.splitext(fn)[1].lower() in ALLOWED_IMAGE_EXTENSIONS
+            ]
+            if files:
+                disk_by_emp[emp_id] = files
+
+        if incremental and hasattr(self.db, "clear_face_embeddings"):
+            # Drop embeddings for deactivated/deleted employees or folders whose file list shrank/changed
+            for old_eid, old_files in existing_by_emp.items():
+                cur_files = set(disk_by_emp.get(old_eid, ()))
+                removed_files = old_files - cur_files
+                if old_eid not in disk_by_emp or removed_files:
+                    self.db.clear_face_embeddings(model_name=self.active_backend, employee_id=old_eid)
+                    existing_by_emp[old_eid] = set()
+
+        saved = 0
+        reused = 0
+        for emp_id, files in disk_by_emp.items():
+            emp_dir = os.path.join(root, emp_id)
+            already = existing_by_emp.get(emp_id, set()) if incremental else set()
+            for fname in files:
+                if incremental and fname in already:
+                    reused += 1
                     continue
                 img = cv2.imread(os.path.join(emp_dir, fname))
                 if img is None:
@@ -421,7 +551,7 @@ class StagedFaceRecognizer:
                     )
                     saved += 1
         self._load_gallery(self.active_backend)
-        return saved
+        return (saved + reused) if incremental else saved
 
     def add_gallery_embedding(self, employee_id, bgr_img, source_file="", db_writer=None):
         """Extract and incrementally store a new verified embedding for an active employee."""

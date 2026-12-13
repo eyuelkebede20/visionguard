@@ -64,12 +64,17 @@ def test_video_import_list_and_stop_flow(isolated_app, tmp_path, monkeypatch):
         )
         assert bad_ext.status_code == 400
 
-        # Upload real synthetic video -> 200 & activates cam_video
+        # Upload real synthetic video in live_replay mode (keeping temp file to test reuse) -> 200 & activates cam_video
         with open(sample_video, "rb") as vf:
             imp_resp = client.post(
                 "/api/videos/import",
                 headers={"X-CSRFToken": csrf_tok},
-                data={"video_file": (vf, "sample_entry.avi"), "loop": "1"},
+                data={
+                    "video_file": (vf, "sample_entry.avi"),
+                    "mode": "live_replay",
+                    "loop": "1",
+                    "auto_delete": "0",
+                },
                 content_type="multipart/form-data",
             )
         assert imp_resp.status_code == 200, imp_resp.get_data(as_text=True)
@@ -113,7 +118,7 @@ def test_video_import_list_and_stop_flow(isolated_app, tmp_path, monkeypatch):
         reuse_resp = client.post(
             "/api/videos/import",
             headers={"X-CSRFToken": csrf_tok},
-            data={"existing_video": rel_path, "loop": "1"},
+            data={"existing_video": rel_path, "mode": "live_replay", "loop": "1", "auto_delete": "0"},
         )
         assert reuse_resp.status_code == 200
         assert reuse_resp.get_json()["camera_id"] == "cam_video"
@@ -164,3 +169,90 @@ def test_legacy_stream_manager_video_replay(isolated_app, tmp_path):
     finally:
         for w in list(mgr._workers.values()):
             w.stop()
+
+
+def test_process_once_extracts_and_deletes_video(isolated_app, tmp_path, monkeypatch):
+    """Default process_once mode scans frames once and immediately deletes the uploaded video."""
+    videos_dir = tmp_path / "videos_once"
+    uploads_dir = videos_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(isolated_app, "VIDEOS_DIR", str(videos_dir))
+    monkeypatch.setattr(isolated_app, "VIDEO_UPLOADS_DIR", str(uploads_dir))
+    monkeypatch.setattr(isolated_app, "CLOUD_DASHBOARD_ONLY", False)
+
+    sample_video = tmp_path / "once_clip.avi"
+    _make_sample_video(sample_video, num_frames=10)
+
+    client = isolated_app.app.test_client()
+    _setup_and_login(client)
+    csrf_tok = _extract_csrf_token(client.get("/recognition").data)
+
+    with open(sample_video, "rb") as vf:
+        resp = client.post(
+            "/api/videos/import",
+            headers={"X-CSRFToken": csrf_tok},
+            data={"video_file": (vf, "once_clip.avi"), "mode": "process_once", "auto_delete": "1"},
+            content_type="multipart/form-data",
+        )
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    assert body["ok"] is True
+    assert body["mode"] == "process_once"
+    assert body["deleted_file"] is True
+    assert body["summary"]["frames_analyzed"] >= 1
+    assert os.listdir(uploads_dir) == []
+
+
+def test_extract_faces_from_video_and_auto_delete(isolated_app, tmp_path, monkeypatch):
+    """Uploading a face video extracts diverse cropped samples into session and deletes the video."""
+    videos_dir = tmp_path / "videos_extract"
+    uploads_dir = videos_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(isolated_app, "VIDEOS_DIR", str(videos_dir))
+    monkeypatch.setattr(isolated_app, "VIDEO_UPLOADS_DIR", str(uploads_dir))
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    f1 = cv2.imread(os.path.join(root, "face_database", "Emp001", "face1.jpg"))
+    f2 = cv2.imread(os.path.join(root, "face_database", "Emp001", "face2.jpg"))
+    assert f1 is not None and f2 is not None
+
+    face_vid = tmp_path / "face_sample.avi"
+    fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+    writer = cv2.VideoWriter(str(face_vid), fourcc, 5.0, (480, 360))
+    assert writer.isOpened()
+    for idx, src in enumerate((f1, cv2.flip(f2, 1), cv2.convertScaleAbs(f1, alpha=1.15, beta=12), f2)):
+        canvas = np.full((360, 480, 3), 180, dtype=np.uint8)
+        resized = cv2.resize(src, (200, 200))
+        x_off = 80 + idx * 35
+        canvas[70:270, x_off : x_off + 200] = resized
+        writer.write(canvas)
+    writer.release()
+
+    client = isolated_app.app.test_client()
+    _setup_and_login(client)
+    csrf_tok = _extract_csrf_token(client.get("/employees").data)
+
+    sid = f"pytest_vid_extract_{os.getpid()}_{int(time.time() * 1000)}"
+    with open(face_vid, "rb") as vf:
+        ext_resp = client.post(
+            "/api/employees/extract-faces-from-video",
+            headers={"X-CSRFToken": csrf_tok},
+            data={"capture_session_id": sid, "target_count": "5", "video_file": (vf, "face_sample.avi")},
+            content_type="multipart/form-data",
+        )
+    assert ext_resp.status_code == 200, ext_resp.get_data(as_text=True)
+    ext_json = ext_resp.get_json()
+    assert ext_json["ok"] is True
+    assert ext_json["deleted_video"] is True
+    assert ext_json["count"] >= 2
+    assert os.listdir(uploads_dir) == []
+
+    # Complete enrollment with extracted crops
+    comp = client.post(
+        "/api/employees/complete-auto-capture",
+        headers={"X-CSRFToken": csrf_tok},
+        json={"capture_session_id": sid, "name": "Video Enrolled User"},
+    )
+    assert comp.status_code == 200
+    assert comp.get_json()["saved_count"] == ext_json["count"]

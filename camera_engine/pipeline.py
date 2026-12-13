@@ -146,7 +146,10 @@ class CameraPipeline:
             self._thread = None
 
     def reload_face_model(self):
-        self.tracker._init_face_recognizer()
+        if hasattr(self.tracker, "refresh_face_gallery"):
+            self.tracker.refresh_face_gallery()
+        else:
+            self.tracker._init_face_recognizer()
 
     def set_flow_counting_enabled(self, enabled):
         self.tracker.set_flow_counting_enabled(enabled)

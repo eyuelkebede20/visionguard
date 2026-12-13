@@ -728,11 +728,12 @@
                   <label for="autoCaptureSourceSelect" class="form-label fw-semibold small">Camera Source</label>
                   <select class="form-select" id="autoCaptureSourceSelect">
                     {% for cam in cameras|default([]) %}
+                      {% set cid = cam.id|default(cam.camera_id)|default(cam.index) %}
                       <option
-                        value="server:{{ cam.camera_id }}"
-                        {% if (active_video and cam.camera_id == active_video.camera_id) or (not active_video and loop.first) %}selected{% endif %}
+                        value="server:{{ cid }}"
+                        {% if (active_video and cid == active_video.id|default(active_video.camera_id)) or (not active_video and loop.first) %}selected{% endif %}
                       >
-                        {% if cam.source_type == 'video' %}
+                        {% if cam.source_type == 'video' or cid == 'cam_video' %}
                           Video Replay: {{ cam.name }}
                         {% else %}
                           {{ cam.name }} ({% if cam.online %}Live{% else %}Idle{% endif %})
@@ -742,6 +743,7 @@
                       <option value="server" selected>Server Camera Feed</option>
                     {% endfor %}
                     <option value="browser">This Browser Webcam</option>
+                    <option value="video_file">Extract Best Faces from Video File (Auto-Deletes Video)</option>
                   </select>
                 </div>
                 <div class="col-md-3">
@@ -760,6 +762,12 @@
                     <i class="fa-solid fa-stop me-1"></i>Stop
                   </button>
                 </div>
+              </div>
+
+              <div id="autoCaptureVideoFileWrap" class="mb-3 d-none">
+                <label for="autoCaptureVideoFileInput" class="form-label fw-semibold small">Upload Short Video Clip (.mp4, .avi, .mov, .mkv, .webm)</label>
+                <input type="file" class="form-control form-control-sm" id="autoCaptureVideoFileInput" accept=".mp4,.avi,.mov,.mkv,.webm,video/*" />
+                <div class="form-text small">System extracts diverse sharp face crops automatically and deletes the video file immediately afterward.</div>
               </div>
 
               <div class="camera-viewport mb-3" style="min-height: 270px; max-height: 330px;">

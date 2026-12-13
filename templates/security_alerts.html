@@ -99,6 +99,108 @@
     </div>
   </div>
 
+  <!-- Grouped Unknown Persons (Bulk Review & Photo Gallery) -->
+  {% set clusters = alert_clusters|default([]) %}
+  <div class="surface-card mb-4" id="groupedClustersCard">
+    <div class="surface-card-header">
+      <div class="min-w-0">
+        <h2 class="surface-card-title mb-1">
+          <i class="fa-solid fa-layer-group text-success"></i>
+          <span>Unrecognized People &mdash; Bulk Review</span>
+          <span class="badge badge-soft-success rounded-pill ms-1" id="clusterGroupCount">{{ clusters|length }}</span>
+        </h2>
+        <div class="small text-body-secondary">
+          Similar captures of the same person are grouped together. Review the photos, remove any that do not match, and assign the rest in one step.
+        </div>
+      </div>
+    </div>
+    <div class="p-3">
+      {% if clusters %}
+        <div class="row g-3" id="clusterCardsRow">
+          {% for grp in clusters %}
+            <div class="col-12 col-md-6 col-xxl-4" data-cluster-card="{{ grp.cluster_id }}">
+              <div class="border rounded-3 p-3 h-100 d-flex flex-column justify-content-between bg-body-tertiary">
+                <div>
+                  <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
+                    <div class="min-w-0">
+                      <div class="fw-bold text-truncate">{{ grp.label }}</div>
+                      <div class="small text-body-secondary text-truncate">
+                        {{ grp.representative.camera_name }} &middot; {{ grp.representative.date }} {{ grp.representative.time }}
+                      </div>
+                    </div>
+                    <span class="badge rounded-pill badge-soft-danger fw-semibold-num flex-shrink-0" data-cluster-count="{{ grp.cluster_id }}">
+                      {{ grp.count }} photo{{ '' if grp.count == 1 else 's' }}
+                    </span>
+                  </div>
+
+                  {% if grp.suggestion %}
+                    <div class="small mb-2">
+                      <span class="badge badge-soft-info rounded-pill">
+                        <i class="fa-solid fa-wand-magic-sparkles me-1"></i>
+                        Suggested: {{ grp.suggestion.name }} ({{ grp.suggestion.score_pct|default(0) }}%)
+                      </span>
+                    </div>
+                  {% endif %}
+
+                  <!-- Photo Collage Preview (click opens full image viewer) -->
+                  <div class="row g-1 mb-3">
+                    {% for item in grp['captures'][:4] %}
+                      <div class="col-3">
+                        <button
+                          type="button"
+                          class="btn p-0 w-100 border rounded overflow-hidden bg-dark position-relative"
+                          style="aspect-ratio: 1 / 1;"
+                          data-open-cluster="{{ grp.cluster_id }}"
+                          data-start-index="{{ loop.index0 }}"
+                          title="Inspect photo (Alert #{{ item.alert_id }})"
+                        >
+                          <img src="{{ item.snapshot_url }}" alt="Capture #{{ item.alert_id }}" class="w-100 h-100" style="object-fit: cover;" loading="lazy" />
+                          {% if loop.last and grp.count > 4 %}
+                            <span class="position-absolute top-0 start-0 w-100 h-100 d-flex align-items-center justify-content-center bg-dark bg-opacity-75 text-white fw-bold small">
+                              +{{ grp.count - 4 }}
+                            </span>
+                          {% endif %}
+                        </button>
+                      </div>
+                    {% endfor %}
+                  </div>
+                </div>
+
+                {% if can_manage_alerts|default(True) %}
+                  <div class="d-flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-success flex-grow-1 fw-semibold"
+                      data-open-cluster="{{ grp.cluster_id }}"
+                      data-start-index="0"
+                    >
+                      <i class="fa-solid fa-images me-1"></i>Review &amp; Assign ({{ grp.count }})
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-outline-secondary"
+                      data-cluster-dismiss="{{ grp.cluster_id }}"
+                      title="Dismiss all alerts in this group"
+                      aria-label="Dismiss all alerts in {{ grp.label }}"
+                    >
+                      <i class="fa-solid fa-xmark me-1 d-sm-none"></i><span class="d-sm-none">Dismiss</span><i class="fa-solid fa-xmark d-none d-sm-inline"></i>
+                    </button>
+                  </div>
+                {% endif %}
+              </div>
+            </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <div class="text-center py-4 text-body-secondary small">
+          <i class="fa-solid fa-circle-check text-success fa-lg mb-2 d-block"></i>
+          All caught up &mdash; no unrecognized captures awaiting review.
+        </div>
+      {% endif %}
+    </div>
+  </div>
+  <script id="alertClustersData" type="application/json">{{ clusters|tojson }}</script>
+
   <!-- Alert History Filter Bar & Table -->
   <div class="surface-card mb-4">
     <div class="surface-card-header" data-filter-table="#securityAlertsTable" data-count-target="#alertsVisibleCount">
@@ -108,8 +210,12 @@
         <span class="badge badge-soft-danger rounded-pill ms-1" id="alertsVisibleCount">{{ alert_list|length }}</span>
       </h2>
 
-      <div class="d-flex flex-wrap align-items-center gap-2">
-        <input type="search" class="form-control form-control-sm" style="width: 190px;" placeholder="Search message, track..." data-filter-search />
+      <div class="alert-filter-toolbar d-flex flex-wrap align-items-center gap-2">
+        <div class="form-check form-switch mb-0 me-1" title="Show only unresolved active alerts; resolved alerts move out of view">
+          <input class="form-check-input" type="checkbox" role="switch" id="hideResolvedAlertsToggle" data-filter-active-only checked />
+          <label class="form-check-label small fw-semibold text-nowrap" for="hideResolvedAlertsToggle">Active Only</label>
+        </div>
+        <input type="search" class="form-control form-control-sm alert-filter-search" placeholder="Search message, track..." data-filter-search />
         <select class="form-select form-select-sm" style="width: auto;" data-filter-attr="alert-type" aria-label="Filter by Alert Type">
           <option value="ALL">All Alert Types</option>
           <option value="UNKNOWN_PERSON">Unknown Person Detection</option>
@@ -281,10 +387,10 @@
     <div class="surface-card-header">
       <h2 class="surface-card-title">
         <i class="fa-solid fa-user-tag text-warning"></i>
-        <span>Pending Visitor Snapshots</span>
+        <span>Individual Snapshot Queue</span>
         <span class="badge badge-soft-warning rounded-pill ms-1">{{ pending_snapshots|default([])|length }}</span>
       </h2>
-      <span class="small text-body-secondary">Review unknown visitors, assign a name to enroll, or dismiss.</span>
+      <span class="small text-body-secondary">Inspect individual captured frames, assign a person, or mark reviewed.</span>
     </div>
     <div class="table-responsive">
       <table class="table corporate-table align-middle">
@@ -485,19 +591,179 @@
     </div>
   </div>
 
-  <!-- Snapshot Preview Modal -->
+  <!-- Snapshot Lightbox Viewer Modal -->
   <div class="modal fade" id="alertSnapshotModal" tabindex="-1" aria-labelledby="alertSnapshotTitle" aria-hidden="true">
-    <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-dialog modal-lg modal-dialog-centered">
       <div class="modal-content">
         <div class="modal-header">
-          <h5 class="modal-title fw-bold" id="alertSnapshotTitle">Security Snapshot</h5>
+          <div>
+            <h5 class="modal-title fw-bold mb-0" id="alertSnapshotTitle">Security Snapshot</h5>
+            <p id="alertSnapshotMeta" class="small text-body-secondary mb-0"></p>
+          </div>
           <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
         </div>
-        <div class="modal-body text-center">
-          <img id="alertSnapshotImage" src="" alt="Security Incident Snapshot" class="img-fluid rounded-3 border mb-2" style="max-height: 360px;" />
-          <p id="alertSnapshotMeta" class="small text-body-secondary mb-0"></p>
+        <div class="modal-body text-center bg-dark rounded-bottom-3 p-3">
+          <img
+            id="alertSnapshotImage"
+            src=""
+            alt="Security Incident Snapshot"
+            class="img-fluid rounded-2"
+            style="max-height: 70vh; object-fit: contain; cursor: zoom-in;"
+          />
+          <div class="small text-secondary mt-2">Click image to toggle zoom</div>
         </div>
       </div>
     </div>
   </div>
+
+  {% if can_manage_alerts|default(True) %}
+  <!-- Grouped Person Gallery Viewer + Bulk Approve/Assign + Wrong-Image Delete Modal -->
+  <div class="modal fade" id="clusterReviewModal" tabindex="-1" aria-labelledby="clusterReviewTitle" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-fullscreen-md-down modal-dialog-centered modal-dialog-scrollable">
+      <div class="modal-content">
+        <div class="modal-header">
+          <div class="min-w-0">
+            <h5 class="modal-title fw-bold mb-0" id="clusterReviewTitle">
+              <i class="fa-solid fa-images text-success me-2"></i><span>Review Captures &amp; Assign Person</span>
+            </h5>
+            <div class="small text-body-secondary" id="clusterReviewSubtitle">
+              Verify the grouped photos below, remove anyone who does not match, and assign the rest at once.
+            </div>
+          </div>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+
+        <div class="modal-body">
+          <div class="row g-3 g-lg-4">
+            <!-- Left: Interactive High-Res Image Viewer + Selectable Thumbnail Gallery -->
+            <div class="col-12 col-lg-7 d-flex flex-column gap-3">
+              <div class="cluster-viewer-stage">
+                <div class="cluster-viewer-canvas">
+                  <img
+                    id="clusterViewerMainImg"
+                    src=""
+                    alt="Selected Snapshot"
+                    class="cluster-viewer-img"
+                  />
+                </div>
+                <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 px-3 py-2 text-light small border-top border-secondary border-opacity-25">
+                  <div class="d-flex align-items-center gap-2">
+                    <button type="button" id="clusterPrevImgBtn" class="btn btn-sm btn-outline-light" title="Previous photo (Left Arrow)">
+                      <i class="fa-solid fa-chevron-left"></i>
+                    </button>
+                    <span id="clusterViewerCounter" class="fw-semibold-num px-1">1 / 1</span>
+                    <button type="button" id="clusterNextImgBtn" class="btn btn-sm btn-outline-light" title="Next photo (Right Arrow)">
+                      <i class="fa-solid fa-chevron-right"></i>
+                    </button>
+                    <button type="button" id="clusterZoomBtn" class="btn btn-sm btn-outline-info" title="Toggle zoom">
+                      <i class="fa-solid fa-magnifying-glass-plus me-1"></i>Zoom
+                    </button>
+                  </div>
+                  <button type="button" id="clusterRemoveCurrentBtn" class="btn btn-sm btn-danger" title="Delete this photo if it is not the same person">
+                    <i class="fa-solid fa-trash-can me-1"></i>Delete Photo
+                  </button>
+                </div>
+                <div id="clusterViewerImgMeta" class="px-3 pb-2 small text-secondary text-truncate">—</div>
+              </div>
+
+              <div>
+                <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+                  <span class="small fw-semibold">
+                    Captured Photos (<span id="clusterKeptCount" class="text-success fw-bold">0</span> selected)
+                  </span>
+                  <button type="button" id="clusterSelectAllBtn" class="btn btn-sm btn-outline-secondary py-0 px-2">Select All</button>
+                </div>
+                <div id="clusterGalleryGrid" class="cluster-thumb-grid"></div>
+              </div>
+            </div>
+
+            <!-- Right: Bulk Approve & Assign Form -->
+            <div class="col-12 col-lg-5">
+              <form id="clusterBulkAssignForm" class="border rounded-3 p-3 bg-body-tertiary h-100 d-flex flex-column justify-content-between gap-3">
+                <div>
+                  <h6 class="fw-bold mb-2">
+                    <i class="fa-solid fa-user-check text-primary me-1"></i>Assign Selected Photos
+                  </h6>
+                  <div id="clusterSuggestionBanner" class="alert alert-info py-2 px-3 small d-none mb-3"></div>
+
+                  <div class="btn-group w-100 mb-3" role="group" aria-label="Bulk Assignment Mode">
+                    <input
+                      type="radio"
+                      class="btn-check"
+                      name="clusterAssignModeRadio"
+                      id="clusterModeExisting"
+                      value="existing"
+                      {% if emp_options|length > 0 %}checked{% endif %}
+                      {% if emp_options|length == 0 %}disabled{% endif %}
+                    />
+                    <label class="btn btn-outline-primary btn-sm" for="clusterModeExisting">
+                      <i class="fa-solid fa-user-check me-1"></i>Existing Employee
+                    </label>
+
+                    <input
+                      type="radio"
+                      class="btn-check"
+                      name="clusterAssignModeRadio"
+                      id="clusterModeNew"
+                      value="new"
+                      {% if emp_options|length == 0 %}checked{% endif %}
+                    />
+                    <label class="btn btn-outline-primary btn-sm" for="clusterModeNew">
+                      <i class="fa-solid fa-user-plus me-1"></i>New Employee
+                    </label>
+                  </div>
+
+                  <div id="clusterExistingFields" class="{% if emp_options|length == 0 %}d-none{% endif %}">
+                    <label for="clusterExistingEmpSelect" class="form-label small fw-semibold">
+                      Employee <span class="text-danger">*</span>
+                    </label>
+                    <select id="clusterExistingEmpSelect" class="form-select form-select-sm mb-2">
+                      <option value="">Choose an employee…</option>
+                      {% for emp in emp_options %}
+                        <option value="{{ emp.employee_id }}">
+                          {{ emp.name }} ({{ emp.employee_id }}){% if emp.department %} — {{ emp.department }}{% endif %}
+                        </option>
+                      {% endfor %}
+                    </select>
+                  </div>
+
+                  <div id="clusterNewFields" class="row g-2 {% if emp_options|length > 0 %}d-none{% endif %}">
+                    <div class="col-12">
+                      <label for="clusterNewName" class="form-label small fw-semibold">Full Name <span class="text-danger">*</span></label>
+                      <input type="text" id="clusterNewName" class="form-control form-control-sm" placeholder="e.g. Samuel Bekele" />
+                    </div>
+                    <div class="col-12">
+                      <label for="clusterNewId" class="form-label small fw-semibold">Employee ID (optional)</label>
+                      <input type="text" id="clusterNewId" class="form-control form-control-sm fw-semibold-num" value="{{ next_employee_id|default('Emp001') }}" />
+                    </div>
+                    <div class="col-6">
+                      <label for="clusterNewDept" class="form-label small fw-semibold">Department</label>
+                      <input type="text" id="clusterNewDept" class="form-control form-control-sm" placeholder="Optional" />
+                    </div>
+                    <div class="col-6">
+                      <label for="clusterNewPos" class="form-label small fw-semibold">Position</label>
+                      <input type="text" id="clusterNewPos" class="form-control form-control-sm" placeholder="Optional" />
+                    </div>
+                  </div>
+
+                  <div class="small text-body-secondary mt-3">
+                    <i class="fa-solid fa-wand-magic-sparkles text-success me-1"></i>
+                    Approves all selected alerts, saves cropped face samples for this person, and updates AI recognition.
+                  </div>
+                </div>
+
+                <div class="d-flex flex-column gap-2">
+                  <button type="submit" id="clusterBulkSubmitBtn" class="btn btn-success fw-semibold">
+                    <i class="fa-solid fa-check-double me-1"></i>Approve &amp; Assign (<span id="clusterSubmitCount">0</span>)
+                  </button>
+                  <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">Close</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  {% endif %}
 {% endblock %}

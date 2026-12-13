@@ -167,7 +167,7 @@ class MultiCameraManager:
                 self._file_lock = None
             self._started = False
 
-    def activate_video_source(self, video_path, name=None, loop=True):
+    def activate_video_source(self, video_path, name=None, loop=True, auto_delete_on_stop=False):
         """Start or replace the dynamic looping 'cam_video' replay reader & AI pipeline."""
         if self.cloud_dashboard_only:
             raise RuntimeError("Video replay is disabled in CLOUD_DASHBOARD_ONLY mode.")
@@ -252,16 +252,20 @@ class MultiCameraManager:
                 "filename": os.path.basename(abs_path),
                 "path": abs_path,
                 "loop": bool(loop),
+                "auto_delete_on_stop": bool(auto_delete_on_stop),
             }
             self.active_video_info = info
             log.info("Activated video replay source %s -> %s", cam_id, abs_path)
             return dict(info)
 
     def stop_video_source(self):
-        """Stop and remove the dynamic 'cam_video' replay source if active."""
+        """Stop and remove the dynamic 'cam_video' replay source if active, deleting temp upload if flagged."""
         cam_id = "cam_video"
+        delete_path = None
         with self._lifecycle_lock:
             removed = False
+            if self.active_video_info and self.active_video_info.get("auto_delete_on_stop"):
+                delete_path = self.active_video_info.get("path")
             old_pipe = self.pipelines.pop(cam_id, None)
             if old_pipe is not None:
                 removed = True
@@ -280,7 +284,12 @@ class MultiCameraManager:
                 self._camera_order.remove(cam_id)
             self._index_to_id.pop(cam_id, None)
             self.active_video_info = None
-            return removed
+        if delete_path and os.path.isfile(delete_path):
+            try:
+                os.remove(delete_path)
+            except OSError:
+                pass
+        return removed
 
     def _resolve_camera_id(self, camera_ref=None):
         if camera_ref is None or camera_ref == "":

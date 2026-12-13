@@ -63,6 +63,7 @@ if PROJECT_ROOT not in sys.path:
 
 from utils.runtime_config import get_port, load_env  # noqa: E402
 from utils.simulated_camera import SimulatedCamera  # noqa: E402
+from utils.snapshot_clusters import cluster_active_identity_alerts  # noqa: E402
 
 load_env(PROJECT_ROOT)
 
@@ -689,6 +690,8 @@ class _CameraWorker:
 
     def stop(self):
         self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
         if self._cap is not None:
             try:
                 self._cap.release()
@@ -747,9 +750,12 @@ class VideoStreamManager:
 
     def reload_face_model(self):
         with self._tracker_lock:
-            if self._tracker is not None and hasattr(self._tracker, "_init_face_recognizer"):
+            if self._tracker is not None:
                 try:
-                    self._tracker._init_face_recognizer()
+                    if hasattr(self._tracker, "refresh_face_gallery"):
+                        self._tracker.refresh_face_gallery()
+                    elif hasattr(self._tracker, "_init_face_recognizer"):
+                        self._tracker._init_face_recognizer()
                 except Exception:
                     pass
 
@@ -779,7 +785,7 @@ class VideoStreamManager:
                 worker.touch()
             return worker
 
-    def activate_video_source(self, video_path, name=None, loop=True):
+    def activate_video_source(self, video_path, name=None, loop=True, auto_delete_on_stop=False):
         """Start or replace the dynamic looping 'cam_video' replay worker."""
         if CLOUD_DASHBOARD_ONLY:
             raise RuntimeError("Video replay is disabled in CLOUD_DASHBOARD_ONLY mode.")
@@ -802,18 +808,27 @@ class VideoStreamManager:
                 "filename": os.path.basename(abs_path),
                 "path": abs_path,
                 "loop": bool(loop),
+                "auto_delete_on_stop": bool(auto_delete_on_stop),
             }
             self.active_video_info = info
             return dict(info)
 
     def stop_video_source(self):
-        """Stop and remove the dynamic 'cam_video' replay worker if active."""
+        """Stop and remove the dynamic 'cam_video' replay worker if active, deleting temp upload if flagged."""
+        delete_path = None
         with self._lock:
+            if self.active_video_info and self.active_video_info.get("auto_delete_on_stop"):
+                delete_path = self.active_video_info.get("path")
             old_worker = self._workers.pop("cam_video", None)
             self._probe_cache = None
             self.active_video_info = None
         if old_worker is not None:
             old_worker.stop()
+            if delete_path and os.path.isfile(delete_path):
+                try:
+                    os.remove(delete_path)
+                except OSError:
+                    pass
             return True
         return False
 
@@ -1027,20 +1042,87 @@ def _save_uploaded_faces(employee_id, file_storages, enforce_quality=True):
     return saved_count, rejected
 
 
-def _safe_retrain_face_model():
-    """Retrain LBPH and/or embedding gallery safely without crashing HTTP handlers."""
-    try:
-        ok, msg = train_face_model()
-        emb_saved = 0
-        rec_backend = str(SETTINGS.get("recognition", {}).get("backend", "lbph")).lower()
-        if rec_backend in ("sface", "arcface_onnx"):
+_SHARED_REC_LOCK = threading.Lock()
+_SHARED_REC_INSTANCE = None
+_SHARED_REC_KEY = None
+
+_LBPH_BG_LOCK = threading.Lock()
+_LBPH_BG_RUNNING = False
+_LBPH_BG_PENDING = False
+
+
+def _get_shared_face_recognizer():
+    """Return a cached StagedFaceRecognizer keyed by (db_id, backend) to avoid 6s re-init per request."""
+    global _SHARED_REC_INSTANCE, _SHARED_REC_KEY
+    backend = str(SETTINGS.get("recognition", {}).get("backend", "lbph")).lower()
+    key = (id(db), backend)
+    with _SHARED_REC_LOCK:
+        if _SHARED_REC_INSTANCE is None or _SHARED_REC_KEY != key:
+            _SHARED_REC_INSTANCE = StagedFaceRecognizer(db, settings=SETTINGS)
+            _SHARED_REC_KEY = key
+        return _SHARED_REC_INSTANCE
+
+
+def _schedule_background_lbph_retrain():
+    """Refresh fallback LBPH trainer in background without blocking approval/enrollment responses."""
+    global _LBPH_BG_RUNNING, _LBPH_BG_PENDING
+    with _LBPH_BG_LOCK:
+        _LBPH_BG_PENDING = True
+        if _LBPH_BG_RUNNING:
+            return
+        _LBPH_BG_RUNNING = True
+
+    def _worker():
+        global _LBPH_BG_RUNNING, _LBPH_BG_PENDING
+        while True:
+            with _LBPH_BG_LOCK:
+                if not _LBPH_BG_PENDING:
+                    _LBPH_BG_RUNNING = False
+                    return
+                _LBPH_BG_PENDING = False
             try:
-                rec = StagedFaceRecognizer(db, settings=SETTINGS)
-                if rec.active_backend in ("sface", "arcface_onnx"):
-                    emb_saved = rec.rebuild_embeddings(face_db_dir=get_face_database_dir())
+                train_face_model(
+                    dataset_path=get_face_database_dir(),
+                    trainer_path=get_face_trainer_path(),
+                    label_map_path=get_label_map_path(),
+                )
             except Exception:
                 pass
-        if ok or emb_saved > 0:
+
+    threading.Thread(target=_worker, name="lbph-bg-retrain", daemon=True).start()
+
+
+def _safe_retrain_face_model():
+    """
+    Update face recognition model & live camera gallery cleanly:
+    - For sface/arcface_onnx: incrementally embeds only new/changed photos using GPU ORT
+      (~0.1-0.5s), refreshes camera galleries in-place, and updates fallback LBPH asynchronously.
+    - For lbph: runs train_face_model() and reloads camera recognizers.
+    """
+    try:
+        rec_backend = str(SETTINGS.get("recognition", {}).get("backend", "lbph")).lower()
+        if rec_backend in ("sface", "arcface_onnx"):
+            rec = _get_shared_face_recognizer()
+            if rec.active_backend in ("sface", "arcface_onnx"):
+                emb_total = rec.rebuild_embeddings(
+                    face_db_dir=get_face_database_dir(),
+                    incremental=True,
+                )
+                stream_manager.reload_face_model()
+                _schedule_background_lbph_retrain()
+                return True, {
+                    "backend": rec.active_backend,
+                    "provider": getattr(rec, "execution_provider", "CPU"),
+                    "embeddings": emb_total,
+                    "employees": len(rec._gallery),
+                }
+
+        ok, msg = train_face_model(
+            dataset_path=get_face_database_dir(),
+            trainer_path=get_face_trainer_path(),
+            label_map_path=get_label_map_path(),
+        )
+        if ok:
             stream_manager.reload_face_model()
         return ok, msg
     except Exception as exc:
@@ -1646,8 +1728,16 @@ def retrain_face_model_route():
     ok, msg = _safe_retrain_face_model()
     _audit("LBPH_RETRAINED", target="face_trainer.yml", details=str(msg), status="SUCCESS" if ok else "FAILED")
     if ok:
-        count = len(msg) if isinstance(msg, dict) else 0
-        flash(f"Face recognition model retrained successfully ({count} enrolled employee(s)).", "success")
+        if isinstance(msg, dict) and "embeddings" in msg:
+            count = int(msg.get("employees", 0))
+            flash(
+                f"Face recognition updated ({msg.get('backend', 'sface')} on {msg.get('provider', 'CPU')}: "
+                f"{count} employee(s), {msg['embeddings']} embedding(s)).",
+                "success",
+            )
+        else:
+            count = len(msg) if isinstance(msg, dict) else 0
+            flash(f"Face recognition model retrained successfully ({count} enrolled employee(s)).", "success")
     else:
         flash(f"Model retraining skipped: {msg}", "warning")
     return redirect(url_for("employees"))
@@ -1766,6 +1856,145 @@ def api_auto_capture_frame():
             "sharpness": q_info.get("sharpness"),
             "brightness": q_info.get("brightness"),
         },
+    })
+
+
+def _extract_diverse_faces_from_video(video_path, session_dir, target_count=10, sample_fps=5.0, max_frames=240):
+    """
+    Scan a video file once, collect up to `target_count` sharp, diverse-angle tightly cropped
+    face images into `session_dir`, and return preview thumbnails without retaining raw video.
+    """
+    cap = cv2.VideoCapture(video_path)
+    if cap is None or not cap.isOpened():
+        if cap is not None:
+            cap.release()
+        raise ValueError("Unable to open video file with OpenCV.")
+
+    src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    step = max(1, int(round(src_fps / sample_fps))) if src_fps > 0 else 5
+
+    collected_sigs = []
+    previews = []
+    frame_idx = 0
+    sampled = 0
+    existing_count = len(
+        [f for f in os.listdir(session_dir) if os.path.splitext(f)[1].lower() in ALLOWED_IMAGE_EXTENSIONS]
+    )
+
+    try:
+        while sampled < max_frames and len(previews) + existing_count < target_count:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            frame_idx += 1
+            if (frame_idx - 1) % step != 0:
+                continue
+            sampled += 1
+
+            ok_enc, raw_buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+            if not ok_enc:
+                continue
+            q_ok, q_info = evaluate_face_image_quality(raw_buf.tobytes())
+            if not q_ok or "face_box" not in q_info:
+                continue
+
+            fx, fy, fw, fh = q_info["face_box"]
+            pad = max(16, int(max(fw, fh) * 0.25))
+            h, w = frame.shape[:2]
+            crop = frame[max(0, fy - pad) : min(h, fy + fh + pad), max(0, fx - pad) : min(w, fx + fw + pad)]
+            if crop.size == 0:
+                continue
+
+            # Diversity check: skip near-duplicate consecutive frames while still gathering angles
+            sig = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), (32, 32)).astype(np.float32)
+            if collected_sigs:
+                min_diff = min(float(np.mean(np.abs(sig - prev))) for prev in collected_sigs)
+                if min_diff < 3.0:
+                    continue
+            collected_sigs.append(sig)
+
+            ok_crop, crop_buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            if not ok_crop:
+                continue
+            seq_num = existing_count + len(previews) + 1
+            fname = f"vidface_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3]}_{seq_num:02d}.jpg"
+            with open(os.path.join(session_dir, fname), "wb") as out_f:
+                out_f.write(crop_buf.tobytes())
+
+            thumb = cv2.resize(crop, (96, 96))
+            ok_th, th_buf = cv2.imencode(".jpg", thumb, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            thumb_url = "data:image/jpeg;base64," + base64.b64encode(th_buf.tobytes()).decode("ascii") if ok_th else ""
+            previews.append(thumb_url)
+    finally:
+        cap.release()
+
+    return {
+        "frames_scanned": frame_idx,
+        "frames_sampled": sampled,
+        "captured_count": len(previews),
+        "total_count": existing_count + len(previews),
+        "previews": previews,
+    }
+
+
+@app.route("/api/employees/extract-faces-from-video", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN)
+def api_extract_faces_from_video():
+    """Upload a short video clip, extract diverse tight face crops into session, and immediately delete the video."""
+    raw_sid = request.form.get("capture_session_id")
+    session_id, session_dir = _get_capture_session_dir(raw_sid)
+    target_count = int(request.form.get("target_count") or 10)
+    target_count = max(3, min(25, target_count))
+
+    uploaded = request.files.get("video_file")
+    if not uploaded or not uploaded.filename:
+        return jsonify({"ok": False, "error": "Please select a video file to extract faces from."}), 400
+
+    raw_name = secure_filename(uploaded.filename)
+    ext = os.path.splitext(raw_name)[1].lower()
+    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+        return jsonify({"ok": False, "error": f"Unsupported video format '{ext or 'unknown'}'."}), 400
+
+    os.makedirs(VIDEO_UPLOADS_DIR, exist_ok=True)
+    tmp_video = os.path.abspath(
+        os.path.join(VIDEO_UPLOADS_DIR, f"tmp_extract_{secrets.token_hex(6)}{ext}")
+    )
+    uploaded.save(tmp_video)
+
+    try:
+        res = _extract_diverse_faces_from_video(tmp_video, session_dir, target_count=target_count)
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"Unable to extract faces: {exc}"}), 400
+    finally:
+        if os.path.isfile(tmp_video):
+            try:
+                os.remove(tmp_video)
+            except OSError:
+                pass
+
+    if res["captured_count"] == 0:
+        return jsonify({
+            "ok": False,
+            "capture_session_id": session_id,
+            "deleted_video": True,
+            "error": "No clear front-facing faces passed biometric quality checks in that clip.",
+        }), 400
+
+    _audit(
+        "VIDEO_FACES_EXTRACTED",
+        target=raw_name,
+        details=f"samples={res['captured_count']}, sampled={res['frames_sampled']}, video_deleted=True",
+    )
+    return jsonify({
+        "ok": True,
+        "capture_session_id": session_id,
+        "count": res["total_count"],
+        "captured_now": res["captured_count"],
+        "target": target_count,
+        "previews": res["previews"],
+        "frames_sampled": res["frames_sampled"],
+        "deleted_video": True,
     })
 
 
@@ -2435,17 +2664,107 @@ def api_list_videos():
     })
 
 
+def _process_video_once_and_cleanup(video_path, display_name, delete_after=True, sample_fps=6.0):
+    """
+    Scan a video file end-to-end once (smart frame sampling, no sleep throttle), record recognition /
+    attendance / crossing events through OccupancyTracker, release capture, and delete temp video if requested.
+    """
+    from occupancy_tracker import OccupancyTracker
+
+    cap = cv2.VideoCapture(video_path)
+    if cap is None or not cap.isOpened():
+        if cap is not None:
+            cap.release()
+        raise ValueError("Unable to open video file for processing.")
+
+    cam_cfg = SETTINGS.get("camera", {})
+    target_w = int(cam_cfg.get("frame_width", 1040))
+    target_h = int(cam_cfg.get("frame_height", 560))
+
+    src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    step = max(1, int(round(src_fps / sample_fps))) if src_fps > 0 else 4
+
+    tracker = OccupancyTracker(
+        db_path=None if db.is_postgres else db.db_path,
+        capacity_limit=CAPACITY_LIMIT,
+        camera_id="cam_video",
+        camera_name=f"Video Batch: {display_name}",
+        coordinator=getattr(stream_manager, "coordinator", None),
+        db_writer=getattr(stream_manager, "db_writer", None),
+        flow_counting_enabled=_is_flow_counting_enabled(),
+    )
+
+    frames_total = 0
+    frames_analyzed = 0
+    crossing_events = 0
+    recognized = {}
+    base_ts = time.time()
+
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            frames_total += 1
+            if (frames_total - 1) % step != 0:
+                continue
+
+            if frame.shape[1] != target_w or frame.shape[0] != target_h:
+                frame = cv2.resize(frame, (target_w, target_h))
+
+            sim_ts = base_ts + (frames_total / max(1.0, src_fps if src_fps > 0 else 15.0))
+            _, events = tracker.process_frame(frame, custom_timestamp=sim_ts, annotate=False)
+            frames_analyzed += 1
+            crossing_events += len(events)
+
+            for tr in tracker.tracks.values():
+                if tr.person_type == "KNOWN" and tr.person_id and tr.person_id != "UNKNOWN":
+                    recognized[tr.person_id] = {
+                        "employee_id": tr.person_id,
+                        "name": tr.person_name,
+                        "confidence": _to_confidence_pct(tr.confidence, "KNOWN"),
+                    }
+    finally:
+        cap.release()
+
+    db_writer = getattr(stream_manager, "db_writer", None)
+    if db_writer is not None and hasattr(db_writer, "flush"):
+        try:
+            db_writer.flush(timeout=5.0)
+        except Exception:
+            pass
+
+    deleted_file = False
+    if delete_after and os.path.isfile(video_path):
+        try:
+            os.remove(video_path)
+            deleted_file = True
+        except OSError:
+            pass
+
+    return {
+        "frames_total": frames_total,
+        "frames_analyzed": frames_analyzed,
+        "crossing_events": crossing_events,
+        "recognized_count": len(recognized),
+        "recognized_people": list(recognized.values()),
+        "deleted_file": deleted_file,
+    }
+
+
 @app.route("/api/videos/import", methods=["POST"])
 @login_required
 @role_required(ROLE_ADMIN, ROLE_SECURITY)
 def api_import_video():
-    """Upload or select a local video file and start a looping AI replay stream ('cam_video')."""
+    """Upload or select a local video file, process once & auto-delete OR start live AI replay ('cam_video')."""
     if CLOUD_DASHBOARD_ONLY:
         return jsonify({"ok": False, "error": "Video replay is unavailable in CLOUD_DASHBOARD_ONLY mode."}), 400
 
     uploaded = request.files.get("video_file")
     existing_rel = request.form.get("existing_video") or (request.get_json(silent=True) or {}).get("existing_video")
+    mode = (request.form.get("mode") or (request.get_json(silent=True) or {}).get("mode") or "process_once").strip().lower()
     loop_flag = str(request.form.get("loop", "1")).strip().lower() not in ("0", "false", "no")
+    auto_delete = str(request.form.get("auto_delete", "1")).strip().lower() not in ("0", "false", "no")
 
     target_path = None
     newly_saved = False
@@ -2474,7 +2793,7 @@ def api_import_video():
     else:
         return jsonify({"ok": False, "error": "Please upload a video file or pick an existing file from videos/."}), 400
 
-    # Verify OpenCV can actually decode at least 1 frame before activating pipeline
+    # Verify OpenCV can actually decode at least 1 frame before processing/activating pipeline
     probe = cv2.VideoCapture(target_path)
     readable = bool(probe is not None and probe.isOpened())
     ok_frame = False
@@ -2492,19 +2811,59 @@ def api_import_video():
                 pass
         return jsonify({"ok": False, "error": "Unable to decode video file with OpenCV. Try H.264 MP4 or AVI."}), 400
 
+    abs_uploads = os.path.abspath(VIDEO_UPLOADS_DIR)
+    is_inside_uploads = os.path.abspath(target_path).startswith(abs_uploads + os.sep)
+    should_delete_temp = bool(auto_delete and (newly_saved or is_inside_uploads))
+
+    if mode == "process_once":
+        try:
+            summary = _process_video_once_and_cleanup(
+                target_path,
+                display_name=display_name,
+                delete_after=should_delete_temp,
+            )
+        except Exception as exc:
+            if should_delete_temp and os.path.isfile(target_path):
+                try:
+                    os.remove(target_path)
+                except OSError:
+                    pass
+            _audit("VIDEO_PROCESS_ERROR", target=display_name, details=str(exc), status="FAILED")
+            return jsonify({"ok": False, "error": f"Failed to process video: {exc}"}), 500
+
+        _audit(
+            "VIDEO_PROCESSED_ONCE",
+            target=display_name,
+            details=f"analyzed={summary['frames_analyzed']}, recognized={summary['recognized_count']}, deleted={summary['deleted_file']}",
+        )
+        return jsonify({
+            "ok": True,
+            "mode": "process_once",
+            "summary": summary,
+            "deleted_file": summary["deleted_file"],
+            "videos": _list_available_videos(),
+            "cameras": stream_manager.get_camera_list(),
+        })
+
     try:
         info = stream_manager.activate_video_source(
             target_path,
             name=f"Video Replay: {display_name}",
             loop=loop_flag,
+            auto_delete_on_stop=should_delete_temp,
         )
     except Exception as exc:
         _audit("VIDEO_SOURCE_IMPORT_ERROR", target=display_name, details=str(exc), status="FAILED")
         return jsonify({"ok": False, "error": f"Failed to start video replay: {exc}"}), 500
 
-    _audit("VIDEO_SOURCE_IMPORTED", target=display_name, details=f"loop={loop_flag}, path={info.get('filename')}")
+    _audit(
+        "VIDEO_SOURCE_IMPORTED",
+        target=display_name,
+        details=f"loop={loop_flag}, auto_delete={should_delete_temp}, path={info.get('filename')}",
+    )
     return jsonify({
         "ok": True,
+        "mode": "live_replay",
         "camera_id": "cam_video",
         "video": info,
         "stream_url": url_for("video_feed", camera="cam_video"),
@@ -2522,7 +2881,37 @@ def api_stop_video():
     return jsonify({
         "ok": True,
         "stopped": stopped,
+        "videos": _list_available_videos(),
         "cameras": stream_manager.get_camera_list(),
+    })
+
+
+@app.route("/api/videos/cleanup", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN, ROLE_SECURITY)
+def api_cleanup_uploaded_videos():
+    """Delete inactive temporary files inside videos/uploads/ to free disk space."""
+    active_path = (getattr(stream_manager, "active_video_info", None) or {}).get("path")
+    removed_count = 0
+    freed_bytes = 0
+    if os.path.isdir(VIDEO_UPLOADS_DIR):
+        for fname in os.listdir(VIDEO_UPLOADS_DIR):
+            fpath = os.path.abspath(os.path.join(VIDEO_UPLOADS_DIR, fname))
+            if not os.path.isfile(fpath) or (active_path and os.path.abspath(active_path) == fpath):
+                continue
+            try:
+                sz = os.path.getsize(fpath)
+                os.remove(fpath)
+                removed_count += 1
+                freed_bytes += sz
+            except OSError:
+                pass
+    _audit("VIDEOS_UPLOADS_CLEANED", target="videos/uploads", details=f"removed={removed_count}, bytes={freed_bytes}")
+    return jsonify({
+        "ok": True,
+        "removed_count": removed_count,
+        "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+        "videos": _list_available_videos(),
     })
 
 
@@ -2700,15 +3089,71 @@ def security_alerts():
         s_item["snapshot_url"] = _build_snapshot_url(s_item.get("snapshot_path"))
         pending_snapshots.append(s_item)
 
+    cluster_rec = None
+    try:
+        tracker_ref = getattr(stream_manager, "_get_tracker", lambda: None)()
+        if tracker_ref is not None and getattr(tracker_ref, "staged_recognizer", None) is not None:
+            cluster_rec = tracker_ref.staged_recognizer
+        elif str(SETTINGS.get("recognition", {}).get("backend", "lbph")).lower() in ("sface", "arcface_onnx"):
+            cluster_rec = _get_shared_face_recognizer()
+    except Exception:
+        cluster_rec = None
+
+    alert_clusters, grouped_alert_ids = cluster_active_identity_alerts(
+        alerts=enriched_alerts,
+        pending_snapshots=pending_snapshots,
+        resolve_path_fn=_resolve_snapshot_file_path,
+        build_url_fn=_build_snapshot_url,
+        recognizer=cluster_rec,
+    )
+    for grp in alert_clusters:
+        if grp.get("suggestion"):
+            grp["suggestion"]["score_pct"] = _to_confidence_pct(
+                grp["suggestion"].get("similarity", 0.0), "KNOWN"
+            )
+
     return render_template(
         "security_alerts.html",
         alerts=enriched_alerts,
         pending_snapshots=pending_snapshots,
+        alert_clusters=alert_clusters,
+        grouped_alert_ids=grouped_alert_ids,
         employees=db.get_all_employees(),
         next_employee_id=db.generate_next_employee_id(),
         alert_stats=stats,
         cameras=stream_manager.get_camera_list(),
     )
+
+
+def _save_snapshot_face_for_training(abs_snap, dest_dir, file_tag="snapshot"):
+    """Copy a snapshot (preferring fast YuNet tight padded face crop when detected) into dest_dir."""
+    if not abs_snap or not os.path.isfile(abs_snap):
+        return False
+    os.makedirs(dest_dir, exist_ok=True)
+    dest_file = os.path.join(
+        dest_dir,
+        f"{file_tag}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3]}.jpg",
+    )
+    try:
+        img = cv2.imread(abs_snap)
+        if img is not None and getattr(img, "size", 0) > 0:
+            rec = _get_shared_face_recognizer()
+            if rec is not None and getattr(rec, "_yunet", None) is not None:
+                face_row, ref_img = rec.detect_largest_face(img)
+                if face_row is not None:
+                    fx, fy, fw, fh = [int(v) for v in face_row[:4]]
+                    pad = max(16, int(max(fw, fh) * 0.25))
+                    ih, iw = ref_img.shape[:2]
+                    crop = ref_img[
+                        max(0, fy - pad) : min(ih, fy + fh + pad),
+                        max(0, fx - pad) : min(iw, fx + fw + pad),
+                    ]
+                    if crop.size > 0 and cv2.imwrite(dest_file, crop):
+                        return True
+    except Exception:
+        pass
+    shutil.copy2(abs_snap, dest_file)
+    return True
 
 
 def _assign_snapshot_to_employee(abs_snap, form_data, file_tag="snapshot"):
@@ -2738,14 +3183,9 @@ def _assign_snapshot_to_employee(abs_snap, form_data, file_tag="snapshot"):
     retrain_ok, retrain_msg = True, ""
     if abs_snap and os.path.isfile(abs_snap):
         dest_dir = os.path.join(get_face_database_dir(), target_emp["employee_id"])
-        os.makedirs(dest_dir, exist_ok=True)
-        dest_file = os.path.join(
-            dest_dir,
-            f"{file_tag}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3]}.jpg",
-        )
-        shutil.copy2(abs_snap, dest_file)
-        copied_photo = True
-        retrain_ok, retrain_msg = _safe_retrain_face_model()
+        copied_photo = _save_snapshot_face_for_training(abs_snap, dest_dir, file_tag=file_tag)
+        if copied_photo:
+            retrain_ok, retrain_msg = _safe_retrain_face_model()
 
     return target_emp, copied_photo, retrain_ok, retrain_msg
 
@@ -2901,6 +3341,179 @@ def dismiss_alert(alert_id):
         return jsonify({"ok": bool(updated), "status": "DISMISSED"}), (200 if updated else 404)
     flash("Security alert dismissed." if updated else "Alert not found.", "info" if updated else "warning")
     return redirect(url_for("security_alerts"))
+
+
+@app.route("/security-alerts/bulk-approve-assign", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN, ROLE_SECURITY)
+def bulk_approve_assign_alerts():
+    """Approve & assign an entire cluster of similar alerts/snapshots to one employee in one step."""
+    payload = request.get_json(silent=True) or {}
+    if payload:
+        raw_ids = payload.get("alert_ids") or []
+        form_data = payload
+    else:
+        raw_ids = request.form.getlist("alert_ids")
+        if len(raw_ids) == 1 and "," in str(raw_ids[0]):
+            raw_ids = [x.strip() for x in str(raw_ids[0]).split(",") if x.strip()]
+        form_data = request.form
+
+    alert_ids = []
+    for x in raw_ids:
+        try:
+            aid = int(x)
+            if aid not in alert_ids:
+                alert_ids.append(aid)
+        except (TypeError, ValueError):
+            continue
+
+    if not alert_ids:
+        return jsonify({"ok": False, "error": "Select at least one photo/alert to approve and assign."}), 400
+
+    # Resolve or register the target employee first (training once after saving all unique crops)
+    try:
+        target_emp, _, _, _ = _assign_snapshot_to_employee(
+            abs_snap=None,
+            form_data=form_data,
+            file_tag="bulk",
+        )
+    except (DuplicatePersonError, ValueError, LookupError) as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+    actor = session.get("username", "Security Admin")
+    emp_id = target_emp["employee_id"]
+    emp_name = target_emp["name"]
+    dest_dir = os.path.join(get_face_database_dir(), emp_id)
+
+    seen_paths = set()
+    saved_photos = 0
+    resolved_count = 0
+    note = f"Bulk approved & assigned ({len(alert_ids)} alerts) to {emp_name} ({emp_id})"
+
+    for aid in alert_ids:
+        al = db.get_security_alert(aid)
+        if not al:
+            continue
+        snap_rel = al.get("snapshot_path")
+        abs_snap = _resolve_snapshot_file_path(snap_rel)
+        if abs_snap and abs_snap not in seen_paths and saved_photos < 15:
+            seen_paths.add(abs_snap)
+            if _save_snapshot_face_for_training(abs_snap, dest_dir, file_tag=f"bulk_{aid}"):
+                saved_photos += 1
+
+        if db.mark_alert_and_snapshot_assigned(
+            alert_id=aid,
+            snapshot_path=snap_rel,
+            acknowledged_by=actor,
+            assignment_note=note,
+        ):
+            resolved_count += 1
+
+        if al.get("track_id") is not None:
+            try:
+                db.upgrade_entry_event_identity(
+                    track_id=al["track_id"],
+                    person_id=emp_id,
+                    person_name=emp_name,
+                    date_str=al.get("date"),
+                    camera_id=al.get("camera_id"),
+                )
+            except Exception:
+                pass
+
+    retrain_ok, retrain_msg = (True, "")
+    if saved_photos > 0:
+        retrain_ok, retrain_msg = _safe_retrain_face_model()
+
+    _audit(
+        "ALERTS_BULK_APPROVED_ASSIGNED",
+        target=emp_id,
+        details=f"alerts={resolved_count}, photos_saved={saved_photos}, retrained={retrain_ok}",
+    )
+    return jsonify({
+        "ok": True,
+        "employee_id": emp_id,
+        "name": emp_name,
+        "resolved_count": resolved_count,
+        "saved_photos": saved_photos,
+        "retrain_ok": retrain_ok,
+        "message": (
+            f"Bulk approved {resolved_count} alert(s) -> {emp_name} ({emp_id}) "
+            f"with {saved_photos} face sample(s)"
+            + (" and updated recognizer." if retrain_ok else f" ({retrain_msg}).")
+        ),
+    })
+
+
+@app.route("/security-alerts/snapshot/remove", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN, ROLE_SECURITY)
+def remove_snapshot_from_cluster():
+    """Dismiss a non-matching alert/snapshot from a person cluster and delete its orphan image file."""
+    payload = request.get_json(silent=True) or request.form
+    try:
+        alert_id = int(payload.get("alert_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Invalid alert_id."}), 400
+
+    al = db.get_security_alert(alert_id)
+    if not al:
+        return jsonify({"ok": False, "error": "Alert not found."}), 404
+
+    actor = session.get("username", "Security Admin")
+    snap_rel = al.get("snapshot_path")
+    db.dismiss_security_alert(alert_id, acknowledged_by=actor)
+
+    # Also mark any matching PENDING snapshot row as DISMISSED
+    if snap_rel:
+        for s in db.get_pending_snapshots(status="PENDING"):
+            if str(s.get("snapshot_path") or "").strip() == str(snap_rel).strip():
+                db.resolve_pending_snapshot(s["id"], new_status="DISMISSED")
+
+    deleted_file = False
+    abs_snap = _resolve_snapshot_file_path(snap_rel)
+    if abs_snap and os.path.isfile(abs_snap):
+        still_active_ref = any(
+            a.get("snapshot_path") == snap_rel and str(a.get("status", "")).upper() == "ACTIVE"
+            for a in db.get_security_alerts(status="ACTIVE", limit=500)
+        )
+        still_enrolled_ref = any(
+            s.get("snapshot_path") == snap_rel and str(s.get("status", "")).upper() == "ENROLLED"
+            for s in db.get_pending_snapshots(status="ENROLLED")
+        )
+        if not still_active_ref and not still_enrolled_ref:
+            try:
+                os.remove(abs_snap)
+                deleted_file = True
+            except OSError:
+                pass
+
+    _audit(
+        "CLUSTER_SNAPSHOT_REMOVED",
+        target=f"alert#{alert_id}",
+        details=f"deleted_file={deleted_file}",
+    )
+    return jsonify({"ok": True, "alert_id": alert_id, "deleted_file": deleted_file})
+
+
+@app.route("/security-alerts/bulk-dismiss", methods=["POST"])
+@login_required
+@role_required(ROLE_ADMIN, ROLE_SECURITY)
+def bulk_dismiss_alerts():
+    """Dismiss all active alerts belonging to an unidentified person cluster."""
+    payload = request.get_json(silent=True) or {}
+    raw_ids = payload.get("alert_ids") or []
+    actor = session.get("username", "Security Admin")
+    dismissed = 0
+    for x in raw_ids:
+        try:
+            aid = int(x)
+        except (TypeError, ValueError):
+            continue
+        if db.dismiss_security_alert(aid, acknowledged_by=actor):
+            dismissed += 1
+    _audit("ALERTS_BULK_DISMISSED", target="cluster", details=f"dismissed={dismissed}")
+    return jsonify({"ok": True, "dismissed_count": dismissed})
 
 
 @app.route("/snapshots/<path:filename>")

@@ -1,0 +1,72 @@
+services:
+  visionguard-gpu:
+    build:
+      context: .
+      dockerfile: Dockerfile.gpu
+    image: visionguard-ai:gpu
+    container_name: visionguard_gpu
+    restart: unless-stopped
+    init: true
+    shm_size: "2gb"
+    env_file:
+      - .env.gpu
+    environment:
+      FLASK_HOST: 0.0.0.0
+      PORT: 5000
+      FLASK_PORT: 5000
+      CLOUD_DASHBOARD_ONLY: 0
+      MULTI_CAMERA_ENABLED: 1
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
+      REQUIRE_GPU: ${REQUIRE_GPU:-0}
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+    ports:
+      - "${HOST_PORT:-5000}:5000"
+    volumes:
+      - ./config:/app/config
+      - ./database:/app/database
+      - ./face_database:/app/face_database
+      - ./captured_photos:/app/captured_photos
+      - ./models:/app/models
+      - ./reports/pending_snapshots:/app/reports/pending_snapshots
+      - ./logs:/app/logs
+      - ./videos:/app/videos
+    # For local USB webcams on Linux GPU hosts, uncomment below or pass --webcam /dev/video0 via deploy_gpu.sh:
+    # devices:
+    #   - /dev/video0:/dev/video0
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${GPU_COUNT:-all}
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Optional PostgreSQL service for multi-site deployments:
+  # Run with: docker compose -f docker-compose.gpu.yml --profile postgres up -d
+  postgres:
+    image: postgres:16-alpine
+    container_name: visionguard_gpu_postgres
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-visionguard}
+      POSTGRES_USER: ${POSTGRES_USER:-visionguard_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ChangeMeStrongPostgresPass99}
+    volumes:
+      - pg_gpu_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-visionguard_user} -d ${POSTGRES_DB:-visionguard}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pg_gpu_data:

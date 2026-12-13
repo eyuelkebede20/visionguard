@@ -1,2 +1,2 @@
-# Optional Stage C ArcFace ONNX GPU inference
-onnxruntime-gpu>=1.18.0
+# Optional Stage B/C ONNX GPU inference (matches PyTorch cu128 CUDA 12.x DLLs)
+onnxruntime-gpu>=1.20.0,<1.24.0

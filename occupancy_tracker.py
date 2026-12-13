@@ -327,6 +327,17 @@ class OccupancyTracker:
             print(f"Face Recognizer initialization warning: {e}")
             self.face_recognizer = None
 
+    def refresh_face_gallery(self):
+        """Reload the live recognition gallery from DB in-place without re-creating ONNX sessions."""
+        if self.staged_recognizer is None:
+            return self._init_face_recognizer()
+        try:
+            self.staged_recognizer.refresh_gallery()
+            self.face_recognizer = self.staged_recognizer.lbph_recognizer
+            self.label_map = dict(self.staged_recognizer.label_map)
+        except Exception:
+            self._init_face_recognizer()
+
     def set_default_boundaries(self, width, height):
         """Set standard horizontal entry and exit boundaries and scale ratio thresholds."""
         self.frame_width = width

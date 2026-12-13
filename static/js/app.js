@@ -217,12 +217,17 @@
 
         const selects = Array.from(controlsRoot.querySelectorAll("[data-filter-attr]"));
         const dateInput = controlsRoot.querySelector("[data-filter-date]");
+        const activeOnlyCheck = controlsRoot.querySelector("[data-filter-active-only]");
         const targetDate = dateInput ? dateInput.value.trim() : "";
 
         let visibleCount = 0;
         rows.forEach((row) => {
           let matches = true;
-          if (query) {
+          if (activeOnlyCheck && activeOnlyCheck.checked) {
+            const st = (row.getAttribute("data-status") || "").trim().toUpperCase();
+            if (st !== "ACTIVE") matches = false;
+          }
+          if (matches && query) {
             const haystack = (row.textContent || "").toLowerCase();
             if (!haystack.includes(query)) matches = false;
           }
@@ -257,15 +262,25 @@
       };
 
       controlsRoot.querySelectorAll("input, select").forEach((el) => {
-        const evt = el.tagName === "INPUT" && el.type !== "date" ? "input" : "change";
-        el.addEventListener(evt, applyFilters);
+        const evt =
+          el.tagName === "INPUT" && el.type !== "date" && el.type !== "checkbox"
+            ? "input"
+            : "change";
+        el.addEventListener(evt, () => {
+          if (el.getAttribute("data-filter-attr") === "status" && el.value !== "ALL") {
+            const activeOnly = controlsRoot.querySelector("[data-filter-active-only]");
+            if (activeOnly) activeOnly.checked = false;
+          }
+          applyFilters();
+        });
       });
 
       const resetBtn = controlsRoot.querySelector("[data-filter-reset]");
       if (resetBtn) {
         resetBtn.addEventListener("click", () => {
           controlsRoot.querySelectorAll("input").forEach((i) => {
-            if (i.type !== "hidden") i.value = "";
+            if (i.type === "checkbox") i.checked = false;
+            else if (i.type !== "hidden") i.value = "";
           });
           controlsRoot.querySelectorAll("select").forEach((s) => {
             s.value = "ALL";
@@ -273,6 +288,7 @@
           applyFilters();
         });
       }
+      applyFilters();
 
       const emptyResetBtn = tbody.querySelector("[data-empty-reset]");
       if (emptyResetBtn && resetBtn) {
@@ -971,9 +987,29 @@
 
         if (titleEl) titleEl.textContent = title;
         if (metaEl) metaEl.textContent = meta;
-        if (imgEl) imgEl.src = imgUrl;
+        if (imgEl) {
+          imgEl.src = imgUrl;
+          imgEl.style.transform = "";
+          imgEl.style.cursor = "zoom-in";
+        }
       });
+      const imgEl = document.getElementById("alertSnapshotImage");
+      if (imgEl) {
+        imgEl.addEventListener("click", () => {
+          const zoomed = imgEl.style.transform === "scale(1.8)";
+          imgEl.style.transform = zoomed ? "" : "scale(1.8)";
+          imgEl.style.cursor = zoomed ? "zoom-in" : "zoom-out";
+        });
+      }
     }
+
+    const hideResolvedCheck = document.getElementById("hideResolvedAlertsToggle");
+    const alertsTable = document.getElementById("securityAlertsTable");
+    const syncActiveOnlyFilter = () => {
+      if (hideResolvedCheck) {
+        hideResolvedCheck.dispatchEvent(new Event("change"));
+      }
+    };
 
     const applyRowAlertStatus = (row, action, newStatus) => {
       if (!row) return;
@@ -991,6 +1027,7 @@
         .forEach((b) => {
           b.disabled = true;
         });
+      syncActiveOnlyFilter();
       showToast(`Alert marked as ${newStatus}.`, action === "acknowledge" ? "success" : "secondary");
     };
 
@@ -1109,6 +1146,342 @@
         await postAlertStateChange(url, row, action);
       });
     });
+
+    // Grouped Unknown-Person Clusters: Multi-Image Viewer + Wrong-Image Delete + Bulk Approve
+    const clustersScript = document.getElementById("alertClustersData");
+    const clusterModalEl = document.getElementById("clusterReviewModal");
+    let clustersList = [];
+    if (clustersScript) {
+      try {
+        clustersList = JSON.parse(clustersScript.textContent || "[]");
+      } catch (_) {
+        clustersList = [];
+      }
+    }
+
+    if (clusterModalEl && Array.isArray(clustersList)) {
+      const clusterMap = new Map(clustersList.map((c) => [c.cluster_id, c]));
+      const mainImg = document.getElementById("clusterViewerMainImg");
+      const counterEl = document.getElementById("clusterViewerCounter");
+      const imgMetaEl = document.getElementById("clusterViewerImgMeta");
+      const galleryGrid = document.getElementById("clusterGalleryGrid");
+      const keptCountEl = document.getElementById("clusterKeptCount");
+      const submitCountEl = document.getElementById("clusterSubmitCount");
+      const prevBtn = document.getElementById("clusterPrevImgBtn");
+      const nextBtn = document.getElementById("clusterNextImgBtn");
+      const zoomBtn = document.getElementById("clusterZoomBtn");
+      const removeCurBtn = document.getElementById("clusterRemoveCurrentBtn");
+      const selectAllBtn = document.getElementById("clusterSelectAllBtn");
+      const bulkForm = document.getElementById("clusterBulkAssignForm");
+      const bulkSubmitBtn = document.getElementById("clusterBulkSubmitBtn");
+      const modeExisting = document.getElementById("clusterModeExisting");
+      const modeNew = document.getElementById("clusterModeNew");
+      const existingWrap = document.getElementById("clusterExistingFields");
+      const newWrap = document.getElementById("clusterNewFields");
+      const existingSel = document.getElementById("clusterExistingEmpSelect");
+      const newNameInput = document.getElementById("clusterNewName");
+      const suggBanner = document.getElementById("clusterSuggestionBanner");
+
+      let activeCluster = null;
+      let activeIndex = 0;
+      const keptIds = new Set();
+
+      const syncBulkMode = (mode) => {
+        const chosen = mode === "existing" && modeExisting && !modeExisting.disabled ? "existing" : "new";
+        if (existingWrap) existingWrap.classList.toggle("d-none", chosen !== "existing");
+        if (newWrap) newWrap.classList.toggle("d-none", chosen !== "new");
+        if (existingSel) existingSel.required = chosen === "existing";
+        if (newNameInput) newNameInput.required = chosen === "new";
+      };
+
+      [modeExisting, modeNew].forEach((r) => {
+        if (r) r.addEventListener("change", () => r.checked && syncBulkMode(r.value));
+      });
+
+      const updateKeptCounters = () => {
+        if (keptCountEl) keptCountEl.textContent = String(keptIds.size);
+        if (submitCountEl) submitCountEl.textContent = String(keptIds.size);
+        if (bulkSubmitBtn) bulkSubmitBtn.disabled = keptIds.size === 0;
+      };
+
+      const setMainZoom = (zoomed) => {
+        if (!mainImg) return;
+        mainImg.classList.toggle("is-zoomed", Boolean(zoomed));
+        if (zoomBtn) {
+          zoomBtn.innerHTML = zoomed
+            ? '<i class="fa-solid fa-magnifying-glass-minus me-1"></i>Reset'
+            : '<i class="fa-solid fa-magnifying-glass-plus me-1"></i>Zoom';
+        }
+      };
+
+      const renderViewerItem = () => {
+        if (!activeCluster || !activeCluster.captures.length) return;
+        activeIndex = Math.max(0, Math.min(activeIndex, activeCluster.captures.length - 1));
+        const item = activeCluster.captures[activeIndex];
+        if (mainImg) {
+          mainImg.src = item.snapshot_url;
+          setMainZoom(false);
+        }
+        if (counterEl) counterEl.textContent = `${activeIndex + 1} / ${activeCluster.captures.length}`;
+        if (imgMetaEl) {
+          imgMetaEl.textContent = `Alert #${item.alert_id} · Track #${item.track_id ?? "-"} · ${item.camera_name} · ${item.date} ${item.time}`;
+        }
+        if (galleryGrid) {
+          galleryGrid.querySelectorAll("[data-thumb-idx]").forEach((card) => {
+            const idx = parseInt(card.getAttribute("data-thumb-idx") || "0", 10);
+            card.classList.toggle("is-active", idx === activeIndex);
+          });
+        }
+      };
+
+      const removePhotoFromCluster = async (alertId) => {
+        if (!activeCluster) return;
+        try {
+          const resp = await fetch("/security-alerts/snapshot/remove", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-CSRFToken": getCsrfToken(),
+            },
+            body: JSON.stringify({ alert_id: alertId }),
+          });
+          const data = await resp.json();
+          if (!resp.ok || !data.ok) throw new Error(data.error || "Unable to remove image.");
+
+          activeCluster.captures = activeCluster.captures.filter((it) => it.alert_id !== alertId);
+          keptIds.delete(alertId);
+
+          // Update alert history row if rendered
+          if (alertsTable) {
+            const row = alertsTable.querySelector(`tr[data-alert-id="${alertId}"]`);
+            if (row) applyRowAlertStatus(row, "dismiss", "DISMISSED");
+          }
+
+          // Update card count badge
+          const cardBadge = document.querySelector(`[data-cluster-count="${activeCluster.cluster_id}"]`);
+          if (cardBadge) {
+            const c = activeCluster.captures.length;
+            cardBadge.textContent = `${c} photo${c === 1 ? "" : "s"}`;
+          }
+
+          if (activeCluster.captures.length === 0) {
+            const cardCol = document.querySelector(`[data-cluster-card="${activeCluster.cluster_id}"]`);
+            if (cardCol) cardCol.remove();
+            const inst = bootstrap.Modal.getInstance(clusterModalEl);
+            if (inst) inst.hide();
+            showToast("All photos removed from this group.", "info");
+            return;
+          }
+
+          renderGalleryGrid();
+          renderViewerItem();
+          updateKeptCounters();
+          showToast("Photo removed from group and dismissed.", "info");
+        } catch (err) {
+          showToast(err.message || "Failed to remove photo.", "danger");
+        }
+      };
+
+      const renderGalleryGrid = () => {
+        if (!galleryGrid || !activeCluster) return;
+        galleryGrid.innerHTML = "";
+        activeCluster.captures.forEach((item, idx) => {
+          const isKept = keptIds.has(item.alert_id);
+          const card = document.createElement("div");
+          card.className = `cluster-thumb-card ${idx === activeIndex ? "is-active" : ""} ${isKept ? "" : "is-skipped"}`;
+          card.setAttribute("data-thumb-idx", String(idx));
+          card.innerHTML = `
+            <img src="${item.snapshot_url}" alt="Alert #${item.alert_id}" />
+            <div class="position-absolute top-0 start-0 p-1">
+              <input type="checkbox" class="form-check-input shadow-sm" data-keep-id="${item.alert_id}" ${isKept ? "checked" : ""} title="Include photo in assignment" />
+            </div>
+            <button type="button" class="btn btn-danger btn-xs position-absolute top-0 end-0 m-1 py-0 px-1" data-del-id="${item.alert_id}" title="Delete photo" style="font-size: 0.7rem;">
+              <i class="fa-solid fa-trash-can"></i>
+            </button>
+            <div class="bg-dark bg-opacity-75 text-light px-1 text-truncate" style="font-size: 0.65rem;">
+              #${item.alert_id} &middot; ${item.time}
+            </div>
+          `;
+          const thumbImg = card.querySelector("img");
+          if (thumbImg) {
+            thumbImg.addEventListener("click", () => {
+              activeIndex = idx;
+              renderViewerItem();
+            });
+          }
+          const cb = card.querySelector("[data-keep-id]");
+          if (cb) {
+            cb.addEventListener("change", () => {
+              if (cb.checked) keptIds.add(item.alert_id);
+              else keptIds.delete(item.alert_id);
+              card.classList.toggle("is-skipped", !cb.checked);
+              updateKeptCounters();
+            });
+          }
+          const delBtn = card.querySelector("[data-del-id]");
+          if (delBtn) {
+            delBtn.addEventListener("click", () => removePhotoFromCluster(item.alert_id));
+          }
+          galleryGrid.appendChild(card);
+        });
+      };
+
+      if (mainImg) {
+        mainImg.addEventListener("click", () => {
+          setMainZoom(!mainImg.classList.contains("is-zoomed"));
+        });
+      }
+      if (zoomBtn && mainImg) {
+        zoomBtn.addEventListener("click", () => {
+          setMainZoom(!mainImg.classList.contains("is-zoomed"));
+        });
+      }
+      if (prevBtn) {
+        prevBtn.addEventListener("click", () => {
+          if (!activeCluster || !activeCluster.captures.length) return;
+          activeIndex = (activeIndex - 1 + activeCluster.captures.length) % activeCluster.captures.length;
+          renderViewerItem();
+        });
+      }
+      if (nextBtn) {
+        nextBtn.addEventListener("click", () => {
+          if (!activeCluster || !activeCluster.captures.length) return;
+          activeIndex = (activeIndex + 1) % activeCluster.captures.length;
+          renderViewerItem();
+        });
+      }
+      if (removeCurBtn) {
+        removeCurBtn.addEventListener("click", () => {
+          if (!activeCluster || !activeCluster.captures.length) return;
+          const cur = activeCluster.captures[activeIndex];
+          if (cur) removePhotoFromCluster(cur.alert_id);
+        });
+      }
+      if (selectAllBtn) {
+        selectAllBtn.addEventListener("click", () => {
+          if (!activeCluster) return;
+          activeCluster.captures.forEach((it) => keptIds.add(it.alert_id));
+          renderGalleryGrid();
+          updateKeptCounters();
+        });
+      }
+
+      document.addEventListener("keydown", (e) => {
+        if (!clusterModalEl.classList.contains("show")) return;
+        if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
+        if (e.key === "ArrowLeft" && prevBtn) prevBtn.click();
+        else if (e.key === "ArrowRight" && nextBtn) nextBtn.click();
+      });
+
+      document.querySelectorAll("[data-open-cluster]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const cid = btn.getAttribute("data-open-cluster");
+          const startIdx = parseInt(btn.getAttribute("data-start-index") || "0", 10) || 0;
+          const grp = clusterMap.get(cid);
+          if (!grp || !grp.captures.length) return;
+
+          activeCluster = grp;
+          activeIndex = startIdx;
+          keptIds.clear();
+          grp.captures.forEach((it) => keptIds.add(it.alert_id));
+
+          if (suggBanner) {
+            if (grp.suggestion && grp.suggestion.employee_id) {
+              suggBanner.textContent = `AI Suggestion: ${grp.suggestion.name} (${grp.suggestion.score_pct || 0}% match)`;
+              suggBanner.classList.remove("d-none");
+              if (modeExisting && !modeExisting.disabled && existingSel) {
+                modeExisting.checked = true;
+                syncBulkMode("existing");
+                existingSel.value = grp.suggestion.employee_id;
+              }
+            } else {
+              suggBanner.classList.add("d-none");
+              const defMode = modeExisting && !modeExisting.disabled ? "existing" : "new";
+              if (modeExisting) modeExisting.checked = defMode === "existing";
+              if (modeNew) modeNew.checked = defMode === "new";
+              syncBulkMode(defMode);
+              if (existingSel) existingSel.value = "";
+            }
+          }
+
+          renderGalleryGrid();
+          renderViewerItem();
+          updateKeptCounters();
+          bootstrap.Modal.getOrCreateInstance(clusterModalEl).show();
+        });
+      });
+
+      document.querySelectorAll("[data-cluster-dismiss]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const cid = btn.getAttribute("data-cluster-dismiss");
+          const grp = clusterMap.get(cid);
+          if (!grp || !grp.captures.length) return;
+          btn.disabled = true;
+          try {
+            const resp = await fetch("/security-alerts/bulk-dismiss", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-CSRFToken": getCsrfToken(),
+              },
+              body: JSON.stringify({ alert_ids: grp.captures.map((it) => it.alert_id) }),
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data.ok) throw new Error("Dismiss failed.");
+            showToast(`Dismissed ${data.dismissed_count} alert(s) in ${grp.label}.`, "info");
+            setTimeout(() => window.location.reload(), 600);
+          } catch (err) {
+            showToast(err.message || "Error dismissing group.", "danger");
+            btn.disabled = false;
+          }
+        });
+      });
+
+      if (bulkForm) {
+        bulkForm.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          if (keptIds.size === 0) {
+            showToast("Keep at least one image to approve and assign.", "warning");
+            return;
+          }
+          const isExisting = modeExisting && modeExisting.checked && !modeExisting.disabled;
+          const payload = {
+            alert_ids: Array.from(keptIds),
+            assign_mode: isExisting ? "existing" : "new",
+            existing_employee_id: existingSel ? existingSel.value : "",
+            name: newNameInput ? newNameInput.value.trim() : "",
+            employee_id: document.getElementById("clusterNewId")?.value || "",
+            department: document.getElementById("clusterNewDept")?.value || "",
+            position: document.getElementById("clusterNewPos")?.value || "",
+          };
+
+          if (bulkSubmitBtn) {
+            bulkSubmitBtn.disabled = true;
+            bulkSubmitBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Bulk Approving...';
+          }
+          try {
+            const resp = await fetch("/security-alerts/bulk-approve-assign", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-CSRFToken": getCsrfToken(),
+              },
+              body: JSON.stringify(payload),
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data.ok) throw new Error(data.error || "Bulk assignment failed.");
+            showToast(data.message || "Bulk approved and assigned!", "success");
+            setTimeout(() => window.location.reload(), 700);
+          } catch (err) {
+            showToast(err.message || "Bulk assignment failed.", "danger");
+            if (bulkSubmitBtn) {
+              bulkSubmitBtn.disabled = false;
+              bulkSubmitBtn.innerHTML = `<i class="fa-solid fa-check-double me-1"></i>Approve &amp; Assign (<span id="clusterSubmitCount">${keptIds.size}</span>)`;
+            }
+          }
+        });
+      }
+    }
   }
 
   /* ------------------------------------------------------------------------
@@ -1294,17 +1667,32 @@
     const parseSourceMode = (rawVal) => {
       if (!rawVal || rawVal === "server") return { kind: "server", cameraId: null };
       if (rawVal === "browser") return { kind: "browser", cameraId: null };
+      if (rawVal === "video_file") return { kind: "video_file", cameraId: null };
       if (rawVal.startsWith("server:")) {
         return { kind: "server", cameraId: rawVal.slice(7) || null };
       }
       return { kind: "server", cameraId: null };
     };
 
+    const videoFileWrap = document.getElementById("autoCaptureVideoFileWrap");
+    const videoFileInput = document.getElementById("autoCaptureVideoFileInput");
+
     const setupCameraSource = async () => {
       stopCaptureLoop();
       stopBrowserCam();
       const parsed = parseSourceMode(sourceSel ? sourceSel.value : "server");
-      if (parsed.kind === "browser") {
+      if (videoFileWrap) {
+        videoFileWrap.classList.toggle("d-none", parsed.kind !== "video_file");
+      }
+      if (parsed.kind === "video_file") {
+        if (browserVid) browserVid.classList.add("d-none");
+        if (serverImg) {
+          serverImg.src = "";
+          serverImg.classList.add("d-none");
+        }
+        setStatus(true, "Pick Video & Click Start Capture");
+        return true;
+      } else if (parsed.kind === "browser") {
         if (serverImg) {
           serverImg.src = "";
           serverImg.classList.add("d-none");
@@ -1439,6 +1827,61 @@
 
     if (startBtn) {
       startBtn.addEventListener("click", async () => {
+        const parsed = parseSourceMode(sourceSel ? sourceSel.value : "server");
+        if (parsed.kind === "video_file") {
+          const clip = videoFileInput && videoFileInput.files && videoFileInput.files[0];
+          if (!clip) {
+            showToast("Choose a video file first.", "warning");
+            return;
+          }
+          const target = parseInt(targetSel ? targetSel.value : "10", 10) || 10;
+          startBtn.disabled = true;
+          startBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Extracting...';
+          setStatus(true, "Extracting Best Faces...");
+          if (feedbackEl) feedbackEl.textContent = "Scanning video frames for crisp, diverse face angles...";
+          try {
+            const fd = new FormData();
+            fd.append("capture_session_id", captureSessionId);
+            fd.append("target_count", String(target));
+            fd.append("video_file", clip);
+            const resp = await fetch("/api/employees/extract-faces-from-video", {
+              method: "POST",
+              headers: { "X-CSRFToken": getCsrfToken() },
+              body: fd,
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data.ok) {
+              throw new Error(data.error || "No usable faces extracted.");
+            }
+            if (data.capture_session_id) captureSessionId = data.capture_session_id;
+            if (thumbGrid) thumbGrid.innerHTML = "";
+            if (Array.isArray(data.previews)) {
+              data.previews.forEach((src, i) => {
+                if (!src || !thumbGrid) return;
+                const box = document.createElement("div");
+                box.className = "face-preview-item";
+                const im = document.createElement("img");
+                im.src = src;
+                im.alt = `Extracted ${i + 1}`;
+                box.appendChild(im);
+                thumbGrid.appendChild(box);
+              });
+            }
+            updateProgress(data.count || 0, data.target || target);
+            if (videoFileInput) videoFileInput.value = "";
+            setStatus(true, `Extracted ${data.count} faces (video deleted)`);
+            showToast(`Extracted ${data.count} diverse face samples and deleted the video.`, "success");
+            showStep2();
+          } catch (err) {
+            setStatus(false, "Extraction failed");
+            if (feedbackEl) feedbackEl.textContent = err.message;
+            showToast(err.message || "Video face extraction failed.", "danger");
+          } finally {
+            startBtn.disabled = false;
+            startBtn.innerHTML = '<i class="fa-solid fa-play me-1"></i>Start Capture';
+          }
+          return;
+        }
         if (sourceSel && sourceSel.value === "browser" && !browserStream) {
           const ok = await setupCameraSource();
           if (!ok) return;
@@ -1732,6 +2175,50 @@
       });
     }
 
+    const modeSelect = document.getElementById("importVideoModeSelect");
+    const loopWrap = document.getElementById("importVideoLoopWrap");
+    const cleanupBtn = document.getElementById("cleanupVideosBtn");
+
+    if (modeSelect && submitBtn) {
+      const syncModeUi = () => {
+        const isLive = modeSelect.value === "live_replay";
+        if (loopWrap) loopWrap.classList.toggle("d-none", !isLive);
+        submitBtn.innerHTML = isLive
+          ? '<i class="fa-solid fa-play me-1"></i>Start AI Video Replay'
+          : '<i class="fa-solid fa-bolt me-1"></i>Process Video';
+      };
+      modeSelect.addEventListener("change", syncModeUi);
+      syncModeUi();
+    }
+
+    if (cleanupBtn) {
+      cleanupBtn.addEventListener("click", async () => {
+        cleanupBtn.disabled = true;
+        try {
+          const resp = await fetch("/api/videos/cleanup", {
+            method: "POST",
+            headers: { "X-CSRFToken": getCsrfToken() },
+          });
+          const data = await resp.json();
+          if (!resp.ok || !data.ok) throw new Error(data.error || "Cleanup failed.");
+          if (existingSel) {
+            existingSel.innerHTML = '<option value="">-- Select a saved video in videos/ --</option>';
+            (data.videos || []).forEach((v) => {
+              const opt = document.createElement("option");
+              opt.value = v.path_rel;
+              opt.textContent = `${v.path_rel} (${v.size_mb} MB)`;
+              existingSel.appendChild(opt);
+            });
+          }
+          showToast(`Removed ${data.removed_count} old upload(s), freed ${data.freed_mb} MB.`, "info");
+        } catch (err) {
+          showToast(err.message || "Unable to clean uploads.", "danger");
+        } finally {
+          cleanupBtn.disabled = false;
+        }
+      });
+    }
+
     if (form) {
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -1742,13 +2229,18 @@
           return;
         }
 
+        const isLiveReplay = modeSelect && modeSelect.value === "live_replay";
         if (submitBtn) {
           submitBtn.disabled = true;
-          submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin me-1"></i>Uploading & Starting AI...';
+          submitBtn.innerHTML = isLiveReplay
+            ? '<i class="fa-solid fa-spinner fa-spin me-1"></i>Starting Replay...'
+            : '<i class="fa-solid fa-spinner fa-spin me-1"></i>Extracting & Cleaning Up...';
         }
         if (statusMsg) {
           statusMsg.classList.remove("d-none");
-          statusMsg.textContent = "Uploading and validating video frames...";
+          statusMsg.textContent = isLiveReplay
+            ? "Uploading and validating video frames..."
+            : "Scanning frames once, extracting detections/attendance, and cleaning up video...";
         }
 
         try {
@@ -1762,14 +2254,26 @@
           if (!resp.ok || !data.ok) {
             throw new Error(data.error || "Video import failed.");
           }
-          syncCameraDropdown(data.cameras, data.camera_id || "cam_video");
-          focusCameraStream(data.camera_id || "cam_video", data.stream_url);
-          if (stopBtn) stopBtn.classList.remove("d-none");
+
           if (window.bootstrap && modalEl) {
             const inst = window.bootstrap.Modal.getInstance(modalEl);
             if (inst) inst.hide();
           }
-          showToast(`Video replay started: ${data.video?.filename || "cam_video"}`, "success");
+
+          if (data.mode === "process_once") {
+            const s = data.summary || {};
+            const delText = data.deleted_file ? " Video deleted from disk." : "";
+            showToast(
+              `Processed ${s.frames_analyzed || 0} sampled frames (${s.recognized_count || 0} recognized).${delText}`,
+              "success"
+            );
+            setTimeout(() => window.location.reload(), 1000);
+          } else {
+            syncCameraDropdown(data.cameras, data.camera_id || "cam_video");
+            focusCameraStream(data.camera_id || "cam_video", data.stream_url);
+            if (stopBtn) stopBtn.classList.remove("d-none");
+            showToast(`Video replay started: ${data.video?.filename || "cam_video"}`, "success");
+          }
         } catch (err) {
           if (statusMsg) {
             statusMsg.classList.remove("d-none");
@@ -1779,7 +2283,10 @@
         } finally {
           if (submitBtn) {
             submitBtn.disabled = false;
-            submitBtn.innerHTML = '<i class="fa-solid fa-play me-1"></i>Start AI Video Replay';
+            const liveNow = modeSelect && modeSelect.value === "live_replay";
+            submitBtn.innerHTML = liveNow
+              ? '<i class="fa-solid fa-play me-1"></i>Start AI Video Replay'
+              : '<i class="fa-solid fa-bolt me-1"></i>Process Video';
           }
         }
       });

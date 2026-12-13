@@ -208,10 +208,14 @@ class CameraReader:
 
             ok, frame = self._cap.read() if self._cap is not None else (False, None)
             if not ok or frame is None:
-                if is_file_source and self.loop_video and self._cap is not None and not self.using_simulated:
-                    self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                    time.sleep(0.02)
-                    continue
+                if is_file_source and not self.using_simulated:
+                    if self.loop_video and self._cap is not None:
+                        self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        time.sleep(0.02)
+                        continue
+                    self._release_cap()
+                    self.status = "COMPLETED"
+                    break
 
                 self.status = "RECONNECTING"
                 self.reconnect_count += 1

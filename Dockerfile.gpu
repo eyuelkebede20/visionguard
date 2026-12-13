@@ -1,0 +1,117 @@
+# VisionGuard AI - Full GPU Container (CUDA 12.8 + cuDNN + PyTorch + ONNX Runtime GPU + OpenCV 5.1)
+# Matches the local GPU runtime (Python 3.12, torch 2.11+cu128, onnxruntime-gpu, YuNet+SFace, YOLOv8n).
+FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
+
+ARG PYTORCH_CUDA_INDEX=https://download.pytorch.org/whl/cu128
+ARG TORCH_VERSION=2.11.0
+ARG TORCHVISION_VERSION=0.26.0
+ARG OPENCV_CONTRIB_VERSION=5.1.0.95
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    DEBIAN_FRONTEND=noninteractive \
+    PATH="/opt/venv/bin:/usr/local/cuda/bin:${PATH}" \
+    LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH}" \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
+    CUDA_MODULE_LOADING=LAZY \
+    FLASK_HOST=0.0.0.0 \
+    PORT=5000 \
+    FLASK_PORT=5000 \
+    WAITRESS_THREADS=24 \
+    WSGI_THREADS=24 \
+    CLOUD_DASHBOARD_ONLY=0 \
+    MULTI_CAMERA_ENABLED=1 \
+    FORCE_HTTPS=0 \
+    SESSION_COOKIE_SECURE=0 \
+    TEMP=/app/config/temp \
+    TMP=/app/config/temp \
+    TORCHINDUCTOR_CACHE_DIR=/app/config/torchinductor \
+    YOLO_CONFIG_DIR=/app/config \
+    OCCUPANCY_DB_PATH=/app/database/system.db
+
+# System packages: Python 3.12, video codecs/V4L2 for RTSP/USB/video import, OpenCV runtime libs, gosu, pg_dump
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.12 \
+    python3.12-venv \
+    python3-pip \
+    python-is-python3 \
+    ffmpeg \
+    libv4l-0 \
+    libglib2.0-0 \
+    libgomp1 \
+    libgl1 \
+    libsm6 \
+    libxext6 \
+    libxrender1 \
+    libxcb1 \
+    postgresql-client \
+    curl \
+    gosu \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Create isolated Python 3.12 venv matching local GPU environment
+RUN python3.12 -m venv /opt/venv \
+    && pip install --no-cache-dir --upgrade pip setuptools wheel
+
+# Install CUDA 12.8 PyTorch + torchvision first so ultralytics reuses them
+RUN pip install --no-cache-dir --index-url "${PYTORCH_CUDA_INDEX}" \
+    "torch==${TORCH_VERSION}" \
+    "torchvision==${TORCHVISION_VERSION}"
+
+COPY requirements-base.txt requirements-gpu.txt requirements-onnx-gpu.txt ./
+
+# Install core app, GPU telemetry (pynvml), and ONNX Runtime GPU, then enforce headless OpenCV Contrib 5.1
+# (ultralytics depends on plain opencv-python which would otherwise shadow cv2.face / YuNet / SFace)
+RUN pip install --no-cache-dir \
+    -r requirements-base.txt \
+    -r requirements-gpu.txt \
+    -r requirements-onnx-gpu.txt \
+    && pip uninstall -y opencv-python opencv-python-headless >/dev/null 2>&1 || true \
+    && pip install --no-cache-dir --force-reinstall --no-deps \
+    "opencv-contrib-python-headless==${OPENCV_CONTRIB_VERSION}"
+
+# Copy project source and model assets
+COPY . .
+
+# Strip any CRLF line endings from shell entrypoint and create non-root runtime user
+RUN sed -i 's/\r$//' /app/scripts/docker_entrypoint.sh \
+    && cp /app/scripts/docker_entrypoint.sh /usr/local/bin/docker_entrypoint.sh \
+    && chmod +x /usr/local/bin/docker_entrypoint.sh \
+    && useradd --create-home --shell /bin/bash appuser \
+    && usermod -aG video appuser || true
+
+# Ensure YuNet + SFace ONNX weights and YOLOv8n weights exist and cache clean defaults for fresh host mounts
+RUN mkdir -p /opt/visionguard_cache/onnx \
+             /app/config/temp /app/config/torchinductor \
+             /app/database/backups /app/face_database /app/captured_photos \
+             /app/models/onnx /app/reports/pending_snapshots \
+             /app/runtime /app/logs /app/videos/uploads \
+    && if [ ! -f /app/models/onnx/face_detection_yunet_2023mar.onnx ] || [ ! -f /app/models/onnx/face_recognition_sface_2021dec.onnx ]; then \
+         python tools/download_face_models.py; \
+       fi \
+    && if [ ! -f /app/yolov8n.pt ]; then \
+         python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')"; \
+       fi \
+    && cp -f /app/models/onnx/*.onnx /opt/visionguard_cache/onnx/ \
+    && cp -f /app/yolov8n.pt /opt/visionguard_cache/yolov8n.pt \
+    && cp -f /app/config/settings.yaml /opt/visionguard_cache/settings.yaml \
+    && chown -R appuser:appuser /app /opt/visionguard_cache
+
+# Build-time verification of critical GPU & OpenCV DNN bindings
+RUN python -c "import torch, cv2, ultralytics, onnxruntime as ort; \
+    assert hasattr(cv2, 'face'), 'cv2.face missing'; \
+    assert hasattr(cv2, 'FaceDetectorYN'), 'cv2.FaceDetectorYN missing'; \
+    assert hasattr(cv2, 'FaceRecognizerSF'), 'cv2.FaceRecognizerSF missing'; \
+    print('Build check OK:', torch.__version__, 'cv2:', cv2.__version__, 'ort:', ort.__version__, ort.get_available_providers())"
+
+EXPOSE 5000
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=35s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT:-5000}/health" || exit 1
+
+ENTRYPOINT ["/usr/local/bin/docker_entrypoint.sh"]
+CMD ["python", "wsgi.py"]
