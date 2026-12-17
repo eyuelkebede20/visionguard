@@ -122,6 +122,61 @@
     </div>
   </div>
 
+  {% if can_admin_system|default(False) %}
+    {% set dt = detection_targeting|default({'target_mode': 'face_and_body', 'yolo_conf': 0.35, 'min_box_area_pct': 1.0, 'similarity_threshold': 0.38}) %}
+    <!-- AI Detection Targeting & Confidence Thresholds (Admin) -->
+    <div class="surface-card mb-4">
+      <div class="surface-card-header">
+        <h2 class="surface-card-title">
+          <i class="fa-solid fa-crosshairs text-primary"></i>
+          <span>AI Detection Targeting &amp; Thresholds</span>
+        </h2>
+        <span class="badge rounded-pill badge-soft-primary px-3 py-2" id="sysTargetModeBadge">
+          Mode: {{ 'Face-Focused (Name)' if dt.target_mode == 'face_focused' else ('Body-Only (Counting)' if dt.target_mode == 'body_only' else 'Face + Body (Balanced)') }}
+        </span>
+      </div>
+      <div class="p-3">
+        <form id="detectionTargetingForm" method="POST" action="{{ url_for('api_detection_targeting_setting') }}" class="row g-3 align-items-end">
+          {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
+          <div class="col-12 col-md-4">
+            <label for="sysTargetModeSelect" class="form-label small fw-semibold mb-1">Tracking &amp; Crunch Target</label>
+            <select id="sysTargetModeSelect" name="target_mode" class="form-select form-select-sm" data-detection-target-select>
+              <option value="face_focused" {% if dt.target_mode == 'face_focused' %}selected{% endif %}>
+                Face-Focused (Name Basis — ignore faceless boxes)
+              </option>
+              <option value="face_and_body" {% if dt.target_mode == 'face_and_body' %}selected{% endif %}>
+                Face + Body (Balanced tracking + ID)
+              </option>
+              <option value="body_only" {% if dt.target_mode == 'body_only' %}selected{% endif %}>
+                Body-Only (Fast people counting — skip face AI)
+              </option>
+            </select>
+          </div>
+          <div class="col-6 col-md-2">
+            <label for="sysYoloConfInput" class="form-label small fw-semibold mb-1">Min Person Conf</label>
+            <input type="number" id="sysYoloConfInput" name="yolo_conf" class="form-control form-control-sm fw-semibold-num" min="0.15" max="0.95" step="0.05" value="{{ dt.yolo_conf|default(0.35) }}" data-yolo-conf-input />
+          </div>
+          <div class="col-6 col-md-2">
+            <label for="sysMinBoxAreaInput" class="form-label small fw-semibold mb-1">Min Box Area (%)</label>
+            <input type="number" id="sysMinBoxAreaInput" name="min_box_area_pct" class="form-control form-control-sm fw-semibold-num" min="0.0" max="25.0" step="0.5" value="{{ dt.min_box_area_pct|default(1.0) }}" data-min-box-input />
+          </div>
+          <div class="col-6 col-md-2">
+            <label for="sysFaceSimInput" class="form-label small fw-semibold mb-1">Min Face Match</label>
+            <input type="number" id="sysFaceSimInput" name="similarity_threshold" class="form-control form-control-sm fw-semibold-num" min="0.20" max="0.85" step="0.02" value="{{ dt.similarity_threshold|default(0.38) }}" data-face-sim-input />
+          </div>
+          <div class="col-6 col-md-2">
+            <button type="submit" class="btn btn-sm btn-primary w-100 fw-semibold">
+              <i class="fa-solid fa-sliders me-1"></i>Apply &amp; Save
+            </button>
+          </div>
+        </form>
+        <div class="small text-body-secondary mt-2">
+          Raise <strong>Min Person Conf</strong> (e.g. <code>0.50</code>–<code>0.65</code>) and <strong>Min Box Area</strong> (e.g. <code>2.0%</code>) or switch to <strong>Face-Focused</strong> to stop false non-human boxes from triggering unknown alerts, or switch to <strong>Body-Only</strong> to count entries/exits without face recognition load.
+        </div>
+      </div>
+    </div>
+  {% endif %}
+
   <!-- AI Engine Readiness & Database Backup Scheduler -->
   <div class="row g-4 mb-4">
     <div class="col-12 col-xl-5">
@@ -451,6 +506,30 @@
     </div>
   {% endif %}
 
+  {% if can_admin_system|default(False) %}
+    <!-- Danger Zone: Full Data Cleanse -->
+    <div class="surface-card border border-danger-subtle mb-4">
+      <div class="surface-card-header">
+        <h2 class="surface-card-title text-danger">
+          <i class="fa-solid fa-triangle-exclamation text-danger"></i>
+          <span>Danger Zone &mdash; Full Data Cleanse</span>
+        </h2>
+        <span class="badge badge-soft-danger rounded-pill">Administrator Only</span>
+      </div>
+      <div class="p-3 d-flex flex-column flex-md-row align-items-md-center justify-content-between gap-3">
+        <div class="small text-body-secondary">
+          <div class="fw-semibold text-body mb-1">Permanently erase all operational and biometric data to reset the system to a clean state.</div>
+          Removes all enrolled employees, face photos, stored face embeddings, LBPH model artifacts, attendance records,
+          occupancy history/counters, security alerts, pending snapshots, temporary capture sessions, and uploaded replay videos.
+          Console login accounts (<code>app_users</code>), configuration files, and base AI model weights are preserved.
+        </div>
+        <button type="button" class="btn btn-danger fw-semibold text-nowrap" data-bs-toggle="modal" data-bs-target="#fullDataCleanseModal">
+          <i class="fa-solid fa-trash-can me-1"></i>Delete All Data&hellip;
+        </button>
+      </div>
+    </div>
+  {% endif %}
+
   <!-- Audit Log Viewer -->
   <div class="surface-card">
     <div class="surface-card-header" data-filter-table="#auditLogsTable" data-count-target="#auditVisibleCount">
@@ -538,6 +617,59 @@
             <div class="modal-footer">
               <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
               <button type="submit" class="btn btn-primary">Create Account</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+
+    <!-- Full Data Cleanse Confirmation Modal -->
+    <div class="modal fade" id="fullDataCleanseModal" tabindex="-1" aria-labelledby="fullDataCleanseModalLabel" aria-hidden="true">
+      <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content border-danger">
+          <form method="POST" action="{{ url_for('full_data_cleanse') }}" id="fullDataCleanseForm">
+            {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
+            <input type="hidden" name="form_submitted" value="1" />
+            <div class="modal-header bg-danger-subtle text-danger-emphasis">
+              <h5 class="modal-title fw-bold" id="fullDataCleanseModalLabel">
+                <i class="fa-solid fa-skull-crossbones me-2"></i>Confirm Full Data Cleanse
+              </h5>
+              <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+              <div class="alert alert-danger py-2 small mb-3">
+                This action permanently deletes all employees, biometric templates, attendance logs, occupancy records, security alerts, pending snapshots, and uploaded replay videos.
+              </div>
+              <div class="form-check mb-2">
+                <input class="form-check-input" type="checkbox" id="cleanseSafetyBackupCheck" name="create_safety_backup" value="1" checked />
+                <label class="form-check-label small fw-semibold" for="cleanseSafetyBackupCheck">
+                  Create a pre-cleanse safety backup first
+                </label>
+              </div>
+              <div class="form-check mb-2">
+                <input class="form-check-input" type="checkbox" id="cleanseClearAuditCheck" name="clear_audit_logs" value="1" checked />
+                <label class="form-check-label small" for="cleanseClearAuditCheck">
+                  Clear prior audit log entries (keeps only the new cleanse entry)
+                </label>
+              </div>
+              <div class="form-check mb-3">
+                <input class="form-check-input" type="checkbox" id="cleanseClearBackupsCheck" name="clear_backups" value="1" />
+                <label class="form-check-label small text-danger fw-semibold" for="cleanseClearBackupsCheck">
+                  Also delete all saved backup archives in <code>database/backups/</code>
+                </label>
+              </div>
+              <div class="mb-0">
+                <label for="cleanseConfirmPhrase" class="form-label small fw-semibold">
+                  Type <code>DELETE ALL DATA</code> to confirm:
+                </label>
+                <input type="text" class="form-control" id="cleanseConfirmPhrase" name="confirm_phrase" placeholder="DELETE ALL DATA" autocomplete="off" required />
+              </div>
+            </div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+              <button type="submit" class="btn btn-danger fw-semibold" id="cleanseSubmitBtn" disabled>
+                <i class="fa-solid fa-trash-can me-1"></i>Delete All Operational Data
+              </button>
             </div>
           </form>
         </div>

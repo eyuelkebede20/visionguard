@@ -52,6 +52,7 @@ class RecognitionVoter:
         direct_fallback_threshold=105.0,
         recognition_vote_threshold=2,
         max_face_attempts=15,
+        recheck_interval_sec=3.0,
         clahe_clip_limit=2.0,
         low_light_luma_threshold=75.0,
         auto_collect_enabled=True,
@@ -75,6 +76,7 @@ class RecognitionVoter:
         self.direct_fallback_threshold = float(direct_fallback_threshold)
         self.recognition_vote_threshold = int(recognition_vote_threshold)
         self.max_face_attempts = int(max_face_attempts)
+        self.recheck_interval_sec = max(0.25, float(recheck_interval_sec))
         self.clahe_clip_limit = float(clahe_clip_limit)
         self.low_light_luma_threshold = float(low_light_luma_threshold)
         self.clahe = cv2.createCLAHE(clipLimit=self.clahe_clip_limit, tileGridSize=(8, 8))
@@ -468,20 +470,37 @@ class RecognitionVoter:
                 )
             return False
         if track.face_attempts >= track.max_face_attempts:
-            return False
+            last_try = float(getattr(track, "last_face_attempt_ts", 0.0) or 0.0)
+            if (
+                not getattr(track, "spoof_rejected", False)
+                and last_try > 0.0
+                and (time.time() - last_try) >= self.recheck_interval_sec
+            ):
+                track.face_attempts = 0
+                track.face_checked = False
+                if hasattr(track, "face_votes"):
+                    track.face_votes.clear()
+            else:
+                return False
 
         track.face_attempts += 1
+        track.last_face_attempt_ts = time.time()
         recognizer = recognize_fn or self.attempt_recognition
         p_type, p_id, p_name, conf = recognizer(frame, bbox)
 
         if p_type == "UNCERTAIN":
             track.person_type = "UNCERTAIN"
+            if p_id and p_id != "UNKNOWN":
+                track.person_id = p_id
+                track.person_name = p_name or p_id
             track.confidence = float(conf or 0.0)
             if track.face_attempts >= track.max_face_attempts:
                 track.face_checked = True
             return False
 
         if p_type != "KNOWN":
+            if track.person_type == "UNKNOWN":
+                track.confidence = float(conf or 0.0)
             if track.face_attempts >= track.max_face_attempts:
                 track.face_checked = True
             return False

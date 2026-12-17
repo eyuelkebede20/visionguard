@@ -109,6 +109,7 @@ def validate_camera_configs(settings: dict[str, Any], strict: bool = True) -> li
     raw_cameras = settings.get("cameras")
     if not raw_cameras:
         env_cam = (os.environ.get("CAMERA_SOURCE") or "").strip()
+        src: int | str
         if env_cam and not env_cam.lstrip("-").isdigit():
             src = env_cam
         elif env_cam:
@@ -230,8 +231,9 @@ def load_settings(strict_env: bool = False) -> dict[str, Any]:
                 loaded = yaml.safe_load(f) or {}
             if isinstance(loaded, dict):
                 for k, v in loaded.items():
-                    if isinstance(v, dict) and isinstance(defaults.get(k), dict):
-                        defaults[k].update(v)
+                    existing = defaults.get(k)
+                    if isinstance(v, dict) and isinstance(existing, dict):
+                        existing.update(v)
                     else:
                         defaults[k] = v
         except Exception as exc:

@@ -204,6 +204,19 @@
                 <option value="{{ cam.id|default(cam.index) }}">{{ cam.name }}</option>
               {% endfor %}
             </select>
+            {% if current_role in ('Administrator', 'Security Officer') and not cloud_dashboard_only|default(False) %}
+              {% set webcam_paused = live_feeds_paused|default(False) %}
+              <button
+                type="button"
+                id="toggleCameraFeedBtn"
+                class="btn btn-sm {{ 'btn-success' if webcam_paused else 'btn-outline-danger' }}"
+                data-live-paused="{{ '1' if webcam_paused else '0' }}"
+                data-can-control="1"
+                title="Stop or start the live webcam pipeline to free GPU/CPU"
+              >
+                <i class="fa-solid {{ 'fa-play' if webcam_paused else 'fa-video-slash' }} me-1"></i>{{ 'Start Webcam' if webcam_paused else 'Stop Webcam' }}
+              </button>
+            {% endif %}
             <a href="{{ url_for('recognition') }}" class="btn btn-sm btn-primary">
               <i class="fa-solid fa-expand me-1"></i>Console
             </a>

@@ -1,7 +1,7 @@
 ================================================================================
 OCCUPANCY COUNTING FEATURE VERIFICATION REPORT
 ================================================================================
-Generated on: 2026-12-13 18:35:16
+Generated on: 2026-12-17 11:44:04
 System: AI Human Recognition, Attendance and Occupancy Monitoring System
 Database Path: D:\Apps\2019\visionguard-ai\database\test_verification.db
 YOLO Model: yolov8n.pt | Tracker: ByteTrack

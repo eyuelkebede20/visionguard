@@ -54,6 +54,7 @@ class MultiCameraManager:
         self.pipelines = {}  # cam_id -> CameraPipeline
         self._camera_order = []
         self._index_to_id = {}
+        self._paused_camera_ids = set()
         self.active_video_info = None
 
         if not self.cloud_dashboard_only:
@@ -287,6 +288,8 @@ class MultiCameraManager:
                     log.warning("Error stopping reader '%s'", cid, exc_info=True)
             self.pipelines.clear()
             self.readers.clear()
+            self._camera_order.clear()
+            self._paused_camera_ids.clear()
             self.active_video_info = None
             self.shared_engine = None
             self._shared_cpu_engine = None
@@ -438,6 +441,103 @@ class MultiCameraManager:
                 log.warning("Failed deleting temp video file %s", delete_path, exc_info=True)
         return removed
 
+    def pause_live_cameras(self, camera_ids=None):
+        """
+        Stop active live webcam/RTSP reader & pipeline threads while keeping shared models ready.
+        Returns the list of camera IDs paused by this call.
+        """
+        if self.cloud_dashboard_only:
+            return []
+
+        target_set = {str(cid) for cid in camera_ids} if camera_ids is not None else None
+        paused_now = []
+        with self._lifecycle_lock:
+            live_ids = [
+                cid for cid in list(self._camera_order)
+                if cid != "cam_video" and (target_set is None or cid in target_set)
+            ]
+            for cid in live_ids:
+                pipe = self.pipelines.pop(cid, None)
+                if pipe is not None:
+                    try:
+                        pipe.stop()
+                    except Exception:
+                        log.warning("Error pausing pipeline '%s'", cid, exc_info=True)
+                reader = self.readers.pop(cid, None)
+                if reader is not None:
+                    try:
+                        reader.stop()
+                    except Exception:
+                        log.warning("Error pausing reader '%s'", cid, exc_info=True)
+                if pipe is not None or reader is not None:
+                    paused_now.append(cid)
+                    self._paused_camera_ids.add(cid)
+        if paused_now:
+            log.info("Paused live camera pipeline(s): %s", ", ".join(paused_now))
+        return paused_now
+
+    def resume_live_cameras(self, camera_ids=None):
+        """Restart previously paused live camera readers & pipelines reusing shared models."""
+        if self.cloud_dashboard_only:
+            return []
+
+        if not self._started:
+            self.start()
+
+        target_set = {str(cid) for cid in camera_ids} if camera_ids is not None else None
+        resumed_now = []
+        params = self._resolve_runtime_params()
+        with self._lifecycle_lock:
+            self._ensure_shared_models(params["inf_cfg"])
+            for idx, cfg in enumerate(self.camera_configs):
+                cid = cfg["id"]
+                if not cfg.get("enabled", True):
+                    continue
+                if cid in self.pipelines:
+                    self._paused_camera_ids.discard(cid)
+                    continue
+                if target_set is not None and cid not in target_set:
+                    continue
+                if target_set is None and self._paused_camera_ids and cid not in self._paused_camera_ids:
+                    continue
+
+                runtime_cfg = dict(cfg)
+                runtime_cfg["flow_counting_enabled"] = bool(
+                    self.settings.get("tracking", {}).get("flow_counting_enabled", False)
+                )
+                active_gpu_cams = sum(
+                    1 for p in self.pipelines.values() if getattr(p.tracker.engine, "device", "cpu") != "cpu"
+                )
+                cam_device, cam_half, cam_engine = self._resolve_camera_compute(active_gpu_cams or idx, params)
+                reader = CameraReader(runtime_cfg, db_writer=self.db_writer)
+                reader.start()
+                pipeline = CameraPipeline(
+                    cam_cfg=runtime_cfg,
+                    reader=reader,
+                    coordinator=self.coordinator,
+                    db_writer=self.db_writer,
+                    db_path=params["db_path"],
+                    capacity_limit=params["capacity_limit"],
+                    target_fps=params["target_fps"],
+                    inference_device=cam_device,
+                    half_precision=cam_half,
+                    shared_engine=cam_engine,
+                    shared_face_recognizer=self.shared_face_recognizer,
+                )
+                pipeline.start()
+                self.readers[cid] = reader
+                self.pipelines[cid] = pipeline
+                if cid not in self._camera_order:
+                    self._camera_order.append(cid)
+                self._paused_camera_ids.discard(cid)
+                resumed_now.append(cid)
+        if resumed_now:
+            log.info("Resumed live camera pipeline(s): %s", ", ".join(resumed_now))
+        return resumed_now
+
+    def is_live_feeds_paused(self):
+        return bool(self._paused_camera_ids)
+
     def _resolve_camera_id(self, camera_ref=None):
         if camera_ref is None or camera_ref == "":
             return self._camera_order[0] if self._camera_order else "cam_0"
@@ -454,13 +554,35 @@ class MultiCameraManager:
                 {"id": "cam_0", "index": "cam_0", "name": "Cam #0 - Main Entrance (Edge Sync)", "online": False, "simulated": False}
             ]
 
-        if self._started and self.pipelines:
+        if self._started and (self.pipelines or self._paused_camera_ids):
             items = []
+            seen = set()
             for cid in self._camera_order:
-                st = self.pipelines[cid].get_status()
-                st["index"] = cid
-                st["simulated"] = st.get("using_simulated", False)
-                items.append(st)
+                if cid in self.pipelines:
+                    st = self.pipelines[cid].get_status()
+                    st["index"] = cid
+                    st["simulated"] = st.get("using_simulated", False)
+                    st["paused"] = False
+                    items.append(st)
+                    seen.add(cid)
+            for cfg in self.camera_configs:
+                cid = cfg["id"]
+                if not cfg.get("enabled", True) or cid in seen:
+                    continue
+                is_paused = cid in self._paused_camera_ids
+                items.append({
+                    "id": cid,
+                    "index": cid,
+                    "name": cfg["name"],
+                    "masked_source": cfg["masked_source"],
+                    "role": cfg["role"],
+                    "direction_mode": cfg["direction_mode"],
+                    "online": False,
+                    "hardware_online": False,
+                    "simulated": False,
+                    "paused": is_paused,
+                    "status": "PAUSED" if is_paused else "STANDBY",
+                })
             return items
 
         return [
@@ -519,6 +641,8 @@ class MultiCameraManager:
                 for pipeline in self.pipelines.values():
                     if pipeline.tracker.staged_recognizer is self.shared_face_recognizer:
                         pipeline.tracker._sync_face_recognizer_attrs()
+                        if hasattr(pipeline.tracker, "reset_unknown_tracks"):
+                            pipeline.tracker.reset_unknown_tracks()
                     else:
                         pipeline.reload_face_model()
                 return
@@ -542,6 +666,46 @@ class MultiCameraManager:
             except Exception:
                 log.warning("Error setting flow counting on pipeline '%s'", cid, exc_info=True)
 
+    def set_detection_targeting(
+        self,
+        target_mode=None,
+        yolo_conf=None,
+        min_box_area_pct=None,
+        similarity_threshold=None,
+    ):
+        """Apply detection targeting mode, confidence floor, box area gate, and similarity live."""
+        if target_mode is not None:
+            mode_norm = str(target_mode).strip().lower()
+            if mode_norm in ("face_focused", "face_and_body", "body_only"):
+                self.settings.setdefault("tracking", {})["detection_target_mode"] = mode_norm
+        if yolo_conf is not None:
+            conf_val = max(0.10, min(0.95, float(yolo_conf)))
+            self.settings.setdefault("inference", {})["conf"] = conf_val
+            self.settings.setdefault("yolo", {})["conf"] = conf_val
+            if self.shared_engine is not None:
+                self.shared_engine.conf = conf_val
+            if self._shared_cpu_engine is not None:
+                self._shared_cpu_engine.conf = conf_val
+        if min_box_area_pct is not None:
+            self.settings.setdefault("tracking", {})["min_box_area_pct"] = max(0.0, min(25.0, float(min_box_area_pct)))
+        if similarity_threshold is not None:
+            sim_val = max(0.20, min(0.90, float(similarity_threshold)))
+            self.settings.setdefault("recognition", {})["similarity_threshold"] = sim_val
+            if self.shared_face_recognizer is not None:
+                self.shared_face_recognizer.similarity_threshold = sim_val
+
+        for cid, pipeline in self.pipelines.items():
+            try:
+                if hasattr(pipeline, "set_detection_targeting"):
+                    pipeline.set_detection_targeting(
+                        target_mode=target_mode,
+                        yolo_conf=yolo_conf,
+                        min_box_area_pct=min_box_area_pct,
+                        similarity_threshold=similarity_threshold,
+                    )
+            except Exception:
+                log.warning("Error applying detection targeting on pipeline '%s'", cid, exc_info=True)
+
     def reset_counts(self):
         if self.coordinator is not None:
             self.coordinator.reset_counts()
@@ -557,9 +721,11 @@ class MultiCameraManager:
         return True
 
     def get_latest_detection(self):
+        rank_map = {"KNOWN": 3, "UNCERTAIN": 2, "UNKNOWN": 1}
         latest = None
+        latest_rank = 0
         for pipeline in self.pipelines.values():
-            det = pipeline.tracker.get_latest_recognized_employee()
+            det = pipeline.tracker.get_latest_recognized_employee(include_unknown=True)
             if det:
                 det["camera_id"] = pipeline.camera_id
                 det["camera_name"] = pipeline.camera_name
@@ -569,10 +735,18 @@ class MultiCameraManager:
                     if pipeline.tracker.staged_recognizer
                     else "disabled",
                 )
-                det.setdefault("person_type", "KNOWN" if det.get("employee_id") else "UNKNOWN")
+                p_type = str(
+                    det.get("person_type")
+                    or ("KNOWN" if det.get("employee_id") not in (None, "", "UNKNOWN") else "UNKNOWN")
+                ).upper()
+                det["person_type"] = p_type
                 det.setdefault("liveness_ok", True)
-                if latest is None or float(det.get("last_seen", 0.0)) >= float(latest.get("last_seen", 0.0)):
+                det_rank = rank_map.get(p_type, 0)
+                if latest is None or det_rank > latest_rank or (
+                    det_rank == latest_rank and float(det.get("last_seen", 0.0)) >= float(latest.get("last_seen", 0.0))
+                ):
                     latest = det
+                    latest_rank = det_rank
         return latest
 
     def _get_tracker(self):

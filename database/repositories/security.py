@@ -418,3 +418,35 @@ class SecurityRepositoryMixin:
                 "occupancy_events": len(occ_ids),
             },
         }
+
+    def purge_all_operational_data(self, clear_audit_logs: bool = True) -> dict[str, int]:
+        """
+        Permanently erase all operational and biometric records while preserving console accounts (`app_users`).
+
+        Returns a mapping of cleared table names to deleted row counts.
+        """
+        tables = [
+            "attendance",
+            "occupancy_events",
+            "occupancy_daily_summary",
+            "occupancy_checkpoint",
+            "pending_snapshots",
+            "security_alerts",
+            "face_embeddings",
+            "employees",
+        ]
+        if clear_audit_logs:
+            tables.append("audit_logs")
+
+        deleted_counts: dict[str, int] = {}
+        with self.get_connection() as conn:
+            for tbl in tables:
+                cur = conn.execute(f"DELETE FROM {tbl}")
+                deleted_counts[tbl] = max(0, int(getattr(cur, "rowcount", 0) or 0))
+            if not getattr(self, "is_postgres", False):
+                for tbl in tables:
+                    try:
+                        conn.execute("DELETE FROM sqlite_sequence WHERE name = ?", (tbl,))
+                    except Exception as exc:
+                        log.debug("sqlite_sequence reset skipped for %s: %s", tbl, exc)
+        return deleted_counts

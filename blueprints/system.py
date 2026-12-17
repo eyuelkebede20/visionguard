@@ -4,6 +4,7 @@ import csv
 import io
 import os
 import secrets
+import shutil
 import time
 from datetime import datetime
 
@@ -500,6 +501,196 @@ def _restore_backup():
     return redirect(url_for("system_health"))
 
 
+def _clear_directory_contents(dir_path):
+    """Remove all files and subdirectories inside dir_path without deleting dir_path itself."""
+    if not dir_path:
+        return 0
+    abs_root = os.path.abspath(dir_path)
+    if not os.path.isdir(abs_root):
+        return 0
+    removed = 0
+    for entry in os.listdir(abs_root):
+        target = os.path.abspath(os.path.join(abs_root, entry))
+        if not target.startswith(abs_root + os.sep):
+            continue
+        try:
+            if os.path.isdir(target) and not os.path.islink(target):
+                shutil.rmtree(target, ignore_errors=True)
+            else:
+                os.remove(target)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _clean_cleanse_filesystem(m, clear_backups=False):
+    """Erase enrolled faces, LBPH artifacts, snapshots, capture sessions, and optional backups."""
+    removed_items = 0
+    for folder in (
+        m.get_face_database_dir(),
+        getattr(m, "PENDING_SNAPSHOTS_DIR", os.path.join(m.PROJECT_ROOT, "reports", "pending_snapshots")),
+        os.path.join(m.TEMP_DIR, "capture_sessions"),
+        getattr(m, "VIDEO_UPLOADS_DIR", None),
+        getattr(m, "CAPTURED_PHOTOS_DIR", None),
+    ):
+        removed_items += _clear_directory_contents(folder)
+
+    for artifact in (m.get_face_trainer_path(), m.get_label_map_path()):
+        if artifact and os.path.isfile(artifact):
+            try:
+                os.remove(artifact)
+                removed_items += 1
+            except OSError as exc:
+                m.app.logger.warning("Failed removing model artifact %s during cleanse: %s", artifact, exc)
+
+    if clear_backups and hasattr(m, "backup_manager"):
+        removed_items += _clear_directory_contents(m.backup_manager.backup_dir)
+        sched = getattr(m, "backup_scheduler", None)
+        if sched is not None and hasattr(sched, "_lock"):
+            with sched._lock:
+                sched.last_run = None
+                sched.last_result = None
+                sched.last_drill_at = None
+                sched.last_drill_result = None
+                sched._last_drill_ts = None
+    return removed_items
+
+
+def _reset_runtime_caches_after_cleanse(m):
+    """Clear in-memory recognition galleries, browser tracker state, and occupancy counters."""
+    try:
+        m.stream_manager.reset_counts()
+    except Exception as exc:
+        m.app.logger.warning("Failed resetting stream_manager counts during cleanse: %s", exc)
+
+    shared_rec = getattr(m, "_SHARED_REC_INSTANCE", None)
+    if shared_rec is not None and hasattr(shared_rec, "refresh_gallery"):
+        try:
+            shared_rec.refresh_gallery()
+        except Exception as exc:
+            m.app.logger.warning("Failed refreshing shared face recognizer during cleanse: %s", exc)
+
+    browser_tracker = getattr(m, "_BROWSER_TRACKER", None)
+    if browser_tracker is not None:
+        try:
+            if hasattr(browser_tracker, "clear_tracks_and_sync"):
+                browser_tracker.clear_tracks_and_sync()
+            elif hasattr(browser_tracker, "tracks"):
+                browser_tracker.tracks.clear()
+            if hasattr(browser_tracker, "_sync_face_recognizer_attrs"):
+                browser_tracker._sync_face_recognizer_attrs()
+        except Exception as exc:
+            m.app.logger.warning("Failed clearing browser analysis tracker during cleanse: %s", exc)
+
+    try:
+        m.stream_manager.reload_face_model()
+    except Exception as exc:
+        m.app.logger.warning("Failed reloading stream_manager face model during cleanse: %s", exc)
+
+
+def _full_data_cleanse():
+    """Administrator-only full cleanse of biometric, attendance, occupancy, alert, and temp files."""
+    import app as m
+
+    confirm_phrase = (request.form.get("confirm_phrase") or "").strip().upper()
+    if confirm_phrase != "DELETE ALL DATA":
+        msg = "Confirmation phrase did not match 'DELETE ALL DATA'. Full data cleanse aborted."
+        if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return jsonify({"ok": False, "error": msg}), 400
+        flash(msg, "warning")
+        return redirect(url_for("system_health"))
+
+    form_submitted = "form_submitted" in request.form
+
+    def _truthy(name, default=False):
+        raw = request.form.get(name)
+        if raw is None:
+            return False if form_submitted else default
+        return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+    clear_backups = _truthy("clear_backups", False)
+    create_safety_backup = _truthy("create_safety_backup", False) and not clear_backups
+    clear_audit_logs = _truthy("clear_audit_logs", True)
+
+    paused_runtime = False
+    scheduler_was_running = False
+    safety_backup_name = ""
+
+    m.MAINTENANCE_MODE.set()
+    try:
+        try:
+            time.sleep(0.05)
+            m._drain_inflight(timeout=30.0)
+        except Exception:
+            m.app.logger.exception("Timed out waiting for in-flight requests before full data cleanse")
+
+        try:
+            scheduler_was_running = bool(m.backup_scheduler.get_status().get("running"))
+            if scheduler_was_running:
+                m.backup_scheduler.stop()
+        except Exception as exc:
+            m.app.logger.warning("Failed to stop backup scheduler before full data cleanse: %s", exc)
+
+        if hasattr(m.stream_manager, "shutdown") and hasattr(m.stream_manager, "start"):
+            try:
+                m.stream_manager.shutdown()
+                paused_runtime = True
+            except Exception:
+                m.app.logger.exception("Failed to pause camera runtime before full data cleanse")
+
+        if create_safety_backup and hasattr(m, "backup_manager"):
+            pre = m.backup_manager.backup_database(tag="pre_cleanse")
+            if pre.get("status") != "SUCCESS":
+                err = pre.get("error") or "Pre-cleanse safety backup failed."
+                m._audit("SYSTEM_DATA_CLEANSE", target="all_operational_data", details=err, status="FAILED")
+                if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+                    return jsonify({"ok": False, "error": err}), 500
+                flash(f"Full data cleanse aborted: {err}", "danger")
+                return redirect(url_for("system_health"))
+            safety_backup_name = os.path.basename(pre.get("backup_path") or "")
+
+        deleted_rows = m.db.purge_all_operational_data(clear_audit_logs=clear_audit_logs)
+        removed_files = _clean_cleanse_filesystem(m, clear_backups=clear_backups)
+        _reset_runtime_caches_after_cleanse(m)
+    finally:
+        if paused_runtime:
+            try:
+                m.stream_manager.start()
+            except Exception:
+                m.app.logger.exception("Failed to restart camera runtime after full data cleanse")
+        if scheduler_was_running:
+            try:
+                m.backup_scheduler.start()
+            except Exception:
+                m.app.logger.exception("Failed to restart backup scheduler after full data cleanse")
+        m.MAINTENANCE_MODE.clear()
+
+    total_rows = sum(deleted_rows.values())
+    details = (
+        f"rows_deleted={total_rows}, files_removed={removed_files}, "
+        f"clear_audit_logs={clear_audit_logs}, clear_backups={clear_backups}, "
+        f"safety_backup={safety_backup_name or 'none'}"
+    )
+    m._audit("SYSTEM_DATA_CLEANSE", target="all_operational_data", details=details, status="SUCCESS")
+
+    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return jsonify({
+            "ok": True,
+            "deleted_rows": deleted_rows,
+            "total_rows_deleted": total_rows,
+            "removed_files": removed_files,
+            "safety_backup": safety_backup_name or None,
+        }), 200
+
+    flash(
+        f"Full data cleanse completed ({total_rows} DB record(s) and {removed_files} file/folder artifact(s) removed; console accounts preserved)."
+        + (f" Pre-cleanse backup: {safety_backup_name}." if safety_backup_name else ""),
+        "warning",
+    )
+    return redirect(url_for("system_health"))
+
+
 def _download_backup(filename):
     import app as m
 
@@ -703,6 +894,7 @@ def register_system_routes(app, csrf, limiter, login_required, role_required, ro
         ("/system-health/backup-now", "trigger_backup", _trigger_backup, {"roles": admin, "methods": ("POST",)}),
         ("/system-health/backup-drill", "trigger_backup_drill", _trigger_backup_drill, {"roles": admin, "methods": ("POST",)}),
         ("/system-health/integrity-audit", "run_integrity_audit", _run_integrity_audit, {"roles": admin, "methods": ("POST",)}),
+        ("/system-health/data-cleanse", "full_data_cleanse", _full_data_cleanse, {"roles": admin, "methods": ("POST",)}),
         ("/system-health/restore", "restore_backup", _restore_backup, {"roles": admin, "methods": ("POST",)}),
         ("/system-health/backup/<filename>/download", "download_backup", _download_backup, {"roles": admin}),
         ("/system-health/users/create", "create_user", _create_user, {"roles": admin, "methods": ("POST",)}),

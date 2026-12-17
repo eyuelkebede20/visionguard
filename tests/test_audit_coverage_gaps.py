@@ -28,7 +28,7 @@ def test_no_face_detected_returns_unknown_and_fails_quality_gate(tmp_path):
     settings["recognition"]["backend"] = "sface"
 
     rec = StagedFaceRecognizer(db, settings=settings)
-    sample = cv2.imread(os.path.join(PROJECT_ROOT, "face_database", "Emp001", "face1.jpg"))
+    sample = cv2.imread(os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp001", "face1.jpg"))
     assert sample is not None
     assert rec.add_gallery_embedding("Emp001", sample, source_file="face1.jpg") is True
 
@@ -50,17 +50,35 @@ def test_no_face_detected_returns_unknown_and_fails_quality_gate(tmp_path):
         assert "reason" in q_info
 
 
-def test_poor_lighting_clahe_and_gamma_boost_recognition(tmp_path):
+def test_poor_lighting_clahe_and_gamma_boost_recognition(tmp_path, monkeypatch):
     """Darkened (0.35x brightness) face image triggers gamma+CLAHE and is recognized cleanly."""
+    import shutil
+
+    from models.recognition.train_model import train_face_model
+
     db = DatabaseManager(db_path=str(tmp_path / "low_light.db"))
     db.upsert_employee("Emp001", "Alice", department="ICT", position="Engineer")
+
+    face_dir = tmp_path / "face_db" / "Emp001"
+    face_dir.mkdir(parents=True)
+    sample_src = os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp001", "face1.jpg")
+    shutil.copy2(sample_src, face_dir / "face1.jpg")
+    trainer_path = str(tmp_path / "face_trainer.yml")
+    label_map_path = str(tmp_path / "label_map.json")
+    ok, _ = train_face_model(dataset_path=str(tmp_path / "face_db"), trainer_path=trainer_path, label_map_path=label_map_path)
+    assert ok is True
+
+    import inference.face_recognizer as fr_mod
+    monkeypatch.setattr(fr_mod, "get_face_trainer_path", lambda: trainer_path)
+    monkeypatch.setattr(fr_mod, "get_label_map_path", lambda: label_map_path)
+
     settings = load_settings()
     settings["recognition"]["backend"] = "lbph"
 
     rec = StagedFaceRecognizer(db, settings=settings)
     assert rec.active_backend == "lbph"
 
-    orig = cv2.imread(os.path.join(PROJECT_ROOT, "face_database", "Emp001", "face1.jpg"))
+    orig = cv2.imread(sample_src)
     assert orig is not None
     dark = np.clip(orig.astype(np.float32) * 0.35, 0, 255).astype(np.uint8)
     assert float(dark.mean()) < rec.low_light_luma_threshold

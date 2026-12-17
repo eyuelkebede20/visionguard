@@ -99,9 +99,33 @@
     </div>
   </div>
 
-  <!-- Grouped Unknown Persons (Bulk Review & Photo Gallery) -->
+  <!-- Grouped Unknown Persons (Bulk Review) & Alert List Workspace -->
   {% set clusters = alert_clusters|default([]) %}
-  <div class="surface-card mb-4" id="groupedClustersCard">
+  <div class="surface-card p-3 mb-4">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
+      <div class="d-flex align-items-center gap-2">
+        <i class="fa-solid fa-table-columns text-primary"></i>
+        <span class="fw-bold small">Alert Review Workspace</span>
+      </div>
+      <div class="btn-group" role="group" aria-label="Switch between Bulk View and List View">
+        <button type="button" class="btn btn-sm btn-outline-primary" id="alertsBulkViewBtn" data-alerts-view="bulk">
+          <i class="fa-solid fa-layer-group me-1"></i>Bulk View
+          <span class="badge rounded-pill badge-soft-success ms-1">{{ clusters|length }}</span>
+        </button>
+        <button type="button" class="btn btn-sm btn-outline-primary" id="alertsListViewBtn" data-alerts-view="list">
+          <i class="fa-solid fa-list me-1"></i>List View
+          <span class="badge rounded-pill badge-soft-danger ms-1">{{ alert_list|length }}</span>
+        </button>
+        <button type="button" class="btn btn-sm btn-primary" id="alertsSplitViewBtn" data-alerts-view="split" title="Show Bulk View and List View side by side">
+          <i class="fa-solid fa-table-columns me-1"></i>Side-by-Side
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div class="row g-4 align-items-start" id="alertsWorkspaceRow">
+    <div class="col-12 col-xxl-5" id="alertsBulkViewSection">
+      <div class="surface-card mb-4" id="groupedClustersCard">
     <div class="surface-card-header">
       <div class="min-w-0">
         <h2 class="surface-card-title mb-1">
@@ -118,7 +142,7 @@
       {% if clusters %}
         <div class="row g-3" id="clusterCardsRow">
           {% for grp in clusters %}
-            <div class="col-12 col-md-6 col-xxl-4" data-cluster-card="{{ grp.cluster_id }}">
+            <div class="col-12 col-md-6" data-cluster-card="{{ grp.cluster_id }}">
               <div class="border rounded-3 p-3 h-100 d-flex flex-column justify-content-between bg-body-tertiary">
                 <div>
                   <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
@@ -200,7 +224,9 @@
     </div>
   </div>
   <script id="alertClustersData" type="application/json">{{ clusters|tojson }}</script>
+    </div>
 
+    <div class="col-12 col-xxl-7" id="alertsListViewSection">
   <!-- Alert History Filter Bar & Table -->
   <div class="surface-card mb-4">
     <div class="surface-card-header" data-filter-table="#securityAlertsTable" data-count-target="#alertsVisibleCount">
@@ -245,6 +271,7 @@
         <thead>
           <tr>
             <th>ID</th>
+            <th>Snapshot</th>
             <th>Alert Type</th>
             <th>Severity</th>
             <th>Message &amp; Details</th>
@@ -268,6 +295,25 @@
               data-date="{{ alert.date|default('') }}"
             >
               <td class="fw-semibold fw-semibold-num">#{{ alert.id }}</td>
+              <td>
+                {% if alert.snapshot_url %}
+                  <button
+                    type="button"
+                    class="btn p-0 border rounded overflow-hidden bg-dark"
+                    style="width: 48px; height: 48px;"
+                    title="View Captured Snapshot"
+                    data-bs-toggle="modal"
+                    data-bs-target="#alertSnapshotModal"
+                    data-snapshot-url="{{ alert.snapshot_url }}"
+                    data-snapshot-title="{{ alert.alert_type|replace('_', ' ') }} (#{{ alert.id }})"
+                    data-snapshot-meta="{{ alert.date }} {{ alert.time }} — {{ alert.message }}"
+                  >
+                    <img src="{{ alert.snapshot_url }}" alt="Alert #{{ alert.id }} capture" class="w-100 h-100" style="object-fit: cover;" loading="lazy" />
+                  </button>
+                {% else %}
+                  <span class="badge badge-soft-secondary small">No Photo</span>
+                {% endif %}
+              </td>
               <td>
                 {% if a_type == 'UNKNOWN_PERSON' %}
                   <span class="badge rounded-pill badge-soft-danger"><i class="fa-solid fa-user-secret me-1"></i>Unknown Person</span>
@@ -327,8 +373,8 @@
                   {% if is_identity_alert %}
                     <button
                       type="button"
-                      class="btn btn-sm btn-outline-success me-1"
-                      title="Approve & Assign Person"
+                      class="btn btn-sm btn-success me-1 fw-semibold"
+                      title="Approve & Add / Assign Person"
                       aria-label="Approve and assign person for Alert #{{ alert.id }}"
                       data-bs-toggle="modal"
                       data-bs-target="#enrollSnapshotModal"
@@ -336,11 +382,14 @@
                       data-enroll-url="{{ url_for('approve_and_assign_alert', alert_id=alert.id) if url_for is defined else '#' }}"
                       data-acknowledge-url="{{ url_for('acknowledge_alert', alert_id=alert.id) if url_for is defined else '#' }}"
                       data-snap-url="{{ alert.snapshot_url|default('') }}"
-                      data-modal-title="Approve &amp; Assign Person · Alert #{{ alert.id }}"
+                      data-suggested-emp-id="{{ alert.suggested_emp_id|default('') }}"
+                      data-suggested-emp-name="{{ alert.suggested_emp_name|default('') }}"
+                      data-suggested-score="{{ alert.suggested_score_pct|default('') }}"
+                      data-modal-title="Approve &amp; Add Person · Alert #{{ alert.id }}"
                       data-modal-meta="{{ alert.date }} {{ alert.time }} — {{ alert.message }}"
                       {% if st != 'ACTIVE' %}disabled{% endif %}
                     >
-                      <i class="fa-solid fa-check"></i>
+                      <i class="fa-solid fa-user-plus me-1"></i>Approve &amp; Add
                     </button>
                   {% else %}
                     <button
@@ -372,7 +421,7 @@
           {% endfor %}
 
           <tr data-empty-row class="{% if alert_list|length > 0 %}d-none{% endif %}">
-            <td colspan="8" class="text-center py-5 text-body-secondary">
+            <td colspan="9" class="text-center py-5 text-body-secondary">
               <i class="fa-solid fa-shield-halved fa-2x mb-2 d-block text-success opacity-75"></i>
               No security alerts recorded matching the current filters.
             </td>
@@ -420,14 +469,16 @@
                 {% if snap.snapshot_url %}
                   <button
                     type="button"
-                    class="btn btn-sm btn-outline-info"
+                    class="btn p-0 border rounded overflow-hidden bg-dark"
+                    style="width: 48px; height: 48px;"
+                    title="Inspect Pending Snapshot"
                     data-bs-toggle="modal"
                     data-bs-target="#alertSnapshotModal"
                     data-snapshot-url="{{ snap.snapshot_url }}"
                     data-snapshot-title="Pending Snapshot #{{ snap.id }} (Track #{{ snap.track_id }})"
                     data-snapshot-meta="{{ snap.date }} {{ snap.time }}"
                   >
-                    <i class="fa-regular fa-image me-1"></i>View
+                    <img src="{{ snap.snapshot_url }}" alt="Snapshot #{{ snap.id }}" class="w-100 h-100" style="object-fit: cover;" loading="lazy" />
                   </button>
                 {% else %}
                   <span class="small text-body-secondary">Unavailable</span>
@@ -467,6 +518,8 @@
           {% endfor %}
         </tbody>
       </table>
+    </div>
+  </div>
     </div>
   </div>
 

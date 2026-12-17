@@ -87,9 +87,7 @@
            class="sidebar-link {% if current_page == 'security_alerts' %}active{% endif %}">
           <i class="fa-solid fa-triangle-exclamation"></i>
           <span class="flex-grow-1">Security Alerts</span>
-          {% if unread_alerts|int > 0 %}
-            <span class="badge rounded-pill bg-danger">{{ unread_alerts }}</span>
-          {% endif %}
+          <span id="sidebarAlertBadge" class="badge rounded-pill bg-danger{% if unread_alerts|int <= 0 %} d-none{% endif %}">{{ unread_alerts }}</span>
         </a>
         {% if can_view_system_health|default(True) %}
           <a href="{{ url_for('system_health') }}"
@@ -147,20 +145,18 @@
 
           <!-- Alerts Notification Dropdown -->
           <div class="dropdown">
-            <button class="topbar-icon-btn position-relative" type="button" data-bs-toggle="dropdown" aria-expanded="false" title="Security Notifications">
+            <button id="navbarAlertBellBtn" class="topbar-icon-btn position-relative" type="button" data-bs-toggle="dropdown" aria-expanded="false" title="Security Notifications">
               <i class="fa-regular fa-bell"></i>
-              {% if unread_alerts|int > 0 %}
-                <span class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger" style="font-size: 0.62rem;">
-                  {{ unread_alerts }}
-                </span>
-              {% endif %}
+              <span id="navbarAlertBadge" class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger{% if unread_alerts|int <= 0 %} d-none{% endif %}" style="font-size: 0.62rem;">
+                {{ unread_alerts }}
+              </span>
             </button>
             <div class="dropdown-menu dropdown-menu-end shadow-lg p-0" style="width: 310px;">
               <div class="px-3 py-2 border-bottom d-flex justify-content-between align-items-center">
                 <span class="fw-bold small">Security Alerts</span>
-                <span class="badge badge-soft-danger rounded-pill">{{ unread_alerts }} Active</span>
+                <span id="navbarAlertActivePill" class="badge badge-soft-danger rounded-pill">{{ unread_alerts }} Active</span>
               </div>
-              <div class="p-2" style="max-height: 240px; overflow-y: auto;">
+              <div id="navbarAlertDropdownList" class="p-2" style="max-height: 240px; overflow-y: auto;" data-alerts-url="{{ url_for('security_alerts') }}">
                 {% for item in recent_alerts|default([]) %}
                   <a href="{{ url_for('security_alerts') }}" class="dropdown-item rounded-2 py-2 px-2">
                     <div class="d-flex justify-content-between small fw-semibold">

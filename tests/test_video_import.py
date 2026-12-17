@@ -212,9 +212,9 @@ def test_extract_faces_from_video_and_auto_delete(isolated_app, tmp_path, monkey
     monkeypatch.setattr(isolated_app, "VIDEOS_DIR", str(videos_dir))
     monkeypatch.setattr(isolated_app, "VIDEO_UPLOADS_DIR", str(uploads_dir))
 
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    f1 = cv2.imread(os.path.join(root, "face_database", "Emp001", "face1.jpg"))
-    f2 = cv2.imread(os.path.join(root, "face_database", "Emp001", "face2.jpg"))
+    root = os.path.dirname(os.path.abspath(__file__))
+    f1 = cv2.imread(os.path.join(root, "fixtures", "face_samples", "Emp001", "face1.jpg"))
+    f2 = cv2.imread(os.path.join(root, "fixtures", "face_samples", "Emp001", "face2.jpg"))
     assert f1 is not None and f2 is not None
 
     face_vid = tmp_path / "face_sample.avi"
@@ -256,3 +256,87 @@ def test_extract_faces_from_video_and_auto_delete(isolated_app, tmp_path, monkey
     )
     assert comp.status_code == 200
     assert comp.get_json()["saved_count"] == ext_json["count"]
+
+
+def test_stop_and_start_live_webcam_feeds_and_video_autopause(isolated_app, tmp_path, monkeypatch):
+    """Admin/Security can stop and resume live webcam pipelines to free GPU/CPU; process_once respects pause."""
+    videos_dir = tmp_path / "videos_pause"
+    uploads_dir = videos_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(isolated_app, "VIDEOS_DIR", str(videos_dir))
+    monkeypatch.setattr(isolated_app, "VIDEO_UPLOADS_DIR", str(uploads_dir))
+    monkeypatch.setattr(isolated_app, "CLOUD_DASHBOARD_ONLY", False)
+
+    sample_video = tmp_path / "pause_test.avi"
+    _make_sample_video(sample_video, num_frames=4)
+
+    client = isolated_app.app.test_client()
+    _setup_and_login(client)
+    csrf_tok = _extract_csrf_token(client.get("/recognition").data)
+
+    sm = isolated_app.stream_manager
+    sm.start()
+    try:
+        assert sm.is_live_feeds_paused() is False
+        assert "cam_0" in sm.pipelines
+
+        # Stop webcam feed -> halts live pipeline/reader and exposes PAUSED status
+        r_stop = client.post("/api/cameras/stop-live", headers={"X-CSRFToken": csrf_tok}, json={})
+        assert r_stop.status_code == 200
+        stop_data = r_stop.get_json()
+        assert stop_data["ok"] is True
+        assert stop_data["live_feeds_paused"] is True
+        assert "cam_0" in stop_data["stopped_ids"]
+        assert "cam_0" not in sm.pipelines
+        assert any(c.get("id") == "cam_0" and c.get("status") == "PAUSED" for c in stop_data["cameras"])
+
+        # process_once while already paused keeps webcam paused afterward
+        with open(sample_video, "rb") as vf:
+            r_proc = client.post(
+                "/api/videos/import",
+                headers={"X-CSRFToken": csrf_tok},
+                data={"video_file": (vf, "pause_test.avi"), "mode": "process_once", "auto_delete": "1"},
+                content_type="multipart/form-data",
+            )
+        assert r_proc.status_code == 200
+        assert sm.is_live_feeds_paused() is True
+
+        # Start webcam feed -> resumes live pipeline cleanly
+        r_start = client.post("/api/cameras/start-live", headers={"X-CSRFToken": csrf_tok}, json={})
+        assert r_start.status_code == 200
+        start_data = r_start.get_json()
+        assert start_data["ok"] is True
+        assert start_data["live_feeds_paused"] is False
+        assert "cam_0" in start_data["started_ids"]
+        assert "cam_0" in sm.pipelines
+
+        # Replay video with pause_webcam=0 then stop video -> cam_0 stays in _camera_order & active pipelines
+        with open(sample_video, "rb") as vf:
+            r_rep = client.post(
+                "/api/videos/import",
+                headers={"X-CSRFToken": csrf_tok},
+                data={"video_file": (vf, "replay_keep_cam.avi"), "mode": "replay", "pause_webcam": "0", "auto_delete": "1"},
+                content_type="multipart/form-data",
+            )
+        assert r_rep.status_code == 200
+        assert "cam_video" in sm.pipelines
+        r_stop_vid = client.post("/api/videos/stop", headers={"X-CSRFToken": csrf_tok})
+        assert r_stop_vid.status_code == 200
+        assert "cam_0" in sm._camera_order
+        assert "cam_0" in sm.pipelines
+
+        # Viewer RBAC check
+        client.post(
+            "/system-health/users/create",
+            data={"csrf_token": csrf_tok, "username": "viewer_cam", "password": "ViewerPassword1", "role": "Viewer"},
+        )
+        with isolated_app.db.get_connection() as conn:
+            conn.execute("UPDATE app_users SET must_change_password = 0 WHERE username = 'viewer_cam'")
+        client.get("/logout")
+        ltok = _extract_csrf_token(client.get("/login").data)
+        client.post("/login", data={"csrf_token": ltok, "username": "viewer_cam", "password": "ViewerPassword1"})
+        vtok = _extract_csrf_token(client.get("/recognition").data)
+        assert client.post("/api/cameras/stop-live", headers={"X-CSRFToken": vtok}, json={}).status_code == 403
+        assert client.post("/api/cameras/start-live", headers={"X-CSRFToken": vtok}, json={}).status_code == 403
+    finally:
+        sm.shutdown()

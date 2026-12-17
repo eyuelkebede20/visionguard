@@ -187,12 +187,13 @@ def _export_attendance_excel():
     )
 
 
-def _recognition_view():
-    import app as m
-
+def _get_recent_recognition_feed(m, limit=200):
+    """Build recent recognition log entries from occupancy events, verified check-ins, and visitor/spoof alerts."""
     default_backend = str(m.SETTINGS.get("recognition", {}).get("backend", "sface")).lower()
-    raw_events = m.db.get_recognition_events(limit=200)
+    raw_events = m.db.get_recognition_events(limit=limit)
     events = []
+    seen_keys = set()
+
     for ev in raw_events:
         item = dict(ev)
         ev_backend = item.get("backend") or item.get("recognition_backend") or default_backend
@@ -203,7 +204,71 @@ def _recognition_view():
             backend=ev_backend,
         )
         events.append(item)
+        seen_keys.add((str(item.get("person_id", "")), str(item.get("date", "")), str(item.get("time", ""))))
 
+    # When flow_counting_enabled is False, occupancy_events is empty; include verified attendance check-ins
+    # and unknown/spoof security alerts so the Recognition Log stays populated.
+    if not m._is_flow_counting_enabled() or len(events) < min(limit, 15):
+        today = datetime.now().strftime("%Y-%m-%d")
+        try:
+            att_rows = m.db.get_attendance_records(date_str=today, late_threshold=m.LATE_THRESHOLD)
+        except Exception:
+            att_rows = []
+        for rec in att_rows[:50]:
+            emp_id = rec.get("employee_id", "")
+            date_s = rec.get("date", today)
+            time_s = rec.get("time", "")
+            if (str(emp_id), str(date_s), str(time_s)) in seen_keys:
+                continue
+            events.append({
+                "track_id": "-",
+                "person_id": emp_id,
+                "person_name": rec.get("name", emp_id),
+                "department": rec.get("department", ""),
+                "position": rec.get("position", ""),
+                "person_type": "KNOWN",
+                "event_type": "CHECK-IN",
+                "confidence": 95.0,
+                "backend": default_backend,
+                "camera_id": rec.get("camera_id") or "cam_0",
+                "camera_name": rec.get("camera_id") or "Main Entrance",
+                "date": date_s,
+                "time": time_s,
+            })
+
+        try:
+            alert_rows = m.db.get_security_alerts(limit=min(limit, 50))
+        except Exception:
+            alert_rows = []
+        for alert in alert_rows:
+            a_type = str(alert.get("alert_type", "")).upper()
+            if a_type not in ("UNKNOWN_PERSON", "SPOOF_SUSPECTED", "MULTIPLE_ID"):
+                continue
+            events.append({
+                "track_id": alert.get("track_id") or "-",
+                "person_id": "UNKNOWN",
+                "person_name": "Unknown Person" if a_type == "UNKNOWN_PERSON" else a_type.replace("_", " ").title(),
+                "department": "Visitor / N/A",
+                "position": "Alert Flagged",
+                "person_type": "UNKNOWN",
+                "event_type": a_type,
+                "confidence": 0.0,
+                "backend": default_backend,
+                "camera_id": alert.get("camera_id") or "cam_0",
+                "camera_name": alert.get("camera_name") or "Main Entrance",
+                "snapshot_url": m._build_snapshot_url(alert.get("snapshot_path")),
+                "date": alert.get("date", ""),
+                "time": alert.get("time", ""),
+            })
+
+    events.sort(key=lambda r: (str(r.get("date", "")), str(r.get("time", ""))), reverse=True)
+    return events[:limit]
+
+
+def _recognition_view():
+    import app as m
+
+    events = _get_recent_recognition_feed(m, limit=200)
     live_det = m.stream_manager.get_latest_detection()
     current_detection = events[0] if events else {}
     if live_det:
@@ -299,6 +364,11 @@ def _api_import_video():
     mode = (request.form.get("mode") or (request.get_json(silent=True) or {}).get("mode") or "process_once").strip().lower()
     loop_flag = str(request.form.get("loop", "1")).strip().lower() not in ("0", "false", "no")
     auto_delete = str(request.form.get("auto_delete", "1")).strip().lower() not in ("0", "false", "no")
+    pause_webcam = str(
+        request.form.get("pause_webcam")
+        or (request.get_json(silent=True) or {}).get("pause_webcam")
+        or "1"
+    ).strip().lower() not in ("0", "false", "no")
 
     target_path = None
     newly_saved = False
@@ -378,6 +448,14 @@ def _api_import_video():
             "cameras": m.stream_manager.get_camera_list(),
         })
 
+    if pause_webcam and hasattr(m.stream_manager, "pause_live_cameras"):
+        try:
+            paused_ids = m.stream_manager.pause_live_cameras()
+            if paused_ids:
+                m.stream_manager._video_auto_paused_ids = list(paused_ids)
+        except Exception as exc:
+            m.app.logger.debug("Pause webcam before video replay warning: %s", exc)
+
     try:
         info = m.stream_manager.activate_video_source(
             target_path,
@@ -392,7 +470,7 @@ def _api_import_video():
     m._audit(
         "VIDEO_SOURCE_IMPORTED",
         target=display_name,
-        details=f"loop={loop_flag}, auto_delete={should_delete_temp}, path={info.get('filename')}",
+        details=f"loop={loop_flag}, auto_delete={should_delete_temp}, pause_webcam={pause_webcam}, path={info.get('filename')}",
     )
     return jsonify({
         "ok": True,
@@ -401,6 +479,7 @@ def _api_import_video():
         "video": info,
         "stream_url": url_for("video_feed", camera="cam_video"),
         "cameras": m.stream_manager.get_camera_list(),
+        "live_feeds_paused": bool(getattr(m.stream_manager, "is_live_feeds_paused", lambda: False)()),
     })
 
 
@@ -408,11 +487,65 @@ def _api_stop_video():
     import app as m
 
     stopped = m.stream_manager.stop_video_source()
+    auto_paused = getattr(m.stream_manager, "_video_auto_paused_ids", None) or []
+    if auto_paused and hasattr(m.stream_manager, "resume_live_cameras"):
+        try:
+            m.stream_manager.resume_live_cameras(auto_paused)
+        except Exception as exc:
+            m.app.logger.warning("Failed resuming webcam after stopping video replay: %s", exc)
+    m.stream_manager._video_auto_paused_ids = []
     m._audit("VIDEO_SOURCE_STOPPED", target="cam_video", details=f"stopped={stopped}")
     return jsonify({
         "ok": True,
         "stopped": stopped,
         "videos": m._list_available_videos(),
+        "cameras": m.stream_manager.get_camera_list(),
+        "live_feeds_paused": bool(getattr(m.stream_manager, "is_live_feeds_paused", lambda: False)()),
+    })
+
+
+def _api_stop_live_cameras():
+    """Stop active live webcam/RTSP reader & pipeline threads to free GPU/CPU for video processing."""
+    import app as m
+
+    if m.CLOUD_DASHBOARD_ONLY:
+        return jsonify({"ok": False, "error": "Camera controls are unavailable in CLOUD_DASHBOARD_ONLY mode."}), 400
+    payload = request.get_json(silent=True) or {}
+    cam_id = payload.get("camera_id") or request.form.get("camera_id")
+    cam_ids = [cam_id] if cam_id else None
+    stopped_ids = (
+        m.stream_manager.pause_live_cameras(cam_ids)
+        if hasattr(m.stream_manager, "pause_live_cameras")
+        else []
+    )
+    m._audit("LIVE_CAMERAS_PAUSED", target=",".join(stopped_ids) or "live_cameras", details=f"stopped={stopped_ids}")
+    return jsonify({
+        "ok": True,
+        "stopped_ids": stopped_ids,
+        "live_feeds_paused": bool(getattr(m.stream_manager, "is_live_feeds_paused", lambda: False)()),
+        "cameras": m.stream_manager.get_camera_list(),
+    })
+
+
+def _api_start_live_cameras():
+    """Resume previously stopped live webcam/RTSP reader & pipeline threads."""
+    import app as m
+
+    if m.CLOUD_DASHBOARD_ONLY:
+        return jsonify({"ok": False, "error": "Camera controls are unavailable in CLOUD_DASHBOARD_ONLY mode."}), 400
+    payload = request.get_json(silent=True) or {}
+    cam_id = payload.get("camera_id") or request.form.get("camera_id")
+    cam_ids = [cam_id] if cam_id else None
+    started_ids = (
+        m.stream_manager.resume_live_cameras(cam_ids)
+        if hasattr(m.stream_manager, "resume_live_cameras")
+        else []
+    )
+    m._audit("LIVE_CAMERAS_RESUMED", target=",".join(started_ids) or "live_cameras", details=f"started={started_ids}")
+    return jsonify({
+        "ok": True,
+        "started_ids": started_ids,
+        "live_feeds_paused": bool(getattr(m.stream_manager, "is_live_feeds_paused", lambda: False)()),
         "cameras": m.stream_manager.get_camera_list(),
     })
 
@@ -478,30 +611,8 @@ def _api_live_telemetry():
     live_det = m.stream_manager.get_latest_detection()
     latest_det_payload = m._format_live_detection_payload(live_det) if live_det else None
 
-    default_backend = str(m.SETTINGS.get("recognition", {}).get("backend", "sface")).lower()
-    recent_raw = m.db.get_recognition_events(limit=15)
-    recent_detections = []
-    for ev in recent_raw:
-        item = dict(ev)
-        ev_backend = item.get("backend") or item.get("recognition_backend") or default_backend
-        recent_detections.append({
-            "person_id": item.get("person_id", "UNKNOWN"),
-            "person_name": item.get("person_name", "Unknown Person"),
-            "department": item.get("department", ""),
-            "position": item.get("position", ""),
-            "person_type": item.get("person_type", "UNKNOWN"),
-            "confidence": m._to_confidence_pct(
-                item.get("confidence", 0.0),
-                item.get("person_type", "UNKNOWN"),
-                backend=ev_backend,
-            ),
-            "backend": ev_backend,
-            "event_type": item.get("event_type", "ENTRY"),
-            "track_id": item.get("track_id", "-"),
-            "camera_id": item.get("camera_id"),
-            "camera_name": item.get("camera_name"),
-            "time": item.get("time", ""),
-        })
+    recent_detections = _get_recent_recognition_feed(m, limit=15)
+    alert_count, recent_alerts = m._get_active_alerts_summary(limit=5)
 
     return jsonify({
         "ok": True,
@@ -512,7 +623,11 @@ def _api_live_telemetry():
         "any_simulated": any(c.get("using_simulated") or c.get("simulated") or c.get("status") == "SIMULATED" for c in cameras),
         "latest_detection": latest_det_payload,
         "recent_detections": recent_detections,
+        "active_alert_count": alert_count,
+        "recent_alerts": recent_alerts,
         "flow_counting_enabled": m._is_flow_counting_enabled(),
+        "detection_targeting": m._get_detection_targeting_settings(),
+        "live_feeds_paused": bool(getattr(m.stream_manager, "is_live_feeds_paused", lambda: False)()),
         "timestamp": datetime.now().isoformat(timespec="seconds"),
     })
 
@@ -540,6 +655,65 @@ def _api_flow_counting_setting():
         m.stream_manager.set_flow_counting_enabled(new_val)
     m._audit("FLOW_COUNTING_TOGGLED", target="tracking.flow_counting_enabled", details=f"enabled={new_val}")
     return jsonify({"ok": True, "flow_counting_enabled": new_val})
+
+
+def _api_detection_targeting_setting():
+    """GET/POST Admin endpoint for detection target mode, confidence floor, box size, and face threshold."""
+    import app as m
+
+    if request.method == "GET":
+        return jsonify({"ok": True, **m._get_detection_targeting_settings()})
+
+    if session.get("role", m.ROLE_VIEWER) != m.ROLE_ADMIN:
+        abort(403)
+
+    payload = request.get_json(silent=True) or {}
+    src = request.form if request.form else payload
+    target_mode = src.get("target_mode")
+    yolo_conf = src.get("yolo_conf")
+    min_box_area_pct = src.get("min_box_area_pct")
+    similarity_threshold = src.get("similarity_threshold")
+
+    try:
+        updated = m._persist_detection_targeting_settings(
+            target_mode=target_mode if target_mode not in (None, "") else None,
+            yolo_conf=yolo_conf if yolo_conf not in (None, "") else None,
+            min_box_area_pct=min_box_area_pct if min_box_area_pct not in (None, "") else None,
+            similarity_threshold=similarity_threshold if similarity_threshold not in (None, "") else None,
+        )
+    except (TypeError, ValueError) as exc:
+        if request.is_json or request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        flash(str(exc), "warning")
+        return redirect(request.referrer or url_for("system_health"))
+
+    if hasattr(m.stream_manager, "set_detection_targeting"):
+        m.stream_manager.set_detection_targeting(**updated)
+
+    with m._BROWSER_TRACKER_LOCK:
+        if m._BROWSER_TRACKER is not None and hasattr(m._BROWSER_TRACKER, "set_detection_targeting"):
+            m._BROWSER_TRACKER.set_detection_targeting(**updated)
+
+    with m._SHARED_REC_LOCK:
+        if m._SHARED_REC_INSTANCE is not None:
+            m._SHARED_REC_INSTANCE.similarity_threshold = float(updated["similarity_threshold"])
+
+    m._audit(
+        "DETECTION_TARGETING_UPDATED",
+        target="tracking/inference",
+        details=(
+            f"mode={updated['target_mode']}, yolo_conf={updated['yolo_conf']}, "
+            f"min_box_area_pct={updated['min_box_area_pct']}, sim={updated['similarity_threshold']}"
+        ),
+    )
+    if request.is_json or request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return jsonify({"ok": True, **updated})
+    flash(
+        f"Detection targeting saved: mode={updated['target_mode']}, min confidence={updated['yolo_conf']}, "
+        f"min box={updated['min_box_area_pct']}%, face threshold={updated['similarity_threshold']}.",
+        "success",
+    )
+    return redirect(request.referrer or url_for("system_health"))
 
 
 def _occupancy_view():
@@ -584,6 +758,8 @@ def register_cameras_routes(app, limiter, login_required, role_required, role_ad
         ("/recognition", "recognition", _recognition_view, {}),
         ("/video_feed", "video_feed", _video_feed, {}),
         ("/api/cameras", "api_cameras", _api_cameras, {}),
+        ("/api/cameras/stop-live", "api_stop_live_cameras", _api_stop_live_cameras, {"roles": ops, "methods": ("POST",)}),
+        ("/api/cameras/start-live", "api_start_live_cameras", _api_start_live_cameras, {"roles": ops, "methods": ("POST",)}),
         ("/api/cameras/<camera_id>/snapshot.jpg", "api_camera_snapshot", _api_camera_snapshot, {}),
         ("/api/videos", "api_list_videos", _api_list_videos, {}),
         ("/api/videos/import", "api_import_video", _api_import_video, {"roles": ops, "methods": ("POST",)}),
@@ -593,6 +769,7 @@ def register_cameras_routes(app, limiter, login_required, role_required, role_ad
         ("/api/live-status", "api_live_telemetry", _api_live_telemetry, {}),
         ("/api/live-telemetry", "api_live_telemetry", _api_live_telemetry, {}),
         ("/api/settings/flow-counting", "api_flow_counting_setting", _api_flow_counting_setting, {"methods": ("GET", "POST")}),
+        ("/api/settings/detection-targeting", "api_detection_targeting_setting", _api_detection_targeting_setting, {"methods": ("GET", "POST")}),
         ("/occupancy", "occupancy", _occupancy_view, {}),
         ("/occupancy/reset", "reset_occupancy_counts", _reset_occupancy_counts, {"roles": (role_admin,), "methods": ("POST",)}),
     ]

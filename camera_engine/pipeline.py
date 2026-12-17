@@ -163,6 +163,20 @@ class CameraPipeline:
     def set_flow_counting_enabled(self, enabled):
         self.tracker.set_flow_counting_enabled(enabled)
 
+    def set_detection_targeting(
+        self,
+        target_mode=None,
+        yolo_conf=None,
+        min_box_area_pct=None,
+        similarity_threshold=None,
+    ):
+        self.tracker.set_detection_targeting(
+            target_mode=target_mode,
+            yolo_conf=yolo_conf,
+            min_box_area_pct=min_box_area_pct,
+            similarity_threshold=similarity_threshold,
+        )
+
     def _run(self):
         period = 1.0 / float(self.target_fps)
         while not self._stop_event.is_set():

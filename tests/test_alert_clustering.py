@@ -17,8 +17,8 @@ def test_cluster_grouping_wrong_photo_delete_and_bulk_approve(isolated_app):
     os.makedirs(snap_dir, exist_ok=True)
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    f1 = os.path.join(root, "face_database", "Emp001", "face1.jpg")
-    f2 = os.path.join(root, "face_database", "Emp001", "face2.jpg")
+    f1 = os.path.join(root, "tests", "fixtures", "face_samples", "Emp001", "face1.jpg")
+    f2 = os.path.join(root, "tests", "fixtures", "face_samples", "Emp001", "face2.jpg")
 
     s1_name = "pytest_cluster_a1.jpg"
     s2_name = "pytest_cluster_a2.jpg"

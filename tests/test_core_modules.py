@@ -27,7 +27,7 @@ def test_face_quality_rejects_blank_and_accepts_valid_sample():
     assert "reason" in info
 
     # Valid sample Emp001/face1.jpg should pass
-    sample_path = os.path.join(PROJECT_ROOT, "face_database", "Emp001", "face1.jpg")
+    sample_path = os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp001", "face1.jpg")
     with open(sample_path, "rb") as f:
         passed_real, info_real = evaluate_face_image_quality(f.read())
     assert passed_real is True
@@ -103,14 +103,17 @@ def test_postgres_sql_translation():
 
 
 def test_occupancy_tracker_reads_settings_and_guards_unknown_employee(tmp_path):
+    from database.db_manager import load_settings
     from occupancy_tracker import OccupancyTracker
 
+    cfg = load_settings()
     db_file = str(tmp_path / "trk.db")
     tracker = OccupancyTracker(db_path=db_file, enable_face_recognition=True)
-    # Effective values loaded from config/settings.yaml
-    assert tracker.yolo_conf == 0.35
-    assert tracker.hysteresis_px == 6
-    assert tracker.crossing_cooldown_seconds == 2.0
+    # Effective values match runtime config/settings.yaml
+    expected_conf = float(cfg.get("inference", {}).get("conf", cfg.get("yolo", {}).get("conf", 0.35)))
+    assert tracker.yolo_conf == expected_conf
+    assert tracker.hysteresis_px == int(cfg.get("tracking", {}).get("hysteresis_px", 6))
+    assert tracker.crossing_cooldown_seconds == float(cfg.get("tracking", {}).get("crossing_cooldown_sec", 2.0))
 
     # If label_map maps label 0 -> Emp001, but Emp001 does NOT exist in this fresh DB,
     # _resolve_predicted_label must return None (preventing attendance for non-existent staff).

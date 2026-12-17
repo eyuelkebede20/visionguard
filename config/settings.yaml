@@ -22,7 +22,7 @@ inference:
   device: "auto"                    # "auto" (cuda:0 if available else cpu) | "cuda:0" | "cpu"
   half_precision: true              # FP16 on CUDA (~2x faster, lower VRAM; ignored on CPU)
   imgsz: 480                        # YOLO inference resolution in pixels (320, 480, 640)
-  conf: 0.35                        # Person detection confidence threshold (0.10-0.90)
+  conf: 0.75  # Person detection confidence threshold (0.10-0.90)
   iou: 0.50                         # Non-max suppression IoU threshold (0.10-0.90)
   target_fps_per_camera: 15         # Target AI tracking FPS per active camera
   backend: "pytorch"                # "pytorch" (default) | "tensorrt" (experimental)
@@ -78,12 +78,14 @@ cameras:
     exit_line_ratio: 0.58
 
 yolo:
-  conf: 0.35                        # Legacy alias for inference.conf
+  conf: 0.75  # Legacy alias for inference.conf
   iou: 0.50                         # Legacy alias for inference.iou
   imgsz: 480                        # Legacy alias for inference.imgsz
 
 tracking:
   flow_counting_enabled: false      # Toggle ON to enable inflow/outflow boundary lines, entry/exit counting & occupancy UI
+  detection_target_mode: "face_and_body"  # "face_focused" (name basis) | "face_and_body" (balanced) | "body_only" (counting only)
+  min_box_area_pct: 1.0             # Minimum person box area (% of frame, 0.0-25.0) to filter tiny non-human detections
   entry_line_ratio: 0.42            # Entry horizontal line position as fraction of frame height (0.10-0.90)
   exit_line_ratio: 0.58             # Exit horizontal line position as fraction of frame height (0.10-0.90)
   hysteresis_px: 6                  # Crossing hysteresis dead-zone in pixels (0-40)

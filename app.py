@@ -1138,17 +1138,46 @@ def _get_browser_analysis_tracker():
         return _BROWSER_TRACKER
 
 
+def _get_active_alerts_summary(limit=5):
+    """Return (active_count, serialized_recent_alerts) for top navbar and live telemetry."""
+    try:
+        active_alerts = db.get_security_alerts(status="ACTIVE", limit=50)
+    except Exception as exc:
+        app.logger.debug("Active alerts summary query failed: %s", exc)
+        return 0, []
+
+    serialized = []
+    for alert in active_alerts[: max(1, int(limit))]:
+        item = dict(alert)
+        serialized.append({
+            "id": item.get("id"),
+            "alert_type": item.get("alert_type", "UNKNOWN_PERSON"),
+            "severity": item.get("severity", "MEDIUM"),
+            "message": item.get("message", ""),
+            "track_id": item.get("track_id"),
+            "camera_id": item.get("camera_id"),
+            "camera_name": item.get("camera_name"),
+            "date": item.get("date", ""),
+            "time": item.get("time", ""),
+            "snapshot_url": _build_snapshot_url(item.get("snapshot_path")),
+        })
+    return len(active_alerts), serialized
+
+
 def _run_browser_frame_task(frame):
     with _BROWSER_TRACKER_LOCK:
         tracker = _get_browser_analysis_tracker()
         if tracker is None:
             return None
         _, events = tracker.process_frame(frame, annotate=False)
-        latest = tracker.get_latest_recognized_employee()
+        latest = tracker.get_latest_recognized_employee(include_unknown=True)
+        alert_count, recent_alerts = _get_active_alerts_summary(limit=5)
         return {
             "ok": True,
             "events": events,
             "latest_detection": _format_live_detection_payload(latest) if latest else None,
+            "active_alert_count": alert_count,
+            "recent_alerts": recent_alerts,
         }
 
 
@@ -1195,6 +1224,17 @@ def _retrain_after_erasure():
         return _safe_retrain_face_model()
 
 
+def _refresh_runtime_trackers_after_enrollment():
+    """Refresh live camera and browser trackers and re-arm active non-KNOWN tracks."""
+    stream_manager.reload_face_model()
+    with _BROWSER_TRACKER_LOCK:
+        if _BROWSER_TRACKER is not None:
+            if hasattr(_BROWSER_TRACKER, "refresh_face_gallery"):
+                _BROWSER_TRACKER.refresh_face_gallery()
+            if hasattr(_BROWSER_TRACKER, "reset_unknown_tracks"):
+                _BROWSER_TRACKER.reset_unknown_tracks()
+
+
 def _safe_retrain_face_model(sync_lbph=False):
     """Update face recognition model & live camera gallery cleanly (sync_lbph=True for purge/delete, D19)."""
     try:
@@ -1206,7 +1246,7 @@ def _safe_retrain_face_model(sync_lbph=False):
                     face_db_dir=get_face_database_dir(),
                     incremental=True,
                 )
-                stream_manager.reload_face_model()
+                _refresh_runtime_trackers_after_enrollment()
                 if sync_lbph:
                     train_face_model(
                         dataset_path=get_face_database_dir(),
@@ -1228,7 +1268,10 @@ def _safe_retrain_face_model(sync_lbph=False):
             label_map_path=get_label_map_path(),
         )
         if ok:
-            stream_manager.reload_face_model()
+            with _SHARED_REC_LOCK:
+                if _SHARED_REC_INSTANCE is not None:
+                    _SHARED_REC_INSTANCE.refresh_gallery()
+            _refresh_runtime_trackers_after_enrollment()
         return ok, msg
     except Exception as exc:
         app.logger.warning("Face model retrain failed: %s", exc)
@@ -1494,6 +1537,11 @@ def _process_video_once_and_cleanup(video_path, display_name, delete_after=True,
     crossing_events = 0
     recognized = {}
     base_ts = time.time()
+    auto_paused = (
+        stream_manager.pause_live_cameras()
+        if hasattr(stream_manager, "pause_live_cameras")
+        else []
+    )
 
     try:
         while True:
@@ -1504,7 +1552,7 @@ def _process_video_once_and_cleanup(video_path, display_name, delete_after=True,
             if (frames_total - 1) % step != 0:
                 continue
 
-            if frame.shape[1] != target_w or frame.shape[0] != target_h:
+            if frame.shape[1] > target_w or frame.shape[0] > target_h:
                 frame = cv2.resize(frame, (target_w, target_h))
 
             sim_ts = base_ts + (frames_total / max(1.0, src_fps if src_fps > 0 else 15.0))
@@ -1523,6 +1571,11 @@ def _process_video_once_and_cleanup(video_path, display_name, delete_after=True,
         cap.release()
         if hasattr(tracker, "shutdown"):
             tracker.shutdown()
+        if auto_paused and hasattr(stream_manager, "resume_live_cameras"):
+            try:
+                stream_manager.resume_live_cameras(auto_paused)
+            except Exception as exc:
+                app.logger.warning("Failed resuming auto-paused live cameras: %s", exc)
 
     db_writer = getattr(stream_manager, "db_writer", None)
     if db_writer is not None and hasattr(db_writer, "flush"):
@@ -1645,6 +1698,14 @@ def _format_live_detection_payload(live_det):
         or live_det.get("backend")
         or SETTINGS.get("recognition", {}).get("backend", "sface")
     ).lower()
+    last_seen = live_det.get("last_seen")
+    if last_seen:
+        try:
+            det_time = datetime.fromtimestamp(float(last_seen)).strftime("%H:%M:%S")
+        except (TypeError, ValueError, OSError):
+            det_time = datetime.now().strftime("%H:%M:%S")
+    else:
+        det_time = datetime.now().strftime("%H:%M:%S")
     return {
         "person_id": emp_id,
         "person_name": live_det.get("name") or (emp or {}).get("name") or "Unknown Person",
@@ -1659,8 +1720,99 @@ def _format_live_detection_payload(live_det):
         "event_type": live_det.get("event_type", "DETECTION"),
         "camera_id": live_det.get("camera_id"),
         "camera_name": live_det.get("camera_name"),
-        "time": datetime.now().strftime("%H:%M:%S"),
+        "last_seen": last_seen,
+        "time": det_time,
     }
+
+
+def _get_detection_targeting_settings():
+    """Return normalized person-detection targeting, confidence floor, and box-size settings."""
+    trk_cfg = SETTINGS.get("tracking", {})
+    inf_cfg = SETTINGS.get("inference", {})
+    yolo_cfg = SETTINGS.get("yolo", {})
+    rec_cfg = SETTINGS.get("recognition", {})
+    raw_mode = str(trk_cfg.get("detection_target_mode", "face_and_body")).strip().lower()
+    mode = raw_mode if raw_mode in ("face_focused", "face_and_body", "body_only") else "face_and_body"
+    return {
+        "target_mode": mode,
+        "yolo_conf": round(float(inf_cfg.get("conf", yolo_cfg.get("conf", 0.35)) or 0.35), 2),
+        "min_box_area_pct": round(float(trk_cfg.get("min_box_area_pct", 1.0) or 0.0), 1),
+        "similarity_threshold": round(float(rec_cfg.get("similarity_threshold", 0.38) or 0.38), 2),
+    }
+
+
+def _upsert_yaml_key(content, section, key, value_literal):
+    """Update `key` inside YAML `section` cleanly while preserving surrounding comments."""
+    sec_pat = re.compile(rf"(?ms)(^{re.escape(section)}:\s*\n)((?:[ \t]+.*\n|[ \t]*\n)*)")
+    m_sec = sec_pat.search(content)
+    if m_sec:
+        block = m_sec.group(2)
+        key_pat = re.compile(rf"(?m)^([ \t]+{re.escape(key)}\s*:\s*)([^#\r\n]*)")
+        if key_pat.search(block):
+            new_block = key_pat.sub(
+                lambda match: f"{match.group(1)}{value_literal}  " if "#" in content[m_sec.start(2) + match.end(): m_sec.start(2) + match.end() + 40] else f"{match.group(1)}{value_literal}",
+                block,
+                count=1,
+            )
+        else:
+            new_block = f"  {key}: {value_literal}\n" + block
+        return content[: m_sec.start(2)] + new_block + content[m_sec.end(2) :]
+    return content.rstrip() + f"\n\n{section}:\n  {key}: {value_literal}\n"
+
+
+def _persist_detection_targeting_settings(
+    target_mode=None,
+    yolo_conf=None,
+    min_box_area_pct=None,
+    similarity_threshold=None,
+    settings_path=None,
+):
+    """Validate, apply in memory, and persist detection targeting & confidence settings to settings.yaml."""
+    updates = []
+    if target_mode is not None:
+        mode_norm = str(target_mode).strip().lower()
+        if mode_norm not in ("face_focused", "face_and_body", "body_only"):
+            raise ValueError("Invalid detection target mode. Choose face_focused, face_and_body, or body_only.")
+        SETTINGS.setdefault("tracking", {})["detection_target_mode"] = mode_norm
+        updates.append(("tracking", "detection_target_mode", f'"{mode_norm}"'))
+
+    if yolo_conf is not None:
+        conf_val = round(float(yolo_conf), 2)
+        if not (0.15 <= conf_val <= 0.95):
+            raise ValueError("Detection confidence threshold must be between 0.15 and 0.95.")
+        SETTINGS.setdefault("inference", {})["conf"] = conf_val
+        SETTINGS.setdefault("yolo", {})["conf"] = conf_val
+        SETTINGS.setdefault("occupancy", {})["yolo_conf"] = conf_val
+        updates.append(("inference", "conf", f"{conf_val:.2f}"))
+        updates.append(("yolo", "conf", f"{conf_val:.2f}"))
+
+    if min_box_area_pct is not None:
+        area_val = round(float(min_box_area_pct), 1)
+        if not (0.0 <= area_val <= 25.0):
+            raise ValueError("Minimum person box area (%) must be between 0.0 and 25.0.")
+        SETTINGS.setdefault("tracking", {})["min_box_area_pct"] = area_val
+        updates.append(("tracking", "min_box_area_pct", f"{area_val:.1f}"))
+
+    if similarity_threshold is not None:
+        sim_val = round(float(similarity_threshold), 2)
+        if not (0.20 <= sim_val <= 0.85):
+            raise ValueError("Face match similarity threshold must be between 0.20 and 0.85.")
+        SETTINGS.setdefault("recognition", {})["similarity_threshold"] = sim_val
+        updates.append(("recognition", "similarity_threshold", f"{sim_val:.2f}"))
+
+    target = settings_path or get_settings_path()
+    try:
+        if updates and os.path.isfile(target):
+            with open(target, "r", encoding="utf-8") as f:
+                content = f.read()
+            for sec, key, lit in updates:
+                content = _upsert_yaml_key(content, sec, key, lit)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(content)
+    except OSError as exc:
+        app.logger.warning("Failed persisting detection targeting settings to %s: %s", target, exc)
+
+    return _get_detection_targeting_settings()
 
 
 def _is_flow_counting_enabled():
@@ -1722,6 +1874,8 @@ def inject_global_template_context():
         "can_admin_system": role == ROLE_ADMIN,
         "cloud_dashboard_only": CLOUD_DASHBOARD_ONLY,
         "flow_counting_enabled": _is_flow_counting_enabled(),
+        "detection_targeting": _get_detection_targeting_settings(),
+        "live_feeds_paused": bool(getattr(stream_manager, "is_live_feeds_paused", lambda: False)()),
     }
 
 

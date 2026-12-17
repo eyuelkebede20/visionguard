@@ -663,7 +663,7 @@ class StagedFaceRecognizer:
         if not os.path.isdir(root):
             return 0
 
-        existing_by_emp = {}
+        existing_by_emp: dict[str, set[str]] = {}
         if incremental and hasattr(self.db, "get_face_embeddings"):
             for r in self.db.get_face_embeddings(model_name=self.active_backend):
                 eid = str(r["employee_id"])

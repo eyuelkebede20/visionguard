@@ -184,7 +184,7 @@ def test_auto_face_capture_and_end_naming_workflow(isolated_app):
     csrf_tok = _extract_csrf_token(emp_page.data)
 
     sample_face = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)), "face_database", "Emp001", "face1.jpg"
+        os.path.dirname(__file__), "fixtures", "face_samples", "Emp001", "face1.jpg"
     )
     with open(sample_face, "rb") as f:
         face_bytes = f.read()
@@ -259,7 +259,7 @@ def test_employee_management_ui_and_upload_workflows(isolated_app):
 
     # Upload via default route (modal top-toolbar path)
     sample_face = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)), "face_database", "Emp001", "face1.jpg"
+        os.path.dirname(__file__), "fixtures", "face_samples", "Emp001", "face1.jpg"
     )
     with open(sample_face, "rb") as f:
         r_up = client.post(
@@ -332,7 +332,7 @@ def test_security_alert_tick_approve_and_assign_workflow(isolated_app):
     assert r_emp.status_code == 302
 
     sample_face = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)), "face_database", "Emp001", "face1.jpg"
+        os.path.dirname(__file__), "fixtures", "face_samples", "Emp001", "face1.jpg"
     )
     snap_dir = os.path.join(isolated_app.PROJECT_ROOT, "reports", "pending_snapshots")
     os.makedirs(snap_dir, exist_ok=True)
@@ -365,8 +365,13 @@ def test_security_alert_tick_approve_and_assign_workflow(isolated_app):
             snapshot_path=snap_rel,
         )
 
-        # Render /security-alerts and verify the tick button opens the unified modal directly
+        # Render /security-alerts and verify inline thumbnail + Approve & Add modal button render cleanly
         html = client.get("/security-alerts").get_data(as_text=True)
+        assert f'src="/snapshots/{snap_filename}"' in html
+        assert "Approve &amp; Add" in html
+        assert 'id="alertsBulkViewBtn"' in html
+        assert 'id="alertsListViewBtn"' in html
+        assert 'id="alertsSplitViewBtn"' in html
         assert f'data-enroll-url="/security-alerts/{alert1_id}/approve-assign"' in html
         assert f'data-acknowledge-url="/security-alerts/{alert1_id}/acknowledge"' in html
         assert 'id="enrollExistingEmpSelect"' in html
@@ -496,7 +501,7 @@ def test_edge_snapshot_upload_validation_and_no_overwrite(isolated_app):
     name = f"pytest_edge_snap_{uuid.uuid4().hex}.jpg"
     snap_dir = os.path.join(isolated_app.PROJECT_ROOT, "reports", "pending_snapshots")
     dest = os.path.join(snap_dir, name)
-    face_dir = os.path.join(isolated_app.PROJECT_ROOT, "face_database", "Emp001")
+    face_dir = os.path.join(os.path.dirname(__file__), "fixtures", "face_samples", "Emp001")
     with open(os.path.join(face_dir, "face1.jpg"), "rb") as f:
         first_bytes = f.read()
     with open(os.path.join(face_dir, "face2.jpg"), "rb") as f:

@@ -27,14 +27,16 @@ def test_sface_embedding_match_and_auto_collect_folder(tmp_path):
     emp_dir.mkdir(parents=True, exist_ok=True)
 
     sample_src = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "face_database",
+        os.path.dirname(os.path.abspath(__file__)),
+        "fixtures",
+        "face_samples",
         "Emp001",
         "face1.jpg",
     )
     sample_query = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "face_database",
+        os.path.dirname(os.path.abspath(__file__)),
+        "fixtures",
+        "face_samples",
         "Emp001",
         "face2.jpg",
     )
@@ -109,9 +111,9 @@ def test_incremental_embedding_sync_and_gpu_provider(tmp_path):
     emp_dir = face_dir / "Emp001"
     emp_dir.mkdir(parents=True, exist_ok=True)
 
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    s1 = os.path.join(root, "face_database", "Emp001", "face1.jpg")
-    s2 = os.path.join(root, "face_database", "Emp001", "face2.jpg")
+    root = os.path.dirname(os.path.abspath(__file__))
+    s1 = os.path.join(root, "fixtures", "face_samples", "Emp001", "face1.jpg")
+    s2 = os.path.join(root, "fixtures", "face_samples", "Emp001", "face2.jpg")
     shutil.copy2(s1, emp_dir / "face1.jpg")
 
     db = DatabaseManager(db_path=db_file)
@@ -144,8 +146,8 @@ def test_concurrent_yunet_mixed_crop_sizes(tmp_path):
     import cv2
 
     assert _has_sface_models()
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    sample = cv2.imread(os.path.join(root, "face_database", "Emp001", "face1.jpg"))
+    root = os.path.dirname(os.path.abspath(__file__))
+    sample = cv2.imread(os.path.join(root, "fixtures", "face_samples", "Emp001", "face1.jpg"))
     assert sample is not None
 
     db1 = DatabaseManager(db_path=str(tmp_path / "c1.db"))

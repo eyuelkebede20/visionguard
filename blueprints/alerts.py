@@ -68,11 +68,21 @@ def _security_alerts_view():
         build_url_fn=m._build_snapshot_url,
         recognizer=cluster_rec,
     )
+    suggestion_by_alert_id = {}
     for grp in alert_clusters:
         if grp.get("suggestion"):
             grp["suggestion"]["score_pct"] = m._to_confidence_pct(
                 grp["suggestion"].get("similarity", 0.0), "KNOWN"
             )
+            for cap in grp.get("captures", []):
+                suggestion_by_alert_id[cap.get("alert_id")] = grp["suggestion"]
+
+    for item in enriched_alerts:
+        sugg = suggestion_by_alert_id.get(item.get("id"))
+        if sugg:
+            item["suggested_emp_id"] = sugg.get("employee_id", "")
+            item["suggested_emp_name"] = sugg.get("name", "")
+            item["suggested_score_pct"] = sugg.get("score_pct", 0)
 
     return render_template(
         "security_alerts.html",

@@ -19,6 +19,28 @@
   {% set det_backend_raw = (active_det.backend|default(rec_backend))|lower %}
   {% set det_backend_label = 'SFace' if det_backend_raw == 'sface' else ('ArcFace' if det_backend_raw in ('arcface_onnx', 'arcface') else 'LBPH') %}
 
+  {% set alert_cnt = active_alert_count|default(0)|int %}
+  {% set top_alert = recent_alerts[0] if recent_alerts|default([])|length > 0 else none %}
+  <div
+    id="recognitionLiveAlertBanner"
+    class="alert alert-danger d-flex flex-wrap align-items-center justify-content-between gap-2 shadow-sm mb-4{% if alert_cnt <= 0 %} d-none{% endif %}"
+    role="alert"
+    aria-live="polite"
+  >
+    <div class="d-flex align-items-center gap-2 min-w-0">
+      <i class="fa-solid fa-triangle-exclamation flex-shrink-0" aria-hidden="true"></i>
+      <div class="min-w-0">
+        <strong id="recognitionLiveAlertTitle">{{ alert_cnt }} Active Security Alert(s):</strong>
+        <span id="recognitionLiveAlertMsg" class="text-break">
+          {{ top_alert.message if top_alert else 'Unrecognized or flagged activity requires operator review.' }}
+        </span>
+      </div>
+    </div>
+    <a href="{{ url_for('security_alerts') }}" class="btn btn-sm btn-danger fw-semibold flex-shrink-0">
+      <i class="fa-solid fa-shield-halved me-1" aria-hidden="true"></i>Review Alerts
+    </a>
+  </div>
+
   <div class="row g-4 mb-4">
     <!-- Live Camera Feed (8 cols) -->
     <div class="col-12 col-xl-8">
@@ -52,8 +74,16 @@
                 <i class="fa-solid fa-stop me-1"></i>Stop Video
               </button>
             {% endif %}
-            <button type="button" id="toggleCameraFeedBtn" class="btn btn-sm btn-outline-secondary">
-              <i class="fa-solid fa-pause me-1"></i>Pause Feed
+            {% set webcam_paused = live_feeds_paused|default(False) %}
+            <button
+              type="button"
+              id="toggleCameraFeedBtn"
+              class="btn btn-sm {{ 'btn-success' if webcam_paused else 'btn-outline-danger' }}"
+              data-live-paused="{{ '1' if webcam_paused else '0' }}"
+              data-can-control="{{ '1' if (current_role in ('Administrator', 'Security Officer') and not cloud_dashboard_only|default(False)) else '0' }}"
+              title="Stop or start the backend live webcam pipeline to free GPU/CPU for video processing"
+            >
+              <i class="fa-solid {{ 'fa-play' if webcam_paused else 'fa-video-slash' }} me-1"></i>{{ 'Start Webcam' if webcam_paused else 'Stop Webcam' }}
             </button>
             <button type="button" id="useBrowserWebcamBtn" class="btn btn-sm btn-outline-primary">
               <i class="fa-solid fa-camera me-1"></i>Browser Cam
@@ -68,13 +98,37 @@
           {% set viewport_mode = 'recognition' %}
           {% include "_camera_viewport.html" %}
 
+          {% set dt = detection_targeting|default({'target_mode': 'face_and_body', 'yolo_conf': 0.35, 'min_box_area_pct': 1.0, 'similarity_threshold': 0.38}) %}
           <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 small text-body-secondary px-1">
             <span><i class="fa-solid fa-circle-info text-primary me-1" aria-hidden="true"></i>Click any row in the Recognition Log below to inspect that detection's biometric details.</span>
-            {% if rec_backend == 'lbph' %}
-            <span>Backend: <span class="badge rounded-pill badge-soft-warning">LBPH</span> &middot; Distance: <strong>{{ recognition_config.confidence_threshold|default('150.0') if recognition_config is defined else '150.0' }}</strong> &middot; Vote Frames: <strong>{{ recognition_config.vote_threshold|default('2') if recognition_config is defined else '2' }}</strong></span>
-            {% else %}
-            <span>Backend: <span class="badge rounded-pill badge-soft-info">{{ 'ArcFace' if rec_backend in ('arcface_onnx', 'arcface') else 'SFace' }}</span> &middot; Similarity Threshold: <strong>{{ recognition_config.similarity_threshold|default('0.38') if recognition_config is defined else '0.38' }}</strong> &middot; Vote Frames: <strong>{{ recognition_config.vote_threshold|default('2') if recognition_config is defined else '2' }}</strong></span>
-            {% endif %}
+            <div class="d-flex flex-wrap align-items-center gap-2">
+              {% if can_admin_system|default(False) and not cloud_dashboard_only|default(False) %}
+                <label for="recTargetModeSelect" class="small fw-semibold mb-0">Target:</label>
+                <select id="recTargetModeSelect" class="form-select form-select-sm" style="width: auto;" data-quick-target-mode aria-label="AI Detection Target Mode">
+                  <option value="face_focused" {% if dt.target_mode == 'face_focused' %}selected{% endif %}>Face-Focused (Name)</option>
+                  <option value="face_and_body" {% if dt.target_mode == 'face_and_body' %}selected{% endif %}>Face + Body</option>
+                  <option value="body_only" {% if dt.target_mode == 'body_only' %}selected{% endif %}>Body-Only (Counting)</option>
+                </select>
+                <label for="recConfFloorSelect" class="small fw-semibold mb-0">Min Conf:</label>
+                <select id="recConfFloorSelect" class="form-select form-select-sm fw-semibold-num" style="width: auto;" data-quick-yolo-conf aria-label="Minimum Person Detection Confidence">
+                  {% for cval in [0.35, 0.45, 0.55, 0.65, 0.75] %}
+                    <option value="{{ '%.2f'|format(cval) }}" {% if (dt.yolo_conf|float - cval)|abs < 0.03 %}selected{% endif %}>&ge; {{ '%.2f'|format(cval) }}</option>
+                  {% endfor %}
+                  {% if (dt.yolo_conf|float) not in [0.35, 0.45, 0.55, 0.65, 0.75] %}
+                    <option value="{{ '%.2f'|format(dt.yolo_conf|float) }}" selected>&ge; {{ '%.2f'|format(dt.yolo_conf|float) }}</option>
+                  {% endif %}
+                </select>
+              {% else %}
+                <span class="badge rounded-pill badge-soft-secondary" id="recTargetModeReadout">
+                  Target: {{ 'Face-Focused' if dt.target_mode == 'face_focused' else ('Body-Only' if dt.target_mode == 'body_only' else 'Face + Body') }} &middot; Conf &ge; {{ '%.2f'|format(dt.yolo_conf|float) }}
+                </span>
+              {% endif %}
+              {% if rec_backend == 'lbph' %}
+                <span>Backend: <span class="badge rounded-pill badge-soft-warning">LBPH</span> &middot; Distance: <strong>{{ recognition_config.confidence_threshold|default('150.0') if recognition_config is defined else '150.0' }}</strong> &middot; Vote Frames: <strong>{{ recognition_config.vote_threshold|default('2') if recognition_config is defined else '2' }}</strong></span>
+              {% else %}
+                <span>Backend: <span class="badge rounded-pill badge-soft-info">{{ 'ArcFace' if rec_backend in ('arcface_onnx', 'arcface') else 'SFace' }}</span> &middot; Similarity Threshold: <strong id="recSimThreshValue">{{ '%.2f'|format(dt.similarity_threshold|float) }}</strong> &middot; Vote Frames: <strong>{{ recognition_config.vote_threshold|default('2') if recognition_config is defined else '2' }}</strong></span>
+              {% endif %}
+            </div>
           </div>
         </div>
       </div>
@@ -344,6 +398,12 @@
               <select id="existingVideoSelect" name="existing_video" class="form-select form-select-sm">
                 <option value="">Loading available videos...</option>
               </select>
+            </div>
+            <div class="form-check">
+              <input class="form-check-input" type="checkbox" id="importVideoPauseWebcamCheck" name="pause_webcam" value="1" checked />
+              <label class="form-check-label small fw-semibold" for="importVideoPauseWebcamCheck">
+                Pause live webcam feed during video processing/replay (faster GPU/CPU)
+              </label>
             </div>
             <div class="form-check">
               <input class="form-check-input" type="checkbox" id="importVideoAutoDeleteCheck" name="auto_delete" value="1" checked />

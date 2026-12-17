@@ -19,6 +19,8 @@ database/*.db-shm
 database/backups/*.db
 database/backups/*.sql
 database/backups/*.json
+database/backups/*.zip
+database/backups/*.enc
 logs/*.log
 logs/*.log.*
 reports/demo_screenshots/*
@@ -32,6 +34,7 @@ models/label_map.json
 final_demo_report.pdf
 project_summary.docx
 models/onnx/*.onnx
+yolov8*.pt
 runtime/
 installer.log
 wheels/

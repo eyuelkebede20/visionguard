@@ -986,6 +986,133 @@
     }
   }
 
+  function clearDetectedPersonPanel() {
+    const setText = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = val;
+    };
+    setText("detectedPersonName", "No Active Detection");
+    setText("detectedPersonId", "---");
+    setText("detectedPersonDept", "---");
+    setText("detectedPersonPos", "---");
+    setText("detectedPersonCamera", "---");
+    setText("detectedPersonTime", "--:--:--");
+    setText("detectedTrackId", "#-");
+    setText("detectedEventDirection", "---");
+
+    const avatarEl = document.getElementById("detectedPersonAvatar");
+    if (avatarEl) {
+      avatarEl.innerHTML = '<i class="fa-solid fa-user-check" aria-hidden="true"></i>';
+    }
+    const badge = document.getElementById("detectedStatusBadge");
+    if (badge) {
+      badge.className = "badge rounded-pill badge-soft-danger";
+      badge.textContent = "AWAITING DETECTION";
+    }
+    setText("confidenceScoreValue", "0%");
+    const bar = document.getElementById("confidenceScoreBar");
+    if (bar) {
+      bar.style.width = "0%";
+      bar.setAttribute("aria-valuenow", "0");
+      bar.className = "progress-bar bg-danger";
+    }
+    setText("confidenceTierLabel", "Awaiting Verified Match");
+  }
+
+  function buildDetectionSignature(det) {
+    if (!det) return null;
+    const pId = det.person_id || det.employee_id || "UNKNOWN";
+    const pName = det.person_name || det.name || (pId !== "UNKNOWN" ? pId : "Unknown Person");
+    const pType = String(det.person_type || (pId !== "UNKNOWN" ? "KNOWN" : "UNKNOWN")).toUpperCase();
+    const track = det.track_id !== undefined && det.track_id !== null ? String(det.track_id) : "-";
+    const conf = String(Math.max(0, Math.min(100, Math.round(Number(det.confidence || 0)))));
+    const camLabel = det.camera_name || det.camera_id || "Main Camera";
+    const sigParts = [pId, pName, pType, track, conf, camLabel];
+    if (det.event_id !== undefined && det.event_id !== null) sigParts.push(String(det.event_id));
+    if (det.detected_at) sigParts.push(String(det.detected_at));
+    return sigParts.join("|");
+  }
+
+  let _lastSeenTopAlertId = null;
+
+  function updateLiveSecurityAlertUI(alertCount, recentAlerts) {
+    const count = Math.max(0, Number(alertCount || 0) || 0);
+    const alerts = Array.isArray(recentAlerts) ? recentAlerts : [];
+
+    const sidebarBadge = document.getElementById("sidebarAlertBadge");
+    if (sidebarBadge) {
+      sidebarBadge.textContent = String(count);
+      sidebarBadge.classList.toggle("d-none", count <= 0);
+    }
+
+    const navBadge = document.getElementById("navbarAlertBadge");
+    if (navBadge) {
+      navBadge.textContent = String(count);
+      navBadge.classList.toggle("d-none", count <= 0);
+    }
+
+    const activePill = document.getElementById("navbarAlertActivePill");
+    if (activePill) {
+      activePill.textContent = `${count} Active`;
+    }
+
+    const listEl = document.getElementById("navbarAlertDropdownList");
+    if (listEl) {
+      const alertsUrl = listEl.getAttribute("data-alerts-url") || "/security-alerts";
+      listEl.innerHTML = "";
+      if (alerts.length === 0) {
+        const emptyDiv = document.createElement("div");
+        emptyDiv.className = "text-center py-3 text-body-secondary small";
+        const icon = document.createElement("i");
+        icon.className = "fa-solid fa-shield-halved d-block mb-1 text-success";
+        emptyDiv.append(icon, document.createTextNode("No active security incidents"));
+        listEl.appendChild(emptyDiv);
+      } else {
+        alerts.forEach((item) => {
+          const link = document.createElement("a");
+          link.href = alertsUrl;
+          link.className = "dropdown-item rounded-2 py-2 px-2";
+          const head = document.createElement("div");
+          head.className = "d-flex justify-content-between small fw-semibold";
+          const typeSpan = document.createElement("span");
+          typeSpan.className = "text-truncate";
+          typeSpan.textContent = String(item.alert_type || "SECURITY ALERT").replace(/_/g, " ");
+          const timeSpan = document.createElement("span");
+          timeSpan.className = "text-body-secondary";
+          timeSpan.textContent = String(item.time || "");
+          head.append(typeSpan, timeSpan);
+          const msgDiv = document.createElement("div");
+          msgDiv.className = "small text-body-secondary text-truncate";
+          msgDiv.textContent = String(item.message || "");
+          link.append(head, msgDiv);
+          listEl.appendChild(link);
+        });
+      }
+    }
+
+    const recBanner = document.getElementById("recognitionLiveAlertBanner");
+    if (recBanner) {
+      recBanner.classList.toggle("d-none", count <= 0);
+      const titleEl = document.getElementById("recognitionLiveAlertTitle");
+      const msgEl = document.getElementById("recognitionLiveAlertMsg");
+      if (titleEl) titleEl.textContent = `${count} Active Security Alert(s):`;
+      if (msgEl && alerts.length > 0) {
+        msgEl.textContent = String(alerts[0].message || "Unrecognized or flagged activity requires operator review.");
+      }
+    }
+
+    if (alerts.length > 0 && alerts[0].id !== undefined && alerts[0].id !== null) {
+      const topId = Number(alerts[0].id);
+      if (_lastSeenTopAlertId !== null && topId > _lastSeenTopAlertId) {
+        showToast(
+          `Security Alert: ${alerts[0].message || String(alerts[0].alert_type || "").replace(/_/g, " ")}`,
+          "warning"
+        );
+      }
+      _lastSeenTopAlertId = topId;
+    }
+  }
+
   function prependRecognitionLogRow(det) {
     const table = document.getElementById("recognitionLogTable");
     const tbody = table ? table.querySelector("tbody") : null;
@@ -1129,7 +1256,7 @@
     const statusPill = document.getElementById("cameraFeedStatusPill");
     let localStream = null;
     let browserAnalyzeTimer = null;
-    let feedPaused = false;
+    let feedPaused = toggleFeedBtn ? toggleFeedBtn.getAttribute("data-live-paused") === "1" : false;
 
     const stopBrowserAnalyzer = () => {
       if (browserAnalyzeTimer) {
@@ -1142,6 +1269,44 @@
       if (!statusPill) return;
       statusPill.innerHTML = `<span class="status-dot ${online ? "online" : "offline"}"></span><span>${text}</span>`;
     };
+
+    const applyLiveFeedPausedUi = (paused) => {
+      feedPaused = Boolean(paused);
+      if (toggleFeedBtn) {
+        toggleFeedBtn.setAttribute("data-live-paused", feedPaused ? "1" : "0");
+        toggleFeedBtn.className = `btn btn-sm ${feedPaused ? "btn-success" : "btn-outline-danger"}`;
+        toggleFeedBtn.innerHTML = feedPaused
+          ? '<i class="fa-solid fa-play me-1"></i>Start Webcam'
+          : '<i class="fa-solid fa-video-slash me-1"></i>Stop Webcam';
+      }
+      if (!streamImg) return;
+      if (feedPaused) {
+        if (!streamImg.getAttribute("data-paused-src") && streamImg.src) {
+          streamImg.setAttribute("data-paused-src", streamImg.src);
+        }
+        streamImg.src = "";
+        streamImg.classList.add("d-none");
+        if (camPlaceholder && !localStream) camPlaceholder.classList.remove("d-none");
+        if (!localStream) setStatusPill(false, "Webcam Stopped (Freed GPU/CPU)");
+      } else {
+        const base = streamImg.getAttribute("data-paused-src") || streamImg.getAttribute("data-stream-base");
+        if (base && (!streamImg.src || streamImg.classList.contains("d-none"))) {
+          const cleanBase = base.split("?")[0];
+          const camVal = camSelector ? camSelector.value : "";
+          const sep = "?";
+          streamImg.src = camVal
+            ? `${cleanBase}${sep}camera=${encodeURIComponent(camVal)}&t=${Date.now()}`
+            : `${cleanBase}${sep}t=${Date.now()}`;
+        }
+        if (!localStream) {
+          streamImg.classList.remove("d-none");
+          if (camPlaceholder) camPlaceholder.classList.add("d-none");
+          setStatusPill(true, "LIVE AI STREAM");
+        }
+      }
+    };
+    window.__ahrApplyLiveFeedPausedUi = applyLiveFeedPausedUi;
+    if (feedPaused) applyLiveFeedPausedUi(true);
 
     if (streamImg) {
       streamImg.addEventListener("error", () => {
@@ -1171,21 +1336,39 @@
     }
 
     if (toggleFeedBtn && streamImg) {
-      toggleFeedBtn.addEventListener("click", () => {
-        feedPaused = !feedPaused;
-        if (feedPaused) {
-          streamImg.setAttribute("data-paused-src", streamImg.src);
-          streamImg.classList.add("d-none");
-          if (camPlaceholder) camPlaceholder.classList.remove("d-none");
-          toggleFeedBtn.innerHTML = '<i class="fa-solid fa-play me-1"></i>Resume Feed';
-          setStatusPill(false, "Feed Paused");
-        } else {
-          const prev = streamImg.getAttribute("data-paused-src") || streamImg.getAttribute("data-stream-base");
-          if (prev) streamImg.src = prev;
-          streamImg.classList.remove("d-none");
-          if (camPlaceholder) camPlaceholder.classList.add("d-none");
-          toggleFeedBtn.innerHTML = '<i class="fa-solid fa-pause me-1"></i>Pause Feed';
-          setStatusPill(true, "LIVE AI STREAM");
+      toggleFeedBtn.addEventListener("click", async () => {
+        const targetPaused = !feedPaused;
+        const canControl = toggleFeedBtn.getAttribute("data-can-control") === "1";
+        if (!canControl) {
+          applyLiveFeedPausedUi(targetPaused);
+          return;
+        }
+        toggleFeedBtn.disabled = true;
+        try {
+          const endpoint = targetPaused ? "/api/cameras/stop-live" : "/api/cameras/start-live";
+          const resp = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-CSRFToken": getCsrfToken(),
+            },
+            body: JSON.stringify({}),
+          });
+          const data = await resp.json();
+          if (!resp.ok || !data.ok) {
+            throw new Error(data.error || "Unable to update webcam pipeline state.");
+          }
+          applyLiveFeedPausedUi(Boolean(data.live_feeds_paused));
+          showToast(
+            data.live_feeds_paused
+              ? "Live webcam stopped — GPU/CPU freed for faster video processing."
+              : "Live webcam feed resumed.",
+            data.live_feeds_paused ? "info" : "success"
+          );
+        } catch (err) {
+          showToast(err.message || "Failed toggling live webcam feed.", "danger");
+        } finally {
+          toggleFeedBtn.disabled = false;
         }
       });
     }
@@ -1193,6 +1376,7 @@
     if (browserCamBtn && webcamVideo) {
       browserCamBtn.addEventListener("click", async () => {
         if (localStream) {
+          window.__ahrBrowserCamActive = false;
           stopBrowserAnalyzer();
           localStream.getTracks().forEach((t) => t.stop());
           localStream = null;
@@ -1208,6 +1392,7 @@
         }
         try {
           localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+          window.__ahrBrowserCamActive = true;
           webcamVideo.srcObject = localStream;
           webcamVideo.classList.remove("d-none");
           if (streamImg) streamImg.classList.add("d-none");
@@ -1220,30 +1405,45 @@
             setStatusPill(true, "Browser Cam + AI Analysis");
             showToast("Local browser camera connected with live AI frame analysis.", "success");
             const sendCanvas = document.createElement("canvas");
+            let analyzeInFlight = false;
             browserAnalyzeTimer = pollWithBackoff(
               async () => {
-                if (!localStream || webcamVideo.readyState < 2) return;
-                sendCanvas.width = webcamVideo.videoWidth || 640;
-                sendCanvas.height = webcamVideo.videoHeight || 480;
-                sendCanvas.getContext("2d").drawImage(webcamVideo, 0, 0, sendCanvas.width, sendCanvas.height);
-                const blob = await new Promise((res) => sendCanvas.toBlob(res, "image/jpeg", 0.8));
-                if (!blob) return;
-                const fd = new FormData();
-                fd.append("frame", blob, "browser_frame.jpg");
-                const resp = await fetch("/api/recognition/analyze-frame", {
-                  method: "POST",
-                  headers: { "X-CSRFToken": getCsrfToken() },
-                  body: fd,
-                });
-                if (!resp.ok) {
-                  throw new Error(`Analyze frame failed (${resp.status})`);
-                }
-                const data = await resp.json();
-                if (data.latest_detection) {
-                  updateDetectedPersonPanel(data.latest_detection);
+                if (!localStream || webcamVideo.readyState < 2 || analyzeInFlight) return;
+                analyzeInFlight = true;
+                try {
+                  sendCanvas.width = webcamVideo.videoWidth || 640;
+                  sendCanvas.height = webcamVideo.videoHeight || 480;
+                  sendCanvas.getContext("2d").drawImage(webcamVideo, 0, 0, sendCanvas.width, sendCanvas.height);
+                  const blob = await new Promise((res) => sendCanvas.toBlob(res, "image/jpeg", 0.8));
+                  if (!blob) return;
+                  const fd = new FormData();
+                  fd.append("frame", blob, "browser_frame.jpg");
+                  const resp = await fetch("/api/recognition/analyze-frame", {
+                    method: "POST",
+                    headers: { "X-CSRFToken": getCsrfToken() },
+                    body: fd,
+                  });
+                  if (!resp.ok) {
+                    throw new Error(`Analyze frame failed (${resp.status})`);
+                  }
+                  const data = await resp.json();
+                  if (data.active_alert_count !== undefined) {
+                    updateLiveSecurityAlertUI(data.active_alert_count, data.recent_alerts);
+                  }
+                  if (data.latest_detection) {
+                    window.__ahrPanelPinnedFromLog = false;
+                    updateDetectedPersonPanel(data.latest_detection);
+                    const sig = buildDetectionSignature(data.latest_detection);
+                    if (sig && sig !== window.__ahrLastDetectionSig) {
+                      prependRecognitionLogRow(data.latest_detection);
+                      window.__ahrLastDetectionSig = sig;
+                    }
+                  }
+                } finally {
+                  analyzeInFlight = false;
                 }
               },
-              550,
+              600,
               {
                 immediate: false,
                 pauseWhenHidden: true,
@@ -1288,6 +1488,7 @@
     const recTbody = recTable ? recTable.querySelector("tbody") : null;
     const selectRecognitionRow = (row) => {
       if (!row || !recTbody) return;
+      window.__ahrPanelPinnedFromLog = true;
       recTbody.querySelectorAll("tr[data-recognition-row]").forEach((r) => r.classList.remove("table-active"));
       row.classList.add("table-active");
       updateDetectedPersonPanel({
@@ -1467,7 +1668,8 @@
         if (ackOnlyBtn) {
           ackOnlyBtn.classList.toggle("d-none", !ackUrl || ackUrl === "#");
         }
-        if (existingSel) existingSel.value = "";
+        const suggestedEmpId = trigger.getAttribute("data-suggested-emp-id") || "";
+        if (existingSel) existingSel.value = suggestedEmpId;
         if (snapNameInput) snapNameInput.value = "";
 
         const defaultMode = modeExisting && !modeExisting.disabled ? "existing" : "new";
@@ -2441,7 +2643,10 @@
     const hasRec = Boolean(
       document.getElementById("recognitionLogTable") || document.getElementById("detectedPersonName")
     );
-    if (!hasDash && !hasOcc && !hasGrid && !hasRec) return;
+    const hasAlertsUi = Boolean(
+      document.getElementById("navbarAlertBadge") || document.getElementById("sidebarAlertBadge")
+    );
+    if (!hasDash && !hasOcc && !hasGrid && !hasRec && !hasAlertsUi) return;
 
     const setText = (id, val) => {
       const el = document.getElementById(id);
@@ -2510,18 +2715,21 @@
     });
 
     // Seed initial detection signature from top server-rendered row to avoid duplicate prepend on first poll
-    let lastDetectionSig = null;
-    const firstExistingRow = document.querySelector("#recognitionLogTable tbody tr[data-recognition-row]");
-    if (firstExistingRow) {
-      lastDetectionSig = [
-        firstExistingRow.getAttribute("data-person-id") || "",
-        firstExistingRow.getAttribute("data-person-name") || "",
-        firstExistingRow.getAttribute("data-person-type") || "",
-        firstExistingRow.getAttribute("data-track-id") || "",
-        firstExistingRow.getAttribute("data-confidence") || "",
-        firstExistingRow.getAttribute("data-camera-name") || "",
-      ].join("|");
+    if (!window.__ahrLastDetectionSig) {
+      window.__ahrLastDetectionSig = null;
+      const firstExistingRow = document.querySelector("#recognitionLogTable tbody tr[data-recognition-row]");
+      if (firstExistingRow) {
+        window.__ahrLastDetectionSig = [
+          firstExistingRow.getAttribute("data-person-id") || "",
+          firstExistingRow.getAttribute("data-person-name") || "",
+          firstExistingRow.getAttribute("data-person-type") || "",
+          firstExistingRow.getAttribute("data-track-id") || "",
+          firstExistingRow.getAttribute("data-confidence") || "",
+          firstExistingRow.getAttribute("data-camera-name") || "",
+        ].join("|");
+      }
     }
+    let emptyDetectionPolls = 0;
 
     const pollLiveStatus = async () => {
       const resp = await fetch("/api/live-status", { cache: "no-store" });
@@ -2531,6 +2739,18 @@
       const data = await resp.json();
       if (!data || !data.ok || !data.kpis) {
         throw new Error("Invalid live status payload");
+      }
+
+      updateLiveSecurityAlertUI(
+        data.active_alert_count !== undefined ? data.active_alert_count : data.kpis.active_alerts,
+        data.recent_alerts
+      );
+      if (
+        typeof window.__ahrApplyLiveFeedPausedUi === "function" &&
+        typeof data.live_feeds_paused === "boolean" &&
+        !(data.cameras || []).some((c) => (c.id || c.index) === "cam_video")
+      ) {
+        window.__ahrApplyLiveFeedPausedUi(data.live_feeds_paused);
       }
 
       const k = data.kpis;
@@ -2617,22 +2837,20 @@
       }
 
       if (hasRec && data.latest_detection) {
+        emptyDetectionPolls = 0;
+        window.__ahrPanelPinnedFromLog = false;
         const det = data.latest_detection;
-        const pId = det.person_id || det.employee_id || "UNKNOWN";
-        const pName = det.person_name || det.name || (pId !== "UNKNOWN" ? pId : "Unknown Person");
-        const pType = String(det.person_type || (pId !== "UNKNOWN" ? "KNOWN" : "UNKNOWN")).toUpperCase();
-        const track = det.track_id !== undefined && det.track_id !== null ? String(det.track_id) : "-";
-        const conf = String(Math.max(0, Math.min(100, Math.round(Number(det.confidence || 0)))));
-        const camLabel = det.camera_name || det.camera_id || "Main Camera";
-        const sigParts = [pId, pName, pType, track, conf, camLabel];
-        if (det.event_id !== undefined && det.event_id !== null) sigParts.push(String(det.event_id));
-        if (det.detected_at) sigParts.push(String(det.detected_at));
-        const sig = sigParts.join("|");
+        const sig = buildDetectionSignature(det);
 
         updateDetectedPersonPanel(det);
-        if (sig !== lastDetectionSig) {
+        if (sig && sig !== window.__ahrLastDetectionSig) {
           prependRecognitionLogRow(det);
-          lastDetectionSig = sig;
+          window.__ahrLastDetectionSig = sig;
+        }
+      } else if (hasRec && !data.latest_detection && !window.__ahrBrowserCamActive && !window.__ahrPanelPinnedFromLog) {
+        emptyDetectionPolls += 1;
+        if (emptyDetectionPolls >= 2) {
+          clearDetectedPersonPanel();
         }
       }
     };
@@ -2944,6 +3162,180 @@
     });
   }
 
+  function initDataCleanseModal() {
+    const form = document.getElementById("fullDataCleanseForm");
+    if (!form) return;
+    const phraseInput = document.getElementById("cleanseConfirmPhrase");
+    const submitBtn = document.getElementById("cleanseSubmitBtn");
+    const backupCheck = document.getElementById("cleanseSafetyBackupCheck");
+    const clearBackupsCheck = document.getElementById("cleanseClearBackupsCheck");
+    const modalEl = document.getElementById("fullDataCleanseModal");
+
+    const syncState = () => {
+      if (backupCheck && clearBackupsCheck) {
+        const wipeBackups = Boolean(clearBackupsCheck.checked);
+        backupCheck.disabled = wipeBackups;
+        if (wipeBackups) backupCheck.checked = false;
+      }
+      if (phraseInput && submitBtn) {
+        const match = phraseInput.value.trim().toUpperCase() === "DELETE ALL DATA";
+        submitBtn.disabled = !match;
+      }
+    };
+
+    if (phraseInput) phraseInput.addEventListener("input", syncState);
+    if (clearBackupsCheck) clearBackupsCheck.addEventListener("change", syncState);
+    if (modalEl) {
+      modalEl.addEventListener("show.bs.modal", () => {
+        if (phraseInput) phraseInput.value = "";
+        syncState();
+      });
+    }
+    syncState();
+  }
+
+  function initAlertsViewSwitcher() {
+    const bulkBtn = document.getElementById("alertsBulkViewBtn");
+    const listBtn = document.getElementById("alertsListViewBtn");
+    const splitBtn = document.getElementById("alertsSplitViewBtn");
+    const bulkSec = document.getElementById("alertsBulkViewSection");
+    const listSec = document.getElementById("alertsListViewSection");
+    if (!bulkSec || !listSec || (!bulkBtn && !listBtn)) return;
+
+    const applyView = (mode) => {
+      const m = mode === "bulk" || mode === "list" ? mode : "split";
+      try {
+        localStorage.setItem("ahr_alerts_view_mode", m);
+      } catch (_) {}
+
+      if (m === "bulk") {
+        bulkSec.className = "col-12";
+        listSec.className = "col-12 d-none";
+      } else if (m === "list") {
+        bulkSec.className = "col-12 d-none";
+        listSec.className = "col-12";
+      } else {
+        bulkSec.className = "col-12 col-xxl-5";
+        listSec.className = "col-12 col-xxl-7";
+      }
+
+      [
+        [bulkBtn, m === "bulk"],
+        [listBtn, m === "list"],
+        [splitBtn, m === "split"],
+      ].forEach(([btn, active]) => {
+        if (!btn) return;
+        btn.classList.toggle("btn-primary", active);
+        btn.classList.toggle("btn-outline-primary", !active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+    };
+
+    [bulkBtn, listBtn, splitBtn].forEach((btn) => {
+      if (!btn) return;
+      btn.addEventListener("click", () => {
+        applyView(btn.getAttribute("data-alerts-view") || "split");
+      });
+    });
+
+    let saved = "split";
+    try {
+      const stored = localStorage.getItem("ahr_alerts_view_mode");
+      if (stored === "bulk" || stored === "list" || stored === "split") {
+        saved = stored;
+      }
+    } catch (_) {}
+    applyView(saved);
+  }
+
+  function initDetectionTargetingControls() {
+    const form = document.getElementById("detectionTargetingForm");
+    const quickMode = document.querySelector("[data-quick-target-mode]");
+    const quickConf = document.querySelector("[data-quick-yolo-conf]");
+    const modeBadge = document.getElementById("sysTargetModeBadge");
+
+    const formatModeLabel = (mode) => {
+      if (mode === "face_focused") return "Face-Focused (Name)";
+      if (mode === "body_only") return "Body-Only (Counting)";
+      return "Face + Body (Balanced)";
+    };
+
+    const pushUpdate = async (payload) => {
+      const resp = await fetch("/api/settings/detection-targeting", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRFToken": getCsrfToken(),
+          "X-Requested-With": "XMLHttpRequest",
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || "Failed updating detection targeting settings.");
+      }
+      if (modeBadge) modeBadge.textContent = `Mode: ${formatModeLabel(data.target_mode)}`;
+      const simLabel = document.getElementById("recSimThreshValue");
+      if (simLabel && data.similarity_threshold !== undefined) {
+        simLabel.textContent = Number(data.similarity_threshold).toFixed(2);
+      }
+      if (quickMode) quickMode.value = data.target_mode;
+      if (quickConf) quickConf.value = Number(data.yolo_conf).toFixed(2);
+      showToast(
+        `AI Target updated: ${formatModeLabel(data.target_mode)} · Conf >= ${Number(data.yolo_conf).toFixed(2)}`,
+        "success"
+      );
+      return data;
+    };
+
+    if (form) {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const fd = new FormData(form);
+        const btn = form.querySelector('button[type="submit"]');
+        if (btn) btn.disabled = true;
+        try {
+          await pushUpdate({
+            target_mode: fd.get("target_mode"),
+            yolo_conf: parseFloat(fd.get("yolo_conf")),
+            min_box_area_pct: parseFloat(fd.get("min_box_area_pct")),
+            similarity_threshold: parseFloat(fd.get("similarity_threshold")),
+          });
+        } catch (err) {
+          showToast(err.message || "Unable to save detection settings.", "danger");
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
+    }
+
+    if (quickMode) {
+      quickMode.addEventListener("change", async () => {
+        quickMode.disabled = true;
+        try {
+          await pushUpdate({ target_mode: quickMode.value });
+        } catch (err) {
+          showToast(err.message || "Unable to change target mode.", "danger");
+        } finally {
+          quickMode.disabled = false;
+        }
+      });
+    }
+
+    if (quickConf) {
+      quickConf.addEventListener("change", async () => {
+        quickConf.disabled = true;
+        try {
+          await pushUpdate({ yolo_conf: parseFloat(quickConf.value) });
+        } catch (err) {
+          showToast(err.message || "Unable to change minimum confidence.", "danger");
+        } finally {
+          quickConf.disabled = false;
+        }
+      });
+    }
+  }
+
   /* ------------------------------------------------------------------------
      Bootstrap Initialization
      ------------------------------------------------------------------------ */
@@ -2961,6 +3353,9 @@
     initMultiCameraGrid();
     initVideoImport();
     initFlowCountingToggles();
+    initAlertsViewSwitcher();
+    initDetectionTargetingControls();
+    initDataCleanseModal();
     initLiveTelemetryPolling();
     renderOccupancyChart();
 

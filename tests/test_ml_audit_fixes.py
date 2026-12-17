@@ -149,10 +149,10 @@ def test_vectorized_match_and_detailed_backend_attribution(tmp_path):
     db.upsert_employee("Emp001", "Alice")
     db.upsert_employee("Emp100", "Bob")
 
-    img_alice = cv2.imread(os.path.join(PROJECT_ROOT, "face_database", "Emp001", "face1.jpg"))
-    img_alice_q = cv2.imread(os.path.join(PROJECT_ROOT, "face_database", "Emp001", "face2.jpg"))
+    img_alice = cv2.imread(os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp001", "face1.jpg"))
+    img_alice_q = cv2.imread(os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp001", "face2.jpg"))
     img_bob = cv2.imread(
-        os.path.join(PROJECT_ROOT, "face_database", "Emp100", "alert_197_20261210_190458_717.jpg")
+        os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp100", "alert_197_20261210_190458_717.jpg")
     )
     assert img_alice is not None and img_alice_q is not None and img_bob is not None
 
@@ -187,9 +187,9 @@ def test_multiface_frame_selects_largest_face(tmp_path):
     db.upsert_employee("Emp001", "Alice")
     db.upsert_employee("Emp100", "Bob")
 
-    img_alice = cv2.imread(os.path.join(PROJECT_ROOT, "face_database", "Emp001", "face1.jpg"))
+    img_alice = cv2.imread(os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp001", "face1.jpg"))
     img_bob = cv2.imread(
-        os.path.join(PROJECT_ROOT, "face_database", "Emp100", "alert_197_20261210_190458_717.jpg")
+        os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp100", "alert_197_20261210_190458_717.jpg")
     )
     assert img_alice is not None and img_bob is not None
     assert rec.add_gallery_embedding("Emp001", img_alice, source_file="a.jpg") is True
@@ -211,11 +211,32 @@ def test_multiface_frame_selects_largest_face(tmp_path):
     assert p_id == "Emp001"
 
 
-def test_stale_label_map_warning_on_lbph_init(tmp_path, caplog):
+def test_stale_label_map_warning_on_lbph_init(tmp_path, caplog, monkeypatch):
     """D8: LBPH init logs a warning listing orphaned labels missing from DB."""
+    import json
+
+    from models.recognition.train_model import train_face_model
+
     db = DatabaseManager(db_path=str(tmp_path / "lbph_stale.db"))
-    # Only Emp001 exists; default models/label_map.json has additional IDs like 23982/Emp003/...
     db.upsert_employee("Emp001", "Alice")
+
+    face_dir = tmp_path / "face_db" / "Emp001"
+    face_dir.mkdir(parents=True)
+    shutil.copy2(
+        os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp001", "face1.jpg"),
+        face_dir / "face1.jpg",
+    )
+    trainer_path = str(tmp_path / "face_trainer.yml")
+    label_map_path = str(tmp_path / "label_map.json")
+    ok, _ = train_face_model(dataset_path=str(tmp_path / "face_db"), trainer_path=trainer_path, label_map_path=label_map_path)
+    assert ok is True
+    with open(label_map_path, "w", encoding="utf-8") as f:
+        json.dump({"0": "Emp001", "1": "GhostStale"}, f)
+
+    import inference.face_recognizer as fr_mod
+    monkeypatch.setattr(fr_mod, "get_face_trainer_path", lambda: trainer_path)
+    monkeypatch.setattr(fr_mod, "get_label_map_path", lambda: label_map_path)
+
     settings = load_settings()
     settings["recognition"]["backend"] = "lbph"
 
@@ -227,7 +248,7 @@ def test_stale_label_map_warning_on_lbph_init(tmp_path, caplog):
 
 def test_face_quality_yunet_multiface_and_haar_fallback(monkeypatch):
     """ML-8: face_quality prefers YuNet (catching multi-face images) and falls back cleanly to Haar."""
-    sample_path = os.path.join(PROJECT_ROOT, "face_database", "Emp001", "face1.jpg")
+    sample_path = os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp001", "face1.jpg")
     with open(sample_path, "rb") as f:
         sample_bytes = f.read()
 
@@ -275,19 +296,19 @@ def test_eval_recognition_threshold_sweep_and_subgroups(tmp_path):
     (gallery_dir / "Emp001").mkdir(parents=True)
     (gallery_dir / "Emp100").mkdir(parents=True)
 
-    shutil.copy2(os.path.join(PROJECT_ROOT, "face_database", "Emp001", "face1.jpg"), gallery_dir / "Emp001" / "face1.jpg")
-    shutil.copy2(os.path.join(PROJECT_ROOT, "face_database", "Emp001", "face2.jpg"), eval_dir / "Emp001" / "face2.jpg")
+    shutil.copy2(os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp001", "face1.jpg"), gallery_dir / "Emp001" / "face1.jpg")
+    shutil.copy2(os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp001", "face2.jpg"), eval_dir / "Emp001" / "face2.jpg")
     shutil.copy2(
-        os.path.join(PROJECT_ROOT, "face_database", "Emp100", "alert_197_20261210_190458_717.jpg"),
+        os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp100", "alert_197_20261210_190458_717.jpg"),
         gallery_dir / "Emp100" / "bob1.jpg",
     )
     shutil.copy2(
-        os.path.join(PROJECT_ROOT, "face_database", "Emp100", "bulk_108_20261210_212247_477.jpg"),
+        os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp100", "bulk_108_20261210_212247_477.jpg"),
         eval_dir / "Emp100" / "bob2.jpg",
     )
     # Distinct unknown subject image (Emp1011) placed under _unknown/
     shutil.copy2(
-        os.path.join(PROJECT_ROOT, "face_database", "Emp1011", "bulk_100_20261210_212116_516.jpg"),
+        os.path.join(PROJECT_ROOT, "tests", "fixtures", "face_samples", "Emp1011", "bulk_100_20261210_212116_516.jpg"),
         eval_dir / "_unknown" / "impostor.jpg",
     )
 
