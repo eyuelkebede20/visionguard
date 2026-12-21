@@ -111,6 +111,16 @@ Copy the appropriate template to `.env` before running (never commit `.env`):
 
 ## How to Start the Application
 
+### 0. One-Click Windows Setup & Launcher (`.bat`)
+
+Double-click **`start_visionguard.bat`** (or run `start_visionguard.bat` from Command Prompt / PowerShell) on any Windows 10/11 PC:
+
+```bat
+start_visionguard.bat
+```
+
+On first run, it automatically provisions Python 3.12 (via `uv` / `winget` if needed) and `.venv`, detects an NVIDIA GPU via `nvidia-smi` to install CUDA PyTorch + `onnxruntime-gpu` (or falls back cleanly to CPU), installs `opencv-contrib-python`, downloads the YuNet/SFace ONNX models and `yolov8n.pt`, generates `.env` with a unique `FLASK_SECRET_KEY`, starts the server, and opens `http://127.0.0.1:5000` once `/health` is ready. Optional flags: `--setup` (rebuild `.venv`), `--cuda`, `--cpu`, `--port <N>`, `--no-browser`.
+
 ### 1. Unified Local Server (Recommended — Web Console + Multi-Camera + GPU/CPU AI)
 
 ```powershell

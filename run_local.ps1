@@ -50,9 +50,22 @@ foreach ($dir in @(
 
 $EnvFile = Join-Path $ProjectRoot ".env"
 $LocalExample = Join-Path $ProjectRoot ".env.local.example"
+$PlaceholderSecret = "replace-with-64-hex-characters-generated-via-python-secrets"
 if (-not (Test-Path $EnvFile) -and (Test-Path $LocalExample)) {
     Copy-Item $LocalExample $EnvFile
     Write-Host "[ENV] Created .env from .env.local.example for local HTTP mode."
+}
+if (Test-Path $EnvFile) {
+    $envContent = Get-Content $EnvFile -Raw
+    if ($envContent -and $envContent.Contains($PlaceholderSecret)) {
+        $bytes = New-Object byte[] 32
+        [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+        $secretHex = ($bytes | ForEach-Object { $_.ToString("x2") }) -join ""
+        $envContent = $envContent.Replace($PlaceholderSecret, $secretHex)
+        $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+        [System.IO.File]::WriteAllText($EnvFile, $envContent, $utf8NoBom)
+        Write-Host "[ENV] Generated unique FLASK_SECRET_KEY in .env."
+    }
 }
 
 $env:TEMP = "$ProjectRoot\config\temp"
@@ -70,21 +83,42 @@ $env:WAITRESS_THREADS = "$Threads"
 $VenvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
 $PythonExe = if (Test-Path $VenvPython) { $VenvPython } else { "python" }
 
+$PrimaryIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    Where-Object {
+        $_.IPAddress -ne "127.0.0.1" -and
+        $_.IPAddress -notlike "169.254.*" -and
+        $_.AddressState -eq "Preferred"
+    } |
+    Sort-Object InterfaceMetric |
+    Select-Object -First 1).IPAddress
+
 Write-Host "======================================================================"
 Write-Host "VISIONGUARD AI - UNIFIED LOCAL GPU / MULTI-CAMERA SERVER"
 Write-Host "======================================================================"
 Write-Host "Python      : $PythonExe"
 Write-Host "Local URL   : http://127.0.0.1:$Port"
+if ($PrimaryIp) {
+    Write-Host "LAN URL     : http://${PrimaryIp}:$Port"
+}
 Write-Host "Threads     : $Threads (Waitress WSGI)"
 Write-Host "Cameras     : Managed automatically at boot from config/settings.yaml"
 Write-Host "======================================================================"
 
 if ($OpenBrowser) {
     Start-Job -ScriptBlock {
-        param($u)
-        Start-Sleep -Seconds 3
+        param($u, $healthUrl)
+        for ($i = 0; $i -lt 60; $i++) {
+            try {
+                $resp = Invoke-WebRequest -UseBasicParsing -Uri $healthUrl -TimeoutSec 2
+                if ($resp.StatusCode -eq 200) {
+                    Start-Process $u
+                    return
+                }
+            } catch { }
+            Start-Sleep -Seconds 1
+        }
         Start-Process $u
-    } -ArgumentList "http://127.0.0.1:$Port" | Out-Null
+    } -ArgumentList "http://127.0.0.1:$Port", "http://127.0.0.1:$Port/health" | Out-Null
 }
 
 & $PythonExe .\wsgi.py

@@ -37,58 +37,130 @@ Write-Log "=====================================================================
 Write-Log "VISIONGUARD AI - LOCAL GPU / CUDA & PRODUCTION INSTALLER"
 Write-Log "======================================================================"
 
-# 1. Locate standalone Python 3.11/3.12 (avoid Windows Store AppExecutionAlias when possible)
-function Resolve-BasePython {
-    $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
-    $candidates = @()
+# 1. Locate standalone Python 3.11/3.12 (avoid Windows Store AppExecutionAlias and unsupported versions)
+function Refresh-ProcessPath {
+    $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+    $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+    $combined = @($machinePath, $userPath) | Where-Object { $_ }
+    if ($combined.Count -gt 0) {
+        $env:PATH = ($combined -join ";")
+    }
+}
 
+function Resolve-UvExe {
+    $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
+    if ($uvCmd) { return $uvCmd.Source }
+    foreach ($p in @(
+        "$env:LOCALAPPDATA\Microsoft\WinGet\Links\uv.exe",
+        "$env:USERPROFILE\.local\bin\uv.exe",
+        "$env:LOCALAPPDATA\Programs\uv\uv.exe",
+        "$env:CARGO_HOME\bin\uv.exe"
+    )) {
+        if ($p -and (Test-Path $p)) { return $p }
+    }
+    return $null
+}
+
+function Test-CompatiblePython {
+    param([string]$ExePath)
+    if (-not $ExePath -or -not (Test-Path $ExePath)) { return $false }
+    try {
+        $ver = (& $ExePath -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null).Trim()
+        return ($ver -eq "3.11" -or $ver -eq "3.12")
+    } catch {
+        return $false
+    }
+}
+
+function Ensure-VcRedist {
+    $sys32 = Join-Path $env:SystemRoot "System32"
+    $hasVcRuntime = (Test-Path (Join-Path $sys32 "vcruntime140_1.dll")) -and (Test-Path (Join-Path $sys32 "msvcp140.dll"))
+    if ($hasVcRuntime) { return }
+
+    Write-Log "[SETUP] Microsoft Visual C++ 2015-2022 Redistributable (x64) appears missing." "WARN"
+    $wingetCmd = Get-Command winget -ErrorAction SilentlyContinue
+    if ($wingetCmd) {
+        Write-Log "[SETUP] Attempting to install Microsoft.VCRedist.2015+.x64 via winget..."
+        & $wingetCmd.Source install --id Microsoft.VCRedist.2015+.x64 -e --silent --accept-source-agreements --accept-package-agreements
+        if ($LASTEXITCODE -eq 0) {
+            Write-Log "[OK] Visual C++ Redistributable installed."
+            return
+        }
+    }
+    Write-Log "[WARN] If PyTorch/OpenCV DLL loading fails, install Visual C++ Redistributable x64 (https://aka.ms/vs/17/release/vc_redist.x64.exe)." "WARN"
+}
+
+function Find-PythonCandidates {
+    $list = @()
     if ($env:APPDATA) {
         $uvPyDir = Join-Path $env:APPDATA "uv\python"
         if (Test-Path $uvPyDir) {
             $uvExes = Get-ChildItem -Path $uvPyDir -Filter "python.exe" -Recurse -ErrorAction SilentlyContinue |
                 Where-Object { $_.FullName -match "cpython-3\.1[12]" } |
                 Sort-Object FullName -Descending
-            foreach ($exe in $uvExes) { $candidates += $exe.FullName }
+            foreach ($exe in $uvExes) { $list += $exe.FullName }
         }
     }
     foreach ($p in @(
         "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe",
         "$env:LOCALAPPDATA\Programs\Python\Python311\python.exe",
         "C:\Python312\python.exe",
-        "C:\Program Files\Python312\python.exe"
+        "C:\Python311\python.exe",
+        "C:\Program Files\Python312\python.exe",
+        "C:\Program Files\Python311\python.exe"
     )) {
-        if ($p -and (Test-Path $p)) { $candidates += $p }
+        if ($p -and (Test-Path $p)) { $list += $p }
     }
     $pyOnPath = Get-Command python -ErrorAction SilentlyContinue
-    if ($pyOnPath -and $pyOnPath.Source -notlike "*\WindowsApps\*") {
-        $candidates += $pyOnPath.Source
+    if ($pyOnPath -and $pyOnPath.Source -notlike "*\WindowsApps\*" -and (Test-CompatiblePython $pyOnPath.Source)) {
+        $list += $pyOnPath.Source
+    }
+    return $list
+}
+
+function Resolve-BasePython {
+    $uvExe = Resolve-UvExe
+    $candidates = @(Find-PythonCandidates)
+
+    if ($candidates.Count -eq 0 -and -not $uvExe) {
+        $wingetCmd = Get-Command winget -ErrorAction SilentlyContinue
+        if ($wingetCmd) {
+            Write-Log "[SETUP] Python 3.11/3.12 not found; attempting to install uv via winget..." "WARN"
+            & $wingetCmd.Source install --id astral-sh.uv -e --silent --accept-source-agreements --accept-package-agreements
+            Refresh-ProcessPath
+            $uvExe = Resolve-UvExe
+            if (-not $uvExe) {
+                Write-Log "[SETUP] Trying Python 3.12 installation via winget..." "WARN"
+                & $wingetCmd.Source install --id Python.Python.3.12 -e --silent --accept-source-agreements --accept-package-agreements
+                Refresh-ProcessPath
+                $candidates = @(Find-PythonCandidates)
+            }
+        }
     }
 
-    if ($candidates.Count -eq 0 -and $uvCmd) {
-        Write-Log "[SETUP] No standalone Python 3.11/3.12 found; installing standalone Python 3.12 via uv..." "WARN"
-        & uv python install 3.12
-        if ($LASTEXITCODE -eq 0 -and $env:APPDATA) {
-            $uvPyDir = Join-Path $env:APPDATA "uv\python"
-            $uvExes = Get-ChildItem -Path $uvPyDir -Filter "python.exe" -Recurse -ErrorAction SilentlyContinue |
-                Where-Object { $_.FullName -match "cpython-3\.12" } |
-                Sort-Object FullName -Descending
-            foreach ($exe in $uvExes) { $candidates += $exe.FullName }
+    if ($candidates.Count -eq 0 -and $uvExe) {
+        Write-Log "[SETUP] Installing standalone Python 3.12 via uv..." "WARN"
+        & $uvExe python install 3.12
+        if ($LASTEXITCODE -eq 0) {
+            $candidates = @(Find-PythonCandidates)
         }
     }
 
     if ($candidates.Count -gt 0) {
         return $candidates[0]
     }
-    if ($pyOnPath) {
-        Write-Log "[WARN] Using Windows Store Python alias ($($pyOnPath.Source)). Standalone Python 3.12 is strongly recommended for services." "WARN"
+    $pyOnPath = Get-Command python -ErrorAction SilentlyContinue
+    if ($pyOnPath -and $pyOnPath.Source -notlike "*\WindowsApps\*") {
+        Write-Log "[WARN] Falling back to PATH Python ($($pyOnPath.Source)); Python 3.12 is strongly recommended." "WARN"
         return $pyOnPath.Source
     }
     return $null
 }
 
+Ensure-VcRedist
 $BasePython = Resolve-BasePython
 if (-not $BasePython) {
-    Write-Log "Python 3.11/3.12 is required and was not found." "ERROR"
+    Write-Log "Python 3.11/3.12 is required and could not be auto-installed. Install Python 3.12 (64-bit) from python.org or 'winget install astral-sh.uv' and re-run." "ERROR"
     exit 1
 }
 Write-Log "[OK] Base Python: $BasePython"
@@ -133,9 +205,9 @@ if ($UseVenv) {
     }
     if (-not (Test-Path $VenvDir)) {
         Write-Log "[SETUP] Creating virtual environment at $VenvDir using $BasePython..."
-        $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
-        if ($uvCmd) {
-            & uv venv --seed --link-mode=copy --python $BasePython $VenvDir
+        $uvExe = Resolve-UvExe
+        if ($uvExe) {
+            & $uvExe venv --seed --link-mode=copy --python $BasePython $VenvDir
         } else {
             & $BasePython -m venv $VenvDir
         }
@@ -237,6 +309,17 @@ if (-not $SkipPipInstall) {
             Write-Log "[SETUP] Installing optional GPU telemetry packages from requirements-gpu.txt..."
             & $PythonExe -m pip install -r $GpuReq
         }
+        $OnnxGpuReq = Join-Path $ProjectRoot "requirements-onnx-gpu.txt"
+        if (Test-Path $OnnxGpuReq) {
+            Write-Log "[SETUP] Installing ONNX Runtime GPU from requirements-onnx-gpu.txt..."
+            $prevErrPref = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            & $PythonExe -m pip install -r $OnnxGpuReq
+            if ($LASTEXITCODE -ne 0) {
+                Write-Log "[WARN] onnxruntime-gpu install failed; Stage B will use OpenCV CPU SFace." "WARN"
+            }
+            $ErrorActionPreference = $prevErrPref
+        }
     }
 
     # Deduplicate OpenCV safely (wheels share cv2/ directory)
@@ -246,7 +329,7 @@ if (-not $SkipPipInstall) {
     & $PythonExe -m pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python 2>$null | Out-Null
     $ErrorActionPreference = $prevErrPref
     & $PythonExe -m pip install --force-reinstall --no-deps "opencv-contrib-python>=4.10.0"
-    & $PythonExe -c "import cv2; assert hasattr(cv2, 'face'), 'cv2.face missing after OpenCV reinstall'"
+    & $PythonExe -c "import cv2; assert hasattr(cv2, 'face'), 'cv2.face missing after OpenCV reinstall'; assert hasattr(cv2, 'FaceDetectorYN'), 'FaceDetectorYN missing'; assert hasattr(cv2, 'FaceRecognizerSF'), 'FaceRecognizerSF missing'"
     if ($LASTEXITCODE -ne 0) {
         Write-Log "OpenCV contrib verification failed." "ERROR"
         exit 1
@@ -256,6 +339,22 @@ if (-not $SkipPipInstall) {
     $LockOut = Join-Path $ProjectRoot "requirements-gpu.lock"
     & $PythonExe -m pip freeze | Set-Content -Path $LockOut -Encoding UTF8
     Write-Log "[OK] Dependencies installed and locked to requirements-gpu.lock."
+}
+
+# 5b. Download Stage B YuNet + SFace ONNX models if missing
+$YunetPath = Join-Path $ProjectRoot "models\onnx\face_detection_yunet_2023mar.onnx"
+$SfacePath = Join-Path $ProjectRoot "models\onnx\face_recognition_sface_2021dec.onnx"
+if (-not (Test-Path $YunetPath) -or -not (Test-Path $SfacePath)) {
+    Write-Log "[MODELS] Downloading YuNet + SFace ONNX face models (tools/download_face_models.py)..."
+    $prevErrPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $PythonExe (Join-Path $ProjectRoot "tools\download_face_models.py")
+    if ($LASTEXITCODE -ne 0) {
+        Write-Log "[WARN] Could not download ONNX face models; Stage A LBPH fallback remains available." "WARN"
+    }
+    $ErrorActionPreference = $prevErrPref
+} else {
+    Write-Log "[OK] YuNet + SFace ONNX face models present."
 }
 
 # 6. Optional Non-Interactive Admin Bootstrap
