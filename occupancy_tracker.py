@@ -25,6 +25,7 @@ os.environ.setdefault("YOLO_CONFIG_DIR", os.path.abspath(os.path.join(os.path.di
 from database.db_manager import ROOT_DB_PATH, DatabaseManager, get_face_database_dir, load_settings
 from inference.engine import InferenceEngine
 from inference.recognition_voter import RecognitionVoter
+from utils.snapshot_clusters import owner_face, same_person
 
 
 def ccw(A, B, C):
@@ -62,6 +63,10 @@ def compute_iou(box_a, box_b):
     return float(inter_area) / float(union) if union > 0 else 0.0
 
 
+MAX_EXTRA_PHOTOS = 5
+EXTRA_PHOTO_INTERVAL_SEC = 1.0
+
+
 class TrackState:
     """State tracking for a single person tracking ID."""
 
@@ -88,6 +93,11 @@ class TrackState:
         self.last_face_attempt_ts = 0.0
         self.face_votes = deque(maxlen=5)
         self.snapshot_saved = False
+        self.snapshot_file = None  # primary unknown-visitor photo on disk
+        self.clicked_crop = None  # what the operator saw when they clicked this person
+        self.pending_crops = []  # extra face photos buffered until the primary one is saved
+        self.extra_photo_count = 0
+        self.last_extra_photo_ts = None
         self.multiple_id_alerted = False
         self.spoof_alerted = False
         self.spoof_rejected = False
@@ -754,6 +764,51 @@ class OccupancyTracker:
 
         return recovered
 
+    @staticmethod
+    def person_crop(frame, bbox, pad=20):
+        x1, y1, x2, y2 = (int(v) for v in bbox)
+        h, w = frame.shape[:2]
+        crop = frame[max(0, y1 - pad) : min(h, y2 + pad), max(0, x1 - pad) : min(w, x2 + pad)]
+        return crop if crop.size else None
+
+    def _collect_extra_photo(self, frame, track, curr_time):
+        """Grab further face photos of an unknown visitor, spaced out so pose and lighting differ."""
+        if (
+            not self.enable_face_recognition
+            or self.detection_target_mode == "body_only"
+            or track.person_type == "KNOWN"
+            or not track.bbox
+            or track.extra_photo_count + len(track.pending_crops) >= MAX_EXTRA_PHOTOS
+            or (track.last_extra_photo_ts is not None and curr_time - track.last_extra_photo_ts < EXTRA_PHOTO_INTERVAL_SEC)
+        ):
+            return
+        track.last_extra_photo_ts = curr_time
+        crop = self.person_crop(frame, track.bbox)
+        if crop is None:
+            return
+        rec = self.staged_recognizer
+        if getattr(rec, "_yunet", None) is not None:
+            if owner_face(rec, crop) is None:
+                return
+        elif not self._box_has_detectable_face(frame, track.bbox):
+            return
+        track.pending_crops.append(crop.copy())
+        if track.snapshot_file:
+            self._flush_extra_photos(track)
+
+    def _flush_extra_photos(self, track):
+        """Write buffered photos beside the primary snapshot as <name>__N.jpg (no extra alerts)."""
+        stem, ext = os.path.splitext(track.snapshot_file)
+        rec = self.staged_recognizer
+        reference = owner_face(rec, cv2.imread(track.snapshot_file)) if getattr(rec, "_yunet", None) is not None else None
+        for crop in track.pending_crops:
+            # The tracker can hop to another person at a scene cut; keep only the same face.
+            if reference is not None and not same_person(rec, reference, owner_face(rec, crop)):
+                continue
+            track.extra_photo_count += 1
+            cv2.imwrite(f"{stem}__{track.extra_photo_count}{ext}", crop)
+        track.pending_crops = []
+
     def save_pending_snapshot(self, frame, bbox, track_id, async_write=False):
         """Capture unknown visitor snapshot, save to reports/pending_snapshots, and raise security alert."""
         try:
@@ -982,8 +1037,12 @@ class OccupancyTracker:
                     )
                 )
                 if should_save_unknown:
-                    self.save_pending_snapshot(frame, track.bbox, track.track_id, async_write=True)
+                    stored = self.save_pending_snapshot(frame, track.bbox, track.track_id, async_write=True)
                     track.snapshot_saved = True
+                    if stored:
+                        track.snapshot_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), stored)
+                        self._flush_extra_photos(track)
+                self._collect_extra_photo(frame, track, curr_time)
 
             # Clean up stale tracks not seen for > 30 seconds
             stale_ids = [tid for tid, t in self.tracks.items() if curr_time - t.last_seen > 30.0]

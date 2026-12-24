@@ -100,6 +100,11 @@ class MultiCameraManager:
             imgsz=int(inf_cfg.get("imgsz", yolo_cfg.get("imgsz", occ_cfg.get("yolo_imgsz", 480)))),
             conf=float(inf_cfg.get("conf", yolo_cfg.get("conf", occ_cfg.get("yolo_conf", 0.35)))),
             iou=float(inf_cfg.get("iou", yolo_cfg.get("iou", occ_cfg.get("yolo_iou", 0.50)))),
+            backend=inf_cfg.get("backend", "pytorch"),
+            frame_size=(
+                int(self.settings.get("camera", {}).get("frame_width", 1040)),
+                int(self.settings.get("camera", {}).get("frame_height", 560)),
+            ),
         )
 
     def _get_shared_cpu_engine(self, inf_cfg):

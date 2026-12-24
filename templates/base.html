@@ -260,6 +260,32 @@
     </div>
   </div>
 
+  <!-- Person profile panel: opened by clicking a box on the live video -->
+  <div class="offcanvas offcanvas-end" tabindex="-1" id="trackProfilePanel" aria-labelledby="trackProfileTitle"
+       data-can-edit="{{ '1' if can_admin_system|default(False) else '0' }}"
+       data-can-enroll="{{ '1' if can_manage_alerts|default(False) else '0' }}">
+    <div class="offcanvas-header border-bottom">
+      <h2 class="offcanvas-title h5 fw-bold" id="trackProfileTitle">Person</h2>
+      <button type="button" class="btn-close" data-bs-dismiss="offcanvas" aria-label="Close"></button>
+    </div>
+    <div class="offcanvas-body d-flex flex-column gap-3">
+      <img id="trackProfilePhoto" class="rounded-3 border w-100 bg-dark" style="height: 240px; object-fit: contain;" alt="Selected person" />
+      <dl class="row small mb-0" id="trackProfileFacts"></dl>
+      <form id="trackProfileForm" class="d-flex flex-column gap-2">
+        <div id="trackAssignMode" class="d-none">
+          <label class="form-label small fw-semibold mb-1" for="trackExisting">This is</label>
+          <select class="form-select form-select-sm" id="trackExisting"></select>
+        </div>
+        <div id="trackFields" class="d-flex flex-column gap-2">
+          <input class="form-control form-control-sm" id="trackName" placeholder="Full name" aria-label="Full name" />
+          <input class="form-control form-control-sm" id="trackDept" placeholder="Department" aria-label="Department" />
+          <input class="form-control form-control-sm" id="trackPos" placeholder="Position" aria-label="Position" />
+        </div>
+        <button type="submit" class="btn btn-sm btn-primary fw-semibold" id="trackSaveBtn">Save</button>
+      </form>
+    </div>
+  </div>
+
   <!-- Toast Container -->
   <div id="ahrToastContainer" class="toast-container position-fixed bottom-0 end-0 p-3" style="z-index: 1090;"></div>
 

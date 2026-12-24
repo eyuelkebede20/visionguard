@@ -188,7 +188,14 @@
 
                   <!-- Photo Collage Preview (click opens full image viewer) -->
                   <div class="row g-1 mb-3">
-                    {% for item in grp['captures'][:4] %}
+                    {% set photos = [] %}
+                    {% for cap in grp['captures'] %}
+                      {% set _ = photos.append({'alert_id': cap.alert_id, 'url': cap.snapshot_url}) %}
+                      {% for extra in cap.extras|default([]) %}
+                        {% set _ = photos.append({'alert_id': cap.alert_id, 'url': extra.url}) %}
+                      {% endfor %}
+                    {% endfor %}
+                    {% for item in photos[:4] %}
                       <div class="col-3">
                         <button
                           type="button"
@@ -198,7 +205,7 @@
                           data-start-index="{{ loop.index0 }}"
                           title="Inspect photo (Alert #{{ item.alert_id }})"
                         >
-                          <img src="{{ item.snapshot_url }}" alt="Capture #{{ item.alert_id }}" class="w-100 h-100" style="object-fit: cover;" loading="lazy" />
+                          <img src="{{ item.url }}" alt="Capture #{{ item.alert_id }}" class="w-100 h-100" style="object-fit: cover;" loading="lazy" />
                           {% if loop.last and grp.count > 4 %}
                             <span class="position-absolute top-0 start-0 w-100 h-100 d-flex align-items-center justify-content-center bg-dark bg-opacity-75 text-white fw-bold small">
                               +{{ grp.count - 4 }}

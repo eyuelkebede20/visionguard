@@ -25,7 +25,7 @@ inference:
   conf: 0.75  # Person detection confidence threshold (0.10-0.90)
   iou: 0.50                         # Non-max suppression IoU threshold (0.10-0.90)
   target_fps_per_camera: 15         # Target AI tracking FPS per active camera
-  backend: "pytorch"                # "pytorch" (default) | "tensorrt" (experimental)
+  backend: "onnx"                   # "onnx" (faster on NVIDIA GPUs) | "pytorch" | "tensorrt" (experimental)
 
 camera:
   primary_index: 0                  # Legacy fallback index when `cameras` list is absent

@@ -353,6 +353,12 @@ def _api_list_videos():
     })
 
 
+def _api_video_progress():
+    import app as m
+
+    return jsonify({"ok": True, **m.VIDEO_PROGRESS})
+
+
 def _api_import_video():
     import app as m
 
@@ -762,6 +768,7 @@ def register_cameras_routes(app, limiter, login_required, role_required, role_ad
         ("/api/cameras/start-live", "api_start_live_cameras", _api_start_live_cameras, {"roles": ops, "methods": ("POST",)}),
         ("/api/cameras/<camera_id>/snapshot.jpg", "api_camera_snapshot", _api_camera_snapshot, {}),
         ("/api/videos", "api_list_videos", _api_list_videos, {}),
+        ("/api/videos/progress", "api_video_progress", _api_video_progress, {"roles": ops}),
         ("/api/videos/import", "api_import_video", _api_import_video, {"roles": ops, "methods": ("POST",)}),
         ("/api/videos/stop", "api_stop_video", _api_stop_video, {"roles": ops, "methods": ("POST",)}),
         ("/api/videos/cleanup", "api_cleanup_uploaded_videos", _api_cleanup_uploaded_videos, {"roles": ops, "methods": ("POST",)}),

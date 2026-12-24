@@ -16,7 +16,7 @@ from flask import (
 
 from blueprints import bind_routes
 from database.db_manager import DuplicatePersonError
-from utils.snapshot_clusters import cluster_active_identity_alerts, is_identity_alert
+from utils.snapshot_clusters import cluster_active_identity_alerts, extra_photo_paths, is_identity_alert
 
 
 def _security_alerts_view():
@@ -310,16 +310,22 @@ def _bulk_approve_assign_alerts():
     resolved_count = 0
     note = f"Bulk approved & assigned ({len(alerts)} alerts) to {emp_name} ({emp_id})"
 
+    # Primary photo of every alert first, then the extra angles, so no alert is crowded out by the cap.
+    photos = [(al["id"], snapshots[al["id"]]) for al in alerts if snapshots[al["id"]]]
+    photos += [(aid, extra) for aid, primary in list(photos) for extra in extra_photo_paths(primary)]
+    for number, (aid, path) in enumerate(photos):
+        if saved_photos >= 15:
+            break
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        if m._save_snapshot_face_for_training(path, dest_dir, file_tag=f"bulk_{aid}_{number}", require_face=True):
+            saved_photos += 1
+        else:
+            skipped_no_face += 1
+
     for al in alerts:
         aid = al["id"]
-        abs_snap = snapshots[aid]
-        if abs_snap and abs_snap not in seen_paths and saved_photos < 15:
-            seen_paths.add(abs_snap)
-            if m._save_snapshot_face_for_training(abs_snap, dest_dir, file_tag=f"bulk_{aid}", require_face=True):
-                saved_photos += 1
-            else:
-                skipped_no_face += 1
-
         if m.db.mark_alert_and_snapshot_assigned(
             alert_id=aid,
             snapshot_path=al.get("snapshot_path"),
@@ -383,6 +389,17 @@ def _remove_snapshot_from_cluster():
 
     actor = session.get("username", "Security Admin")
     snap_rel = al.get("snapshot_path")
+
+    # Removing one extra angle leaves the alert and its other photos alone.
+    extra_name = str(payload.get("extra_file") or "")
+    if extra_name:
+        match = [p for p in extra_photo_paths(m._resolve_snapshot_file_path(snap_rel)) if os.path.basename(p) == extra_name]
+        if not match:
+            return jsonify({"ok": False, "error": "Photo not found."}), 404
+        os.remove(match[0])
+        m._audit("CLUSTER_SNAPSHOT_REMOVED", target=f"alert#{alert_id}", details=f"extra={extra_name}")
+        return jsonify({"ok": True, "alert_id": alert_id, "deleted_file": True})
+
     m.db.dismiss_security_alert(alert_id, acknowledged_by=actor)
 
     _dismiss_pending_snapshots(m, [snap_rel])
@@ -400,6 +417,8 @@ def _remove_snapshot_from_cluster():
         )
         if not still_active_ref and not still_enrolled_ref:
             try:
+                for extra in extra_photo_paths(abs_snap):
+                    os.remove(extra)
                 os.remove(abs_snap)
                 deleted_file = True
             except OSError as exc:

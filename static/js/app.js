@@ -926,19 +926,28 @@
     setText("detectedTrackId", `#${trackId}`);
     setText("detectedEventDirection", eventType);
 
+    const details = det.details || {};
+    setText("detectedCheckIn", details.check_in || "---");
+    setText("detectedDaysPresent", details.days_present ?? "---");
+    setText("detectedPhotoCount", details.photo_count ?? "---");
+    setText("detectedConsent", details.consent_date || "---");
+
     const avatarEl = document.getElementById("detectedPersonAvatar");
     if (avatarEl) {
-      avatarEl.innerHTML = "";
-      if (det.snapshot_url) {
+      const icon = document.createElement("i");
+      icon.className = isKnown ? "fa-solid fa-user-check" : (isUncertain ? "fa-solid fa-user-clock" : "fa-solid fa-user-secret");
+      icon.setAttribute("aria-hidden", "true");
+      // Log rows carry no photo URL, so fall back to the employee's enrolled photo.
+      const photo = det.snapshot_url || (isKnown ? `/employee-photo/${encodeURIComponent(personId)}` : "");
+      if (photo) {
         const img = document.createElement("img");
-        img.src = det.snapshot_url;
+        img.src = photo;
         img.alt = `Detected face of ${personName}`;
-        avatarEl.appendChild(img);
+        img.style.cssText = "width:100%;height:100%;object-fit:cover;border-radius:50%;";
+        img.addEventListener("error", () => img.replaceWith(icon));
+        avatarEl.replaceChildren(img);
       } else {
-        const icon = document.createElement("i");
-        icon.className = isKnown ? "fa-solid fa-user-check" : (isUncertain ? "fa-solid fa-user-clock" : "fa-solid fa-user-secret");
-        icon.setAttribute("aria-hidden", "true");
-        avatarEl.appendChild(icon);
+        avatarEl.replaceChildren(icon);
       }
     }
 
@@ -999,6 +1008,7 @@
     setText("detectedPersonTime", "--:--:--");
     setText("detectedTrackId", "#-");
     setText("detectedEventDirection", "---");
+    ["detectedCheckIn", "detectedDaysPresent", "detectedPhotoCount", "detectedConsent"].forEach((id) => setText(id, "---"));
 
     const avatarEl = document.getElementById("detectedPersonAvatar");
     if (avatarEl) {
@@ -1752,10 +1762,11 @@
       });
 
       const updateKeptCounters = () => {
-        if (keptCountEl) keptCountEl.textContent = String(keptIds.size);
+        const photoCount = activeCluster ? activeCluster.captures.filter((it) => keptIds.has(it.alert_id)).length : 0;
+        if (keptCountEl) keptCountEl.textContent = String(photoCount);
         // Looked up each time: the submit button's markup is rebuilt after a failed request.
         const submitCountEl = document.getElementById("clusterSubmitCount");
-        if (submitCountEl) submitCountEl.textContent = String(keptIds.size);
+        if (submitCountEl) submitCountEl.textContent = String(photoCount);
         if (bulkSubmitBtn) bulkSubmitBtn.disabled = keptIds.size === 0;
       };
 
@@ -1795,9 +1806,14 @@
         if (photosRemoved) window.location.reload();
       });
 
-      const removePhotoFromCluster = async (alertId) => {
+      const removePhotoFromCluster = async (photo) => {
         if (!activeCluster) return;
-        if (!window.confirm("Delete this photo? Its alert is dismissed and this cannot be undone.")) return;
+        const alertId = photo.alert_id;
+        const extraFile = photo.extraFile || "";
+        const warning = extraFile
+          ? "Delete this photo? This cannot be undone."
+          : "Delete this photo? Its alert and other angles are dismissed and this cannot be undone.";
+        if (!window.confirm(warning)) return;
         try {
           const resp = await fetch("/security-alerts/snapshot/remove", {
             method: "POST",
@@ -1805,20 +1821,21 @@
               "Content-Type": "application/json",
               "X-CSRFToken": getCsrfToken(),
             },
-            body: JSON.stringify({ alert_id: alertId }),
+            body: JSON.stringify({ alert_id: alertId, extra_file: extraFile }),
           });
           const data = await resp.json();
           if (!resp.ok || !data.ok) throw new Error(data.error || "Unable to remove image.");
 
           photosRemoved = true;
+          const gone = (it) => it.alert_id === alertId && (!extraFile || it.extraFile === extraFile);
           clusterMap.forEach((c) => {
-            c.captures = c.captures.filter((it) => it.alert_id !== alertId);
+            c.captures = c.captures.filter((it) => !gone(it));
           });
-          activeCluster.captures = activeCluster.captures.filter((it) => it.alert_id !== alertId);
-          keptIds.delete(alertId);
+          activeCluster.captures = activeCluster.captures.filter((it) => !gone(it));
+          if (!extraFile) keptIds.delete(alertId);
 
           // Update alert history row if rendered
-          if (alertsTable) {
+          if (alertsTable && !extraFile) {
             const row = alertsTable.querySelector(`tr[data-alert-id="${alertId}"]`);
             if (row) applyRowAlertStatus(row, "dismiss", "DISMISSED");
           }
@@ -1842,7 +1859,7 @@
           renderGalleryGrid();
           renderViewerItem();
           updateKeptCounters();
-          showToast("Photo removed from group and dismissed.", "info");
+          showToast(extraFile ? "Photo deleted." : "Photo removed from group and dismissed.", "info");
         } catch (err) {
           showToast(err.message || "Failed to remove photo.", "danger");
         }
@@ -1908,10 +1925,11 @@
           cb.addEventListener("change", () => {
             if (cb.checked) keptIds.add(item.alert_id);
             else keptIds.delete(item.alert_id);
-            card.classList.toggle("is-skipped", !cb.checked);
+            // The box includes the whole alert, so its other angles follow.
+            renderGalleryGrid();
             updateKeptCounters();
           });
-          delBtn.addEventListener("click", () => removePhotoFromCluster(item.alert_id));
+          delBtn.addEventListener("click", () => removePhotoFromCluster(item));
           galleryGrid.appendChild(card);
         });
       };
@@ -1944,7 +1962,7 @@
         removeCurBtn.addEventListener("click", () => {
           if (!activeCluster || !activeCluster.captures.length) return;
           const cur = activeCluster.captures[activeIndex];
-          if (cur) removePhotoFromCluster(cur.alert_id);
+          if (cur) removePhotoFromCluster(cur);
         });
       }
       if (selectAllBtn) {
@@ -1976,6 +1994,11 @@
         if (!grp || !grp.captures.length) return;
         activeCluster = grp;
         activeIndex = startIdx;
+        // Each alert can carry extra angles of the same visitor: show every one as its own photo.
+        grp.captures = grp.captures.flatMap((it) => {
+          const extras = (it.extras || []).map((x) => ({ ...it, extras: [], extraFile: x.file, snapshot_url: x.url }));
+          return [{ ...it, extras: [] }, ...extras];
+        });
         keptIds.clear();
         grp.captures.forEach((it) => keptIds.add(it.alert_id));
 
@@ -2007,7 +2030,7 @@
       });
 
       const dismissGroups = async (groups, btn) => {
-        const ids = groups.flatMap((g) => g.captures.map((it) => it.alert_id));
+        const ids = [...new Set(groups.flatMap((g) => g.captures.map((it) => it.alert_id)))];
         if (!ids.length) return;
         const what = groups.length === 1 ? groups[0].label : `${groups.length} groups`;
         if (!window.confirm(`Dismiss ${ids.length} alert(s) in ${what}?`)) return;
@@ -2619,6 +2642,146 @@
   }
 
   /* ------------------------------------------------------------------------
+     Click a person on the live video to view, edit or enroll them
+     ------------------------------------------------------------------------ */
+  function initTrackProfilePanel() {
+    const stream = document.getElementById("liveCameraStream");
+    const panel = document.getElementById("trackProfilePanel");
+    if (!stream || !panel) return;
+
+    const byId = (id) => document.getElementById(id);
+    const canEdit = panel.getAttribute("data-can-edit") === "1";
+    const canEnroll = panel.getAttribute("data-can-enroll") === "1";
+    const form = byId("trackProfileForm");
+    const existing = byId("trackExisting");
+    let current = null;
+
+    const show = (profile, employees) => {
+      current = profile;
+      const emp = profile.employee;
+      byId("trackProfileTitle").textContent = emp ? emp.name : profile.person_name;
+
+      const photo = byId("trackProfilePhoto");
+      const live = `${profile.live_photo_url}&t=${Date.now()}`;
+      photo.onerror = () => {
+        photo.onerror = null;
+        photo.src = live;
+      };
+      photo.src = (emp && emp.photo_url) || live;
+
+      const facts = [
+        ["Status", profile.person_type],
+        ["Track", `#${profile.track_id}`],
+        ["Camera", profile.camera_name],
+        ["First seen", profile.first_seen],
+        ["On camera", `${profile.seconds_visible}s`],
+      ];
+      if (emp) {
+        facts.push(
+          ["Employee ID", emp.employee_id],
+          ["Match", `${Math.round(profile.confidence)}%`],
+          ["Checked in today", emp.check_in || "---"],
+          ["Days present", emp.days_present],
+          ["Face photos", emp.photo_count],
+          ["Consent", emp.consent_date || "---"]
+        );
+      }
+      const list = byId("trackProfileFacts");
+      list.replaceChildren();
+      facts.forEach(([label, value]) => {
+        const dt = document.createElement("dt");
+        dt.className = "col-6 text-body-secondary fw-normal";
+        dt.textContent = label;
+        const dd = document.createElement("dd");
+        dd.className = "col-6 fw-semibold mb-1";
+        dd.textContent = String(value);
+        list.append(dt, dd);
+      });
+
+      form.classList.toggle("d-none", emp ? !canEdit : !canEnroll);
+      byId("trackAssignMode").classList.toggle("d-none", Boolean(emp));
+      byId("trackFields").classList.remove("d-none");
+      byId("trackName").value = emp ? emp.name : "";
+      byId("trackDept").value = emp ? emp.department : "";
+      byId("trackPos").value = emp ? emp.position : "";
+      byId("trackSaveBtn").textContent = emp ? "Save changes" : "Enroll this person";
+      existing.replaceChildren(new Option("A new person", ""));
+      (employees || []).forEach((e) => existing.add(new Option(`${e.name} (${e.employee_id})`, e.employee_id)));
+    };
+
+    existing.addEventListener("change", () => {
+      byId("trackFields").classList.toggle("d-none", Boolean(existing.value));
+    });
+
+    stream.style.cursor = "pointer";
+    stream.addEventListener("click", async (event) => {
+      if (!stream.naturalWidth) return;
+      // The video is drawn with object-fit: cover, so undo the crop to get frame coordinates.
+      const box = stream.getBoundingClientRect();
+      const scale = Math.max(box.width / stream.naturalWidth, box.height / stream.naturalHeight);
+      const width = stream.naturalWidth * scale;
+      const height = stream.naturalHeight * scale;
+      const x = (event.clientX - box.left - (box.width - width) / 2) / width;
+      const y = (event.clientY - box.top - (box.height - height) / 2) / height;
+      const selected = byId("cameraSourceSelect");
+      const camera =
+        new URL(stream.src, window.location.href).searchParams.get("camera") || (selected && selected.value) || "cam_0";
+      try {
+        const resp = await fetch(`/api/cameras/${encodeURIComponent(camera)}/track-at?x=${x}&y=${y}`, { cache: "no-store" });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) return;
+        show(data.profile, data.employees);
+        bootstrap.Offcanvas.getOrCreateInstance(panel).show();
+      } catch (err) {
+        showToast("Could not load that person.", "danger");
+      }
+    });
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!current) return;
+      const emp = current.employee;
+      const fields = {
+        name: byId("trackName").value.trim(),
+        department: byId("trackDept").value.trim(),
+        position: byId("trackPos").value.trim(),
+      };
+      let url;
+      let body;
+      const headers = { "X-CSRFToken": getCsrfToken(), "X-Requested-With": "XMLHttpRequest" };
+      if (emp) {
+        url = `/employees/${encodeURIComponent(emp.employee_id)}/edit`;
+        body = new URLSearchParams(fields);
+      } else {
+        if (!existing.value && !fields.name) {
+          showToast("Enter a name or pick an existing employee.", "warning");
+          return;
+        }
+        url = `/api/cameras/${encodeURIComponent(current.camera_id)}/tracks/${current.track_id}/assign`;
+        headers["Content-Type"] = "application/json";
+        body = JSON.stringify({
+          ...fields,
+          assign_mode: existing.value ? "existing" : "new",
+          existing_employee_id: existing.value,
+        });
+      }
+      const button = byId("trackSaveBtn");
+      button.disabled = true;
+      try {
+        const resp = await fetch(url, { method: "POST", headers, body });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) throw new Error(data.error || "Unable to save.");
+        showToast(data.message, "success");
+        bootstrap.Offcanvas.getOrCreateInstance(panel).hide();
+      } catch (err) {
+        showToast(err.message || "Unable to save.", "danger");
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+
+  /* ------------------------------------------------------------------------
      12. Multi-Camera Grid Polling & Live Telemetry
      ------------------------------------------------------------------------ */
   function initMultiCameraGrid() {
@@ -3107,6 +3270,43 @@
             : "Scanning frames once, extracting detections/attendance, and cleaning up video...";
         }
 
+        const progress = document.getElementById("importVideoProgress");
+        const bar = document.getElementById("importVideoProgressBar");
+        let progressTimer = null;
+        let feedSrc = "";
+        if (!isLiveReplay) {
+          // Close every camera view while the video is processed, to free memory.
+          if (window.__ahrBrowserCamActive) document.getElementById("useBrowserWebcamBtn")?.click();
+          if (streamImg) {
+            feedSrc = streamImg.getAttribute("src") || "";
+            streamImg.src = "";
+            streamImg.classList.add("d-none");
+            document.getElementById("cameraOfflinePlaceholder")?.classList.remove("d-none");
+          }
+          if (progress && bar) {
+            progress.classList.remove("d-none");
+            bar.style.width = "100%";
+            bar.textContent = "Uploading...";
+            progressTimer = setInterval(async () => {
+              try {
+                const p = await (await fetch("/api/videos/progress", { cache: "no-store" })).json();
+                if (!p.active || !progressTimer) return;
+                const known = p.percent !== null;
+                bar.style.width = known ? `${p.percent}%` : "100%";
+                bar.textContent = known ? `${p.percent}%` : `${p.frames_done} frames`;
+                progress.setAttribute("aria-valuenow", known ? p.percent : "");
+                if (statusMsg) {
+                  statusMsg.textContent = known
+                    ? `Processing frame ${p.frames_done} of ${p.frames_total}. Camera is closed until this finishes.`
+                    : `Processed ${p.frames_done} frames. Camera is closed until this finishes.`;
+                }
+              } catch (_) {
+                /* keep the last value; the next tick retries */
+              }
+            }, 700);
+          }
+        }
+
         try {
           const fd = new FormData(form);
           const resp = await fetch("/api/videos/import", {
@@ -3144,7 +3344,14 @@
             statusMsg.textContent = err.message;
           }
           showToast(err.message || "Unable to import video.", "danger");
+          if (streamImg && feedSrc) {
+            streamImg.src = feedSrc;
+            streamImg.classList.remove("d-none");
+          }
         } finally {
+          clearInterval(progressTimer);
+          progressTimer = null;
+          if (progress) progress.classList.add("d-none");
           if (submitBtn) {
             submitBtn.disabled = false;
             const liveNow = modeSelect && modeSelect.value === "live_replay";
@@ -3426,6 +3633,7 @@
     initSecurityAlerts();
     initAutoFaceCapture();
     initMultiCameraGrid();
+    initTrackProfilePanel();
     initVideoImport();
     initFlowCountingToggles();
     initAlertsViewSwitcher();

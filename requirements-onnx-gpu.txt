@@ -1,2 +1,5 @@
 # Optional Stage B/C ONNX GPU inference (matches PyTorch cu128 CUDA 12.x DLLs)
 onnxruntime-gpu>=1.20.0,<1.24.0
+# Needed to export YOLO to ONNX once (inference.backend: "onnx")
+onnx>=1.17.0
+onnxslim>=0.1.50

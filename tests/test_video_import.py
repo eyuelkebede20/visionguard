@@ -340,3 +340,33 @@ def test_stop_and_start_live_webcam_feeds_and_video_autopause(isolated_app, tmp_
         assert client.post("/api/cameras/start-live", headers={"X-CSRFToken": vtok}, json={}).status_code == 403
     finally:
         sm.shutdown()
+
+
+def test_processing_a_video_reports_percent_done(isolated_app, tmp_path, monkeypatch):
+    monkeypatch.setattr(isolated_app, "CLOUD_DASHBOARD_ONLY", False)
+    clip = tmp_path / "clip.avi"
+    _make_sample_video(clip)
+    seen = []
+
+    class FakeTracker:
+        def __init__(self, **_):
+            self.tracks = {}
+
+        def process_frame(self, frame, **_):
+            seen.append(dict(isolated_app.VIDEO_PROGRESS))
+            return frame, []
+
+    monkeypatch.setattr("occupancy_tracker.OccupancyTracker", FakeTracker)
+    monkeypatch.setattr(isolated_app.stream_manager, "pause_live_cameras", lambda: [])
+
+    isolated_app._process_video_once_and_cleanup(str(clip), "clip.avi", delete_after=False)
+
+    percents = [p["percent"] for p in seen]
+    assert seen[0]["active"] and percents == sorted(percents)
+    assert percents[0] < percents[-1] <= 99
+    assert isolated_app.VIDEO_PROGRESS["active"] is False
+
+    client = isolated_app.app.test_client()
+    _setup_and_login(client)
+    body = client.get("/api/videos/progress").get_json()
+    assert body["ok"] and body["active"] is False

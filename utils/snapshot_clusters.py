@@ -7,6 +7,7 @@ mtime caching) so operators can review a whole photo gallery, remove non-matchin
 images, and approve & assign all matching alerts in one bulk operation.
 """
 
+import glob
 import logging
 import os
 import threading
@@ -78,6 +79,52 @@ def _extract_feature(abs_path, recognizer=None):
     return feat
 
 
+def owner_face(recognizer, image):
+    """Tight crop of the face belonging to the person a box was drawn around, or None.
+
+    A person crop often includes someone standing behind, so a face near the edge or low down is
+    ignored. Profiles and backs of heads are refused too: their embeddings match almost anyone.
+    """
+    if image is None or getattr(recognizer, "_yunet", None) is None:
+        return None
+    face_row, ref = recognizer.detect_largest_face(image)
+    if face_row is None:
+        return None
+    x, y, w, h = (int(v) for v in face_row[:4])
+    height, width = ref.shape[:2]
+    if not 0.2 <= (x + w / 2) / width <= 0.8 or (y + h / 2) / height > 0.75:
+        return None
+    # YuNet rows continue with right eye, left eye, nose, mouth corners (x, y each), then the score.
+    right_eye, left_eye, nose = float(face_row[4]), float(face_row[6]), float(face_row[8])
+    eye_gap = abs(left_eye - right_eye)
+    nose_position = (nose - min(right_eye, left_eye)) / max(eye_gap, 1.0)
+    if float(face_row[14]) < 0.7 or eye_gap < 0.2 * w or not -0.2 <= nose_position <= 1.2:
+        return None
+    pad = max(16, int(max(w, h) * 0.25))
+    face = ref[max(0, y - pad) : min(height, y + h + pad), max(0, x - pad) : min(width, x + w + pad)]
+    return face if face.size else None
+
+
+def same_person(recognizer, face_a, face_b):
+    """True unless embeddings are available and say the two faces are different people."""
+    if getattr(recognizer, "active_backend", "lbph") not in ("sface", "arcface_onnx"):
+        return True
+    a = recognizer.extract_embedding(face_a)
+    b = recognizer.extract_embedding(face_b)
+    if a is None or b is None:
+        return False
+    return _cosine(a, b) >= float(getattr(recognizer, "similarity_threshold", 0.38))
+
+
+def extra_photo_paths(abs_path):
+    """Further photos of the same visitor, stored beside the primary snapshot as <name>__N.<ext>."""
+    if not abs_path:
+        return []
+    stem, ext = os.path.splitext(abs_path)
+    found = glob.glob(f"{glob.escape(stem)}__*{ext}")
+    return sorted(found, key=lambda p: (len(p), p))
+
+
 def is_identity_alert(alert):
     """True for an ACTIVE alert about a person's identity (the only kind bulk review may assign)."""
     if str(alert.get("status", "")).upper() != "ACTIVE":
@@ -117,7 +164,17 @@ def cluster_active_identity_alerts(
             continue
         feat = _extract_feature(abs_path, recognizer=recognizer)
         linked_snap = snap_by_path.get(str(snap_path or "").strip())
+        extras = []
+        for extra in extra_photo_paths(abs_path):
+            extra_url = build_url_fn(extra)
+            if extra_url:
+                extras.append({
+                    "file": os.path.basename(extra),
+                    "url": extra_url,
+                    "feat": _extract_feature(extra, recognizer=recognizer),
+                })
         candidates.append({
+            "extras": extras,
             "alert": al,
             "alert_id": int(al["id"]),
             "snapshot_id": int(linked_snap["id"]) if linked_snap else None,
@@ -144,6 +201,7 @@ def cluster_active_identity_alerts(
             "time": cand["alert"].get("time", ""),
             "camera_name": cand["alert"].get("camera_name") or "Main Camera",
             "message": cand["alert"].get("message", ""),
+            "extras": [{"file": x["file"], "url": x["url"]} for x in cand["extras"]],
         }
 
         # Best match against any member (not just the first capture) keeps one person in one group
@@ -178,8 +236,9 @@ def cluster_active_identity_alerts(
 
         best_grp["items"].append(item)
         best_grp["_paths"].add(c_path)
-        if c_feat is not None:
-            best_grp["_feats"].append((c_feat[0], c_feat[1], c_date))
+        for feat in [c_feat] + [x["feat"] for x in cand["extras"]]:
+            if feat is not None:
+                best_grp["_feats"].append((feat[0], feat[1], c_date))
         grouped_ids.add(cand["alert_id"])
 
     # Enrich clusters with counts, unique preview thumbs, and optional match hint
@@ -204,7 +263,7 @@ def cluster_active_identity_alerts(
             "cluster_id": grp["cluster_id"],
             "index": grp["index"],
             "label": grp["label"],
-            "count": len(items),
+            "count": sum(1 + len(it["extras"]) for it in items),
             "alert_ids": [it["alert_id"] for it in items],
             "representative": items[0],
             "captures": items,

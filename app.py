@@ -58,6 +58,7 @@ if PROJECT_ROOT not in sys.path:
 
 from utils.runtime_config import get_port, load_env  # noqa: E402
 from utils.simulated_camera import SimulatedCamera  # noqa: E402
+from utils.snapshot_clusters import owner_face  # noqa: E402
 
 load_env(PROJECT_ROOT)
 
@@ -84,6 +85,7 @@ except OSError:
     pass
 
 from blueprints import register_blueprints  # noqa: E402
+from blueprints.tracks import employee_details  # noqa: E402
 from camera_engine.manager import MultiCameraManager  # noqa: E402
 from database.backup_manager import BackupManager, BackupScheduler  # noqa: E402
 from database.db_manager import (  # noqa: E402
@@ -1409,6 +1411,9 @@ def _save_snapshot_face_for_training(abs_snap, dest_dir, file_tag="snapshot", re
         img = cv2.imread(abs_snap)
         if img is not None and getattr(img, "size", 0) > 0:
             rec = _get_shared_face_recognizer()
+            if require_face and rec is not None and getattr(rec, "_yunet", None) is not None:
+                face = owner_face(rec, img)
+                return face is not None and bool(cv2.imwrite(dest_file, face))
             if rec is not None and getattr(rec, "_yunet", None) is not None:
                 face_row, ref_img = rec.detect_largest_face(img)
                 if face_row is not None:
@@ -1421,8 +1426,6 @@ def _save_snapshot_face_for_training(abs_snap, dest_dir, file_tag="snapshot", re
                     ]
                     if crop.size > 0 and cv2.imwrite(dest_file, crop):
                         return True
-                elif require_face:
-                    return False
     except Exception as exc:
         app.logger.debug("Snapshot face crop fallback to raw copy: %s", exc)
     shutil.copy2(abs_snap, dest_file)
@@ -1511,6 +1514,10 @@ def _resolve_existing_video(rel_path):
     return candidate
 
 
+# Progress of the one-off video scan, polled by the import dialog.
+VIDEO_PROGRESS = {"active": False, "percent": None, "frames_done": 0, "frames_total": 0}
+
+
 def _process_video_once_and_cleanup(video_path, display_name, delete_after=True, sample_fps=6.0):
     """Scan a video file end-to-end once, record events via OccupancyTracker, and delete temp video if requested."""
     from occupancy_tracker import OccupancyTracker
@@ -1550,6 +1557,15 @@ def _process_video_once_and_cleanup(video_path, display_name, delete_after=True,
         if hasattr(stream_manager, "pause_live_cameras")
         else []
     )
+    # A running replay of another file holds memory too. (Stopping it may delete its temp
+    # upload, so leave it alone when it is the very file being processed.)
+    replay = getattr(stream_manager, "active_video_info", None)
+    if replay and os.path.abspath(replay.get("path") or "") != os.path.abspath(video_path):
+        stream_manager.stop_video_source()
+        auto_paused = list(auto_paused) + list(getattr(stream_manager, "_video_auto_paused_ids", None) or [])
+        stream_manager._video_auto_paused_ids = []
+    expected = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+    VIDEO_PROGRESS.update(active=True, percent=0 if expected else None, frames_done=0, frames_total=expected)
 
     try:
         while True:
@@ -1558,6 +1574,10 @@ def _process_video_once_and_cleanup(video_path, display_name, delete_after=True,
                     break
                 frames_total += 1
                 continue
+            VIDEO_PROGRESS["frames_done"] = frames_total
+            if expected:
+                # Containers can under-report their frame count, so never claim 100% early.
+                VIDEO_PROGRESS["percent"] = min(99, int(frames_total * 100 / expected))
             ok, frame = cap.read()
             if not ok or frame is None:
                 break
@@ -1579,6 +1599,7 @@ def _process_video_once_and_cleanup(video_path, display_name, delete_after=True,
                         "confidence": _to_confidence_pct(tr.confidence, "KNOWN"),
                     }
     finally:
+        VIDEO_PROGRESS["active"] = False
         cap.release()
         if hasattr(tracker, "shutdown"):
             tracker.shutdown()
@@ -1704,6 +1725,10 @@ def _format_live_detection_payload(live_det):
     p_type = str(live_det.get("person_type") or ("KNOWN" if live_det.get("employee_id") else "UNKNOWN")).upper()
     emp_id = live_det.get("employee_id") or "UNKNOWN"
     emp = db.get_employee(emp_id) if emp_id not in ("", "UNKNOWN") else None
+    details = employee_details(sys.modules[__name__], emp_id) if emp else None  # this module
+    photo_url = (details or {}).get("photo_url", "")
+    if not photo_url and live_det.get("camera_id") and isinstance(live_det.get("track_id"), int):
+        photo_url = url_for("track_photo", camera_id=live_det["camera_id"], track_id=live_det["track_id"])
     backend = str(
         live_det.get("recognition_backend")
         or live_det.get("backend")
@@ -1733,6 +1758,8 @@ def _format_live_detection_payload(live_det):
         "camera_name": live_det.get("camera_name"),
         "last_seen": last_seen,
         "time": det_time,
+        "snapshot_url": photo_url,
+        "details": details,
     }
 
 

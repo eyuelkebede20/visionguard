@@ -1,6 +1,11 @@
 """Ultralytics YOLO inference wrapper with device selection, warmup, and OOM fallback."""
 
+import importlib.util
 import logging
+import math
+import os
+import shutil
+import tempfile
 import threading
 
 import numpy as np
@@ -21,7 +26,17 @@ class InferenceEngine:
     warmup, and graceful CUDA OOM recovery (lowering imgsz once, then CPU fallback).
     """
 
-    def __init__(self, model_path="yolov8n.pt", device="auto", half=True, imgsz=480, conf=0.35, iou=0.50):
+    def __init__(
+        self,
+        model_path="yolov8n.pt",
+        device="auto",
+        half=True,
+        imgsz=480,
+        conf=0.35,
+        iou=0.50,
+        backend="pytorch",
+        frame_size=(1040, 560),
+    ):
         from ultralytics import YOLO
 
         self.model_path = model_path
@@ -31,10 +46,60 @@ class InferenceEngine:
         self.conf = float(conf)
         self.iou = float(iou)
         self._lock = threading.Lock()
-        self.model = YOLO(self.model_path)
+        self._onnx_shape = None  # fixed (height, width) while running on ONNX Runtime
+        onnx_path = None
+        if str(backend or "").lower() == "onnx" and self.device != "cpu":
+            onnx_path = self._prepare_onnx(frame_size)
+        self.model = YOLO(onnx_path, task="detect") if onnx_path else YOLO(self.model_path)
+        self.backend = "onnx" if onnx_path else "pytorch"
         self.oom_fallbacks = 0
         self._trackers_by_key = {}
         self._use_quantize_arg = self._detect_quantize_support()
+
+    def _prepare_onnx(self, frame_size):
+        """Return an ONNX copy of the model for ONNX Runtime CUDA, exporting it once; None if unavailable."""
+        try:
+            # Checked up front so Ultralytics never tries to pip-install missing packages itself.
+            if not all(importlib.util.find_spec(name) for name in ("onnx", "onnxslim", "onnxruntime")):
+                log.info("ONNX packages not installed; using PyTorch (see requirements-onnx-gpu.txt)")
+                return None
+            import onnxruntime
+            from ultralytics import YOLO
+
+            if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
+                return None
+
+            width, height = frame_size
+            long_side = max(width, height)
+            shape = tuple(math.ceil(self.imgsz * side / long_side / 32) * 32 for side in (height, width))
+            precision = "fp16" if self.half else "fp32"
+            stem = os.path.splitext(os.path.basename(self.model_path))[0]
+            out_dir = os.path.join(os.path.dirname(os.path.abspath(self.model_path)), "models", "onnx")
+            out_path = os.path.join(out_dir, f"{stem}_{shape[0]}x{shape[1]}_{precision}.onnx")
+            if not os.path.isfile(out_path):
+                os.makedirs(out_dir, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+                    weights = os.path.join(tmp, f"{stem}.pt")
+                    source = YOLO(self.model_path)
+                    shutil.copy2(source.ckpt_path, weights)
+                    exported = YOLO(weights).export(
+                        format="onnx", imgsz=shape, half=self.half, device=self.device, verbose=False
+                    )
+                    os.replace(exported, out_path)
+            self._onnx_shape = shape
+            return out_path
+        except Exception:
+            log.warning("ONNX export failed; using PyTorch", exc_info=True)
+            return None
+
+    def _use_pytorch(self):
+        """Swap an ONNX session back to the PyTorch weights (used when CUDA runs out of memory)."""
+        from ultralytics import YOLO
+
+        self.model = YOLO(self.model_path)
+        self.backend = "pytorch"
+        self._onnx_shape = None
+        self._trackers_by_key = {}
 
     @staticmethod
     def _detect_quantize_support():
@@ -47,6 +112,8 @@ class InferenceEngine:
             return False
 
     def _precision_kwargs(self, use_half):
+        if self._onnx_shape:
+            return {}  # precision is baked into the exported file
         if self._use_quantize_arg:
             return {"quantize": "fp16"} if use_half else {}
         return {"half": bool(use_half)}
@@ -87,6 +154,9 @@ class InferenceEngine:
 
             self.oom_fallbacks += 1
             self._clear_cuda_cache()
+            if self._onnx_shape:
+                log.warning("CUDA OOM on ONNX Runtime; switching to PyTorch")
+                self._use_pytorch()
             smaller = self._step_down_imgsz(active_imgsz)
             if smaller < active_imgsz:
                 log.warning(
@@ -132,7 +202,7 @@ class InferenceEngine:
                 classes=cls_list,
                 conf=eff_conf,
                 iou=eff_iou,
-                imgsz=sz,
+                imgsz=self._onnx_shape or sz,
                 device=dev,
                 verbose=False,
                 **self._precision_kwargs(use_half),
@@ -170,7 +240,7 @@ class InferenceEngine:
                 classes=cls_list,
                 conf=eff_conf,
                 iou=eff_iou,
-                imgsz=sz,
+                imgsz=self._onnx_shape or sz,
                 device=dev,
                 verbose=False,
                 **self._precision_kwargs(use_half),

@@ -170,6 +170,7 @@ def _edit_employee(employee_id):
     department = request.form.get("department", "").strip()
     position = request.form.get("position", "").strip()
 
+    wants_json = request.headers.get("X-Requested-With") == "XMLHttpRequest"
     try:
         updated = m.db.update_employee(
             employee_id=employee_id,
@@ -182,9 +183,19 @@ def _edit_employee(employee_id):
             target=updated["employee_id"],
             details=f"name={updated['name']}, dept={updated['department']}",
         )
+        # Reload the gallery and relabel anyone currently on screen.
+        m.stream_manager.reload_face_model()
+        for pipeline in getattr(m.stream_manager, "pipelines", {}).values():
+            for track in list(pipeline.tracker.tracks.values()):
+                if track.person_id == updated["employee_id"]:
+                    track.person_name = updated["name"]
+        if wants_json:
+            return jsonify({"ok": True, "message": f"Updated profile for {updated['name']}."})
         flash(f"Updated profile for {updated['name']} ({updated['employee_id']}).", "success")
     except ValueError as exc:
         m._audit("EMPLOYEE_UPDATE_ERROR", target=employee_id, details=str(exc), status="FAILED")
+        if wants_json:
+            return jsonify({"ok": False, "error": str(exc)}), 400
         flash(str(exc), "danger")
 
     return redirect(url_for("employees"))

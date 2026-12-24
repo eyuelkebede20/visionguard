@@ -100,7 +100,7 @@
 
           {% set dt = detection_targeting|default({'target_mode': 'face_and_body', 'yolo_conf': 0.35, 'min_box_area_pct': 1.0, 'similarity_threshold': 0.38}) %}
           <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 small text-body-secondary px-1">
-            <span><i class="fa-solid fa-circle-info text-primary me-1" aria-hidden="true"></i>Click any row in the Recognition Log below to inspect that detection's biometric details.</span>
+            <span><i class="fa-solid fa-circle-info text-primary me-1" aria-hidden="true"></i>Click a person's box in the video to view or edit their profile, or a log row below to inspect a detection.</span>
             <div class="d-flex flex-wrap align-items-center gap-2">
               {% if can_admin_system|default(False) and not cloud_dashboard_only|default(False) %}
                 <label for="recTargetModeSelect" class="small fw-semibold mb-0">Target:</label>
@@ -193,6 +193,22 @@
               <div class="col-6 pt-2">
                 <div class="text-body-secondary">Detected Time</div>
                 <div id="detectedPersonTime" class="fw-semibold fw-semibold-num">{{ active_det.time|default('--:--:--') }}</div>
+              </div>
+              <div class="col-6 pt-2">
+                <div class="text-body-secondary">Checked In Today</div>
+                <div id="detectedCheckIn" class="fw-semibold fw-semibold-num">---</div>
+              </div>
+              <div class="col-6 pt-2">
+                <div class="text-body-secondary">Days Present</div>
+                <div id="detectedDaysPresent" class="fw-semibold fw-semibold-num">---</div>
+              </div>
+              <div class="col-6 pt-2">
+                <div class="text-body-secondary">Face Photos on File</div>
+                <div id="detectedPhotoCount" class="fw-semibold fw-semibold-num">---</div>
+              </div>
+              <div class="col-6 pt-2">
+                <div class="text-body-secondary">Consent Recorded</div>
+                <div id="detectedConsent" class="fw-semibold fw-semibold-num">---</div>
               </div>
               <div class="col-12 pt-2 {{ '' if flow_counting_enabled|default(False) else 'd-none' }}" data-flow-ui>
                 <div class="text-body-secondary">Movement Event</div>
@@ -416,6 +432,9 @@
               <label class="form-check-label small" for="importVideoLoopCheck">
                 Loop video continuously until stopped
               </label>
+            </div>
+            <div id="importVideoProgress" class="progress mb-2 d-none" role="progressbar" aria-label="Video processing progress" style="height: 1.25rem;">
+              <div id="importVideoProgressBar" class="progress-bar progress-bar-striped progress-bar-animated bg-success" style="width: 0%;"></div>
             </div>
             <div id="importVideoStatusMsg" class="small text-body-secondary d-none"></div>
           </div>
