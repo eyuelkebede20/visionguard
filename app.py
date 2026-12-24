@@ -1312,12 +1312,15 @@ def _extract_diverse_faces_from_video(video_path, session_dir, target_count=10, 
 
     try:
         while sampled < max_frames and len(previews) + existing_count < target_count:
+            if frame_idx % step != 0:
+                if not cap.grab():
+                    break
+                frame_idx += 1
+                continue
             ok, frame = cap.read()
             if not ok or frame is None:
                 break
             frame_idx += 1
-            if (frame_idx - 1) % step != 0:
-                continue
             sampled += 1
 
             ok_enc, raw_buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
@@ -1390,8 +1393,11 @@ def _build_snapshot_url(snapshot_path):
     return url_for("serve_snapshot", filename=rel)
 
 
-def _save_snapshot_face_for_training(abs_snap, dest_dir, file_tag="snapshot"):
-    """Copy a snapshot (preferring fast YuNet tight padded face crop when detected) into dest_dir."""
+def _save_snapshot_face_for_training(abs_snap, dest_dir, file_tag="snapshot", require_face=False):
+    """Copy a snapshot (preferring fast YuNet tight padded face crop when detected) into dest_dir.
+
+    With require_face, a snapshot in which the detector finds no face is not saved (returns False).
+    """
     if not abs_snap or not os.path.isfile(abs_snap):
         return False
     os.makedirs(dest_dir, exist_ok=True)
@@ -1415,6 +1421,8 @@ def _save_snapshot_face_for_training(abs_snap, dest_dir, file_tag="snapshot"):
                     ]
                     if crop.size > 0 and cv2.imwrite(dest_file, crop):
                         return True
+                elif require_face:
+                    return False
     except Exception as exc:
         app.logger.debug("Snapshot face crop fallback to raw copy: %s", exc)
     shutil.copy2(abs_snap, dest_file)
@@ -1545,12 +1553,15 @@ def _process_video_once_and_cleanup(video_path, display_name, delete_after=True,
 
     try:
         while True:
+            if frames_total % step != 0:
+                if not cap.grab():
+                    break
+                frames_total += 1
+                continue
             ok, frame = cap.read()
             if not ok or frame is None:
                 break
             frames_total += 1
-            if (frames_total - 1) % step != 0:
-                continue
 
             if frame.shape[1] > target_w or frame.shape[0] > target_h:
                 frame = cv2.resize(frame, (target_w, target_h))

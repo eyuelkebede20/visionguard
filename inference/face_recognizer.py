@@ -30,16 +30,6 @@ def _default_onnx_dir():
     return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "onnx")
 
 
-def _cosine_similarity(vec_a, vec_b):
-    a = np.asarray(vec_a, dtype=np.float32).reshape(-1)
-    b = np.asarray(vec_b, dtype=np.float32).reshape(-1)
-    na = float(np.linalg.norm(a))
-    nb = float(np.linalg.norm(b))
-    if na <= 1e-8 or nb <= 1e-8:
-        return 0.0
-    return float(np.dot(a, b) / (na * nb))
-
-
 class StagedFaceRecognizer:
     """
     Unified face recognizer supporting:

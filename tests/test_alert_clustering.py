@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from tests.test_web_security_and_rbac import _extract_csrf_token, _setup_and_login
+from utils import snapshot_clusters
 
 
 def test_cluster_grouping_wrong_photo_delete_and_bulk_approve(isolated_app):
@@ -144,3 +145,44 @@ def test_bulk_dismiss_and_rbac_on_cluster_routes(isolated_app):
     assert client.post("/security-alerts/bulk-approve-assign", headers={"X-CSRFToken": vtok}, json={"alert_ids": [a1]}).status_code == 403
     assert client.post("/security-alerts/snapshot/remove", headers={"X-CSRFToken": vtok}, json={"alert_id": a1}).status_code == 403
     assert client.post("/security-alerts/bulk-dismiss", headers={"X-CSRFToken": vtok}, json={"alert_ids": [a1]}).status_code == 403
+
+
+def test_bulk_routes_ignore_already_resolved_alerts(isolated_app):
+    client = isolated_app.app.test_client()
+    _setup_and_login(client)
+    a1 = isolated_app.db.record_security_alert(
+        alert_type="UNKNOWN_PERSON", severity="LOW", message="Unknown #903", track_id=903
+    )
+    isolated_app.db.dismiss_security_alert(a1, acknowledged_by="tester")
+    csrf_tok = _extract_csrf_token(client.get("/security-alerts").data)
+    headers = {"X-CSRFToken": csrf_tok}
+    before = len(isolated_app.db.get_all_employees())
+
+    resp = client.post(
+        "/security-alerts/bulk-approve-assign",
+        headers=headers,
+        json={"alert_ids": [a1], "assign_mode": "new", "name": "Should Not Exist"},
+    )
+    assert resp.status_code == 409
+    assert len(isolated_app.db.get_all_employees()) == before
+
+    d_resp = client.post("/security-alerts/bulk-dismiss", headers=headers, json={"alert_ids": [a1]})
+    assert d_resp.get_json()["dismissed_count"] == 0
+
+
+def test_clustering_matches_against_any_group_member(monkeypatch):
+    vectors = {
+        "a": np.array([1.0, 0.0], dtype=np.float32),
+        "b": np.array([0.8, 0.6], dtype=np.float32),
+        # Close to "b" but below threshold against "a" (the group's first capture).
+        "c": np.array([0.28, 0.96], dtype=np.float32),
+    }
+    monkeypatch.setattr(snapshot_clusters, "_extract_feature", lambda path, recognizer=None: ("emb", vectors[path]))
+    alerts = [
+        {"id": i, "status": "ACTIVE", "alert_type": "UNKNOWN_PERSON", "snapshot_path": p}
+        for i, p in enumerate("abc", start=1)
+    ]
+    clusters, _ = snapshot_clusters.cluster_active_identity_alerts(
+        alerts, [], resolve_path_fn=lambda p: p, build_url_fn=lambda p: f"/s/{p}", emb_threshold=0.7
+    )
+    assert [c["alert_ids"] for c in clusters] == [[1, 2, 3]]

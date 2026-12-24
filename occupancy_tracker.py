@@ -40,19 +40,6 @@ def intersect(A, B, C, D):
     return (ccw(A, C, D) != ccw(B, C, D)) and (ccw(A, B, C) != ccw(A, B, D))
 
 
-def signed_line_side(line_p1, line_p2, pt):
-    """
-    Calculate signed distance / cross-product of point relative to directed line segment P1->P2.
-    Positive: point is on the left side of the vector.
-    Negative: point is on the right side of the vector.
-    Zero: collinear.
-    """
-    x1, y1 = line_p1
-    x2, y2 = line_p2
-    px, py = pt
-    return (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)
-
-
 def compute_iou(box_a, box_b):
     """Compute Intersection over Union (IoU) between two (x1, y1, x2, y2) bounding boxes."""
     ax1, ay1, ax2, ay2 = box_a
@@ -576,12 +563,6 @@ class OccupancyTracker:
             if self.min_displacement_ratio is not None:
                 self.min_displacement_px = max(1, int(round(height * self.min_displacement_ratio)))
 
-    def set_custom_boundaries(self, entry_p1, entry_p2, exit_p1, exit_p2):
-        """Allow setting custom coordinate boundaries."""
-        with self._state_lock:
-            self.entry_line = (entry_p1, entry_p2)
-            self.exit_line = (exit_p1, exit_p2)
-
     def _db_call(self, method_name, *args, critical=False, **kwargs):
         if self.db_writer is not None:
             if critical and hasattr(self.db_writer, "enqueue_critical"):
@@ -728,10 +709,6 @@ class OccupancyTracker:
                         critical=True,
                     )
             return self.get_metrics()
-
-    def _preprocess_gray_for_recognition(self, bgr_crop):
-        """Convert crop to grayscale and apply low-light gamma + CLAHE normalization."""
-        return self.recognition_voter.preprocess_gray(bgr_crop)
 
     def _resolve_predicted_label(self, label, conf, max_conf=None):
         """Map an LBPH integer label via label_map.json to an active employee record."""
@@ -1468,7 +1445,3 @@ class OccupancyTracker:
                 self.coordinator.reset_counts()
             else:
                 self.db.reset_today_counts(site_id="local")
-
-    def reset_counters(self):
-        """Alias for reset_counts()."""
-        return self.reset_counts()

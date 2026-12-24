@@ -78,6 +78,14 @@ def _extract_feature(abs_path, recognizer=None):
     return feat
 
 
+def is_identity_alert(alert):
+    """True for an ACTIVE alert about a person's identity (the only kind bulk review may assign)."""
+    if str(alert.get("status", "")).upper() != "ACTIVE":
+        return False
+    a_type = str(alert.get("alert_type", "")).upper()
+    return a_type in ("UNKNOWN_PERSON", "MULTIPLE_ID", "SPOOF_ATTEMPT") or "UNKNOWN" in a_type
+
+
 def cluster_active_identity_alerts(
     alerts,
     pending_snapshots,
@@ -100,10 +108,7 @@ def cluster_active_identity_alerts(
 
     candidates = []
     for al in alerts or []:
-        if str(al.get("status", "")).upper() != "ACTIVE":
-            continue
-        a_type = str(al.get("alert_type", "")).upper()
-        if a_type not in ("UNKNOWN_PERSON", "MULTIPLE_ID", "SPOOF_ATTEMPT") and "UNKNOWN" not in a_type:
+        if not is_identity_alert(al):
             continue
         snap_path = al.get("snapshot_path")
         snap_url = al.get("snapshot_url") or (build_url_fn(snap_path) if snap_path else "")
@@ -126,90 +131,83 @@ def cluster_active_identity_alerts(
     grouped_ids = set()
 
     for cand in candidates:
-        placed = False
         c_feat = cand["feat"]
         c_path = cand["snapshot_path"]
         c_date = cand["alert"].get("date", "")
+        item = {
+            "alert_id": cand["alert_id"],
+            "snapshot_id": cand["snapshot_id"],
+            "snapshot_url": cand["snapshot_url"],
+            "snapshot_path": c_path,
+            "track_id": cand["alert"].get("track_id"),
+            "date": cand["alert"].get("date", ""),
+            "time": cand["alert"].get("time", ""),
+            "camera_name": cand["alert"].get("camera_name") or "Main Camera",
+            "message": cand["alert"].get("message", ""),
+        }
 
+        # Best match against any member (not just the first capture) keeps one person in one group
+        # when pose or lighting drifts between captures.
+        best_grp, best_score = None, 0.0
         for grp in clusters:
-            # Exact same snapshot path always belongs to same cluster
-            if c_path and c_path in grp["_paths"]:
-                placed = True
-            elif c_feat is not None and grp["_rep_feat"] is not None:
-                c_kind, c_vec = c_feat
-                g_kind, g_vec = grp["_rep_feat"]
-                if c_kind == g_kind == "emb" and _cosine(c_vec, g_vec) >= float(emb_threshold):
-                    placed = True
-                elif c_kind == g_kind == "hist" and c_date == grp["_date"] and _cosine(c_vec, g_vec) >= float(hist_threshold):
-                    placed = True
-
-            if placed:
-                grp["items"].append({
-                    "alert_id": cand["alert_id"],
-                    "snapshot_id": cand["snapshot_id"],
-                    "snapshot_url": cand["snapshot_url"],
-                    "snapshot_path": c_path,
-                    "track_id": cand["alert"].get("track_id"),
-                    "date": cand["alert"].get("date", ""),
-                    "time": cand["alert"].get("time", ""),
-                    "camera_name": cand["alert"].get("camera_name") or "Main Camera",
-                    "message": cand["alert"].get("message", ""),
-                })
-                grp["_paths"].add(c_path)
-                grouped_ids.add(cand["alert_id"])
+            if c_path in grp["_paths"]:
+                best_grp = grp
                 break
+            if c_feat is None:
+                continue
+            c_kind, c_vec = c_feat
+            threshold = float(emb_threshold if c_kind == "emb" else hist_threshold)
+            for m_kind, m_vec, m_date in grp["_feats"]:
+                if m_kind != c_kind or (c_kind == "hist" and m_date != c_date):
+                    continue
+                score = _cosine(c_vec, m_vec)
+                if score >= threshold and score > best_score:
+                    best_grp, best_score = grp, score
 
-        if not placed:
+        if best_grp is None:
             idx = len(clusters) + 1
-            clusters.append({
+            best_grp = {
                 "cluster_id": f"grp_{idx}",
                 "index": idx,
                 "label": f"Unknown Visitor #{idx}",
-                "_rep_feat": c_feat,
-                "_date": c_date,
-                "_paths": {c_path},
-                "items": [{
-                    "alert_id": cand["alert_id"],
-                    "snapshot_id": cand["snapshot_id"],
-                    "snapshot_url": cand["snapshot_url"],
-                    "snapshot_path": c_path,
-                    "track_id": cand["alert"].get("track_id"),
-                    "date": cand["alert"].get("date", ""),
-                    "time": cand["alert"].get("time", ""),
-                    "camera_name": cand["alert"].get("camera_name") or "Main Camera",
-                    "message": cand["alert"].get("message", ""),
-                }],
-            })
-            grouped_ids.add(cand["alert_id"])
+                "_feats": [],
+                "_paths": set(),
+                "items": [],
+            }
+            clusters.append(best_grp)
+
+        best_grp["items"].append(item)
+        best_grp["_paths"].add(c_path)
+        if c_feat is not None:
+            best_grp["_feats"].append((c_feat[0], c_feat[1], c_date))
+        grouped_ids.add(cand["alert_id"])
 
     # Enrich clusters with counts, unique preview thumbs, and optional match hint
     final_clusters = []
     for grp in clusters:
-        seen_urls = set()
-        unique_items = []
-        for it in grp["items"]:
-            unique_items.append(it)
-            if it["snapshot_url"] not in seen_urls:
-                seen_urls.add(it["snapshot_url"])
-
         suggestion = None
-        if recognizer is not None and grp["_rep_feat"] is not None and grp["_rep_feat"][0] == "emb":
+        embeddings = [vec for kind, vec, _ in grp["_feats"] if kind == "emb"]
+        if recognizer is not None and embeddings and getattr(recognizer, "_gallery", None):
             try:
-                if getattr(recognizer, "_gallery", None):
-                    p_type, pid, pname, sim = recognizer.match_embedding(grp["_rep_feat"][1])
-                    if p_type == "KNOWN" and pid and pid != "UNKNOWN":
-                        suggestion = {"employee_id": pid, "name": pname, "similarity": round(float(sim), 3)}
+                best = None
+                for vec in embeddings:
+                    p_type, pid, pname, sim = recognizer.match_embedding(vec)
+                    if p_type == "KNOWN" and pid and pid != "UNKNOWN" and (best is None or sim > best[2]):
+                        best = (pid, pname, sim)
+                if best is not None:
+                    suggestion = {"employee_id": best[0], "name": best[1], "similarity": round(float(best[2]), 3)}
             except Exception as exc:
                 log.debug("Cluster match hint lookup failed: %s", exc, exc_info=True)
 
+        items = grp["items"]
         final_clusters.append({
             "cluster_id": grp["cluster_id"],
             "index": grp["index"],
             "label": grp["label"],
-            "count": len(unique_items),
-            "alert_ids": [it["alert_id"] for it in unique_items],
-            "representative": unique_items[0],
-            "captures": unique_items,
+            "count": len(items),
+            "alert_ids": [it["alert_id"] for it in items],
+            "representative": items[0],
+            "captures": items,
             "suggestion": suggestion,
         })
 

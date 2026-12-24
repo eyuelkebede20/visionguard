@@ -187,9 +187,15 @@ class MultiCameraManager:
         inf_cfg = inf_cfg or self.settings.get("inference", {})
         if self.shared_engine is None:
             self.shared_engine = self._build_engine(inf_cfg)
+            cam_cfg = self.settings.get("camera", {})
+            try:
+                self.shared_engine.warmup(cam_cfg.get("frame_width", 1040), cam_cfg.get("frame_height", 560))
+            except Exception:
+                log.warning("Inference warmup failed; first frames will be slow", exc_info=True)
         if self.shared_face_recognizer is None:
             try:
                 self.shared_face_recognizer = StagedFaceRecognizer(self.db, settings=self.settings)
+                self.shared_face_recognizer.extract_embedding(np.zeros((160, 160, 3), dtype=np.uint8))
             except Exception as exc:
                 log.warning("Shared StagedFaceRecognizer initialization warning: %s", exc, exc_info=True)
                 self.shared_face_recognizer = None

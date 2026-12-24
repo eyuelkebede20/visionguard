@@ -16,7 +16,7 @@ from flask import (
 
 from blueprints import bind_routes
 from database.db_manager import DuplicatePersonError
-from utils.snapshot_clusters import cluster_active_identity_alerts
+from utils.snapshot_clusters import cluster_active_identity_alerts, is_identity_alert
 
 
 def _security_alerts_view():
@@ -61,8 +61,12 @@ def _security_alerts_view():
         m.app.logger.debug("Cluster recognizer init fallback: %s", exc)
         cluster_rec = None
 
+    active_alerts = [
+        {**dict(a), "snapshot_url": m._build_snapshot_url(a.get("snapshot_path"))}
+        for a in m.db.get_security_alerts(status="ACTIVE", limit=500)
+    ]
     alert_clusters, grouped_alert_ids = cluster_active_identity_alerts(
-        alerts=enriched_alerts,
+        alerts=active_alerts,
         pending_snapshots=pending_snapshots,
         resolve_path_fn=m._resolve_snapshot_file_path,
         build_url_fn=m._build_snapshot_url,
@@ -243,37 +247,55 @@ def _dismiss_alert(alert_id):
     return redirect(url_for("security_alerts"))
 
 
-def _bulk_approve_assign_alerts():
-    import app as m
-
-    payload = request.get_json(silent=True) or {}
-    if payload:
-        raw_ids = payload.get("alert_ids") or []
-        form_data = payload
-    else:
-        raw_ids = request.form.getlist("alert_ids")
-        if len(raw_ids) == 1 and "," in str(raw_ids[0]):
-            raw_ids = [x.strip() for x in str(raw_ids[0]).split(",") if x.strip()]
-        form_data = request.form
-
+def _parse_alert_ids(raw_ids):
+    """Return unique integer alert ids from a list (or single comma-separated string), ignoring junk."""
+    if not isinstance(raw_ids, list):
+        return []
+    if len(raw_ids) == 1 and "," in str(raw_ids[0]):
+        raw_ids = str(raw_ids[0]).split(",")
     alert_ids = []
     for x in raw_ids:
         try:
             aid = int(x)
-            if aid not in alert_ids:
-                alert_ids.append(aid)
         except (TypeError, ValueError):
             continue
+        if aid not in alert_ids:
+            alert_ids.append(aid)
+    return alert_ids
 
+
+def _dismiss_pending_snapshots(m, snapshot_paths):
+    wanted = {str(p).strip() for p in snapshot_paths if p}
+    if not wanted:
+        return
+    for s in m.db.get_pending_snapshots(status="PENDING"):
+        if str(s.get("snapshot_path") or "").strip() in wanted:
+            m.db.resolve_pending_snapshot(s["id"], new_status="DISMISSED")
+
+
+def _bulk_approve_assign_alerts():
+    import app as m
+
+    payload = request.get_json(silent=True) or {}
+    form_data = payload or request.form
+    alert_ids = _parse_alert_ids(payload.get("alert_ids") if payload else request.form.getlist("alert_ids"))
     if not alert_ids:
         return jsonify({"ok": False, "error": "Select at least one photo/alert to approve and assign."}), 400
 
+    # Validate before creating anyone, so a stale page cannot leave an orphan employee behind
+    # or resurrect photos an operator already dismissed.
+    alerts = [al for al in (m.db.get_security_alert(aid) for aid in alert_ids) if al and is_identity_alert(al)]
+    if not alerts:
+        return jsonify({"ok": False, "error": "Those alerts were already resolved. Reload the page."}), 409
+
+    snapshots = {al["id"]: m._resolve_snapshot_file_path(al.get("snapshot_path")) for al in alerts}
+    if any(snapshots.values()):
+        ok_store, store_err = m._check_persistent_biometric_storage()
+        if not ok_store:
+            return jsonify({"ok": False, "error": store_err}), 400
+
     try:
-        target_emp, _, _, _ = m._assign_snapshot_to_employee(
-            abs_snap=None,
-            form_data=form_data,
-            file_tag="bulk",
-        )
+        target_emp, _, _, _ = m._assign_snapshot_to_employee(abs_snap=None, form_data=form_data, file_tag="bulk")
     except (DuplicatePersonError, ValueError, LookupError) as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
 
@@ -284,23 +306,23 @@ def _bulk_approve_assign_alerts():
 
     seen_paths = set()
     saved_photos = 0
+    skipped_no_face = 0
     resolved_count = 0
-    note = f"Bulk approved & assigned ({len(alert_ids)} alerts) to {emp_name} ({emp_id})"
+    note = f"Bulk approved & assigned ({len(alerts)} alerts) to {emp_name} ({emp_id})"
 
-    for aid in alert_ids:
-        al = m.db.get_security_alert(aid)
-        if not al:
-            continue
-        snap_rel = al.get("snapshot_path")
-        abs_snap = m._resolve_snapshot_file_path(snap_rel)
+    for al in alerts:
+        aid = al["id"]
+        abs_snap = snapshots[aid]
         if abs_snap and abs_snap not in seen_paths and saved_photos < 15:
             seen_paths.add(abs_snap)
-            if m._save_snapshot_face_for_training(abs_snap, dest_dir, file_tag=f"bulk_{aid}"):
+            if m._save_snapshot_face_for_training(abs_snap, dest_dir, file_tag=f"bulk_{aid}", require_face=True):
                 saved_photos += 1
+            else:
+                skipped_no_face += 1
 
         if m.db.mark_alert_and_snapshot_assigned(
             alert_id=aid,
-            snapshot_path=snap_rel,
+            snapshot_path=al.get("snapshot_path"),
             acknowledged_by=actor,
             assignment_note=note,
         ):
@@ -320,25 +342,29 @@ def _bulk_approve_assign_alerts():
 
     retrain_ok, retrain_msg = (True, "")
     if saved_photos > 0:
+        if hasattr(m.db, "record_employee_consent"):
+            m.db.record_employee_consent(emp_id)
         retrain_ok, retrain_msg = m._safe_retrain_face_model()
 
     m._audit(
         "ALERTS_BULK_APPROVED_ASSIGNED",
         target=emp_id,
-        details=f"alerts={resolved_count}, photos_saved={saved_photos}, retrained={retrain_ok}",
+        details=f"alerts={resolved_count}, photos_saved={saved_photos}, no_face={skipped_no_face}, retrained={retrain_ok}",
     )
+    message = f"Bulk approved {resolved_count} alert(s) -> {emp_name} ({emp_id}) with {saved_photos} face sample(s)"
+    if skipped_no_face:
+        message += f", {skipped_no_face} photo(s) without a clear face not used for training"
+    if not retrain_ok:
+        message += f" ({retrain_msg})"
     return jsonify({
         "ok": True,
         "employee_id": emp_id,
         "name": emp_name,
         "resolved_count": resolved_count,
         "saved_photos": saved_photos,
+        "skipped_no_face": skipped_no_face,
         "retrain_ok": retrain_ok,
-        "message": (
-            f"Bulk approved {resolved_count} alert(s) -> {emp_name} ({emp_id}) "
-            f"with {saved_photos} face sample(s)"
-            + (" and updated recognizer." if retrain_ok else f" ({retrain_msg}).")
-        ),
+        "message": message + ".",
     })
 
 
@@ -359,10 +385,7 @@ def _remove_snapshot_from_cluster():
     snap_rel = al.get("snapshot_path")
     m.db.dismiss_security_alert(alert_id, acknowledged_by=actor)
 
-    if snap_rel:
-        for s in m.db.get_pending_snapshots(status="PENDING"):
-            if str(s.get("snapshot_path") or "").strip() == str(snap_rel).strip():
-                m.db.resolve_pending_snapshot(s["id"], new_status="DISMISSED")
+    _dismiss_pending_snapshots(m, [snap_rel])
 
     deleted_file = False
     abs_snap = m._resolve_snapshot_file_path(snap_rel)
@@ -394,16 +417,18 @@ def _bulk_dismiss_alerts():
     import app as m
 
     payload = request.get_json(silent=True) or {}
-    raw_ids = payload.get("alert_ids") or []
     actor = session.get("username", "Security Admin")
     dismissed = 0
-    for x in raw_ids:
-        try:
-            aid = int(x)
-        except (TypeError, ValueError):
+    paths = []
+    for aid in _parse_alert_ids(payload.get("alert_ids")):
+        al = m.db.get_security_alert(aid)
+        # Leave already-resolved alerts alone so their assignment history is not overwritten.
+        if not al or str(al.get("status", "")).upper() != "ACTIVE":
             continue
         if m.db.dismiss_security_alert(aid, acknowledged_by=actor):
             dismissed += 1
+            paths.append(al.get("snapshot_path"))
+    _dismiss_pending_snapshots(m, paths)
     m._audit("ALERTS_BULK_DISMISSED", target="cluster", details=f"dismissed={dismissed}")
     return jsonify({"ok": True, "dismissed_count": dismissed})
 
