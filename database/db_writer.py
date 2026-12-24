@@ -123,9 +123,6 @@ class DbWriter:
             raise result_box["error"]
         return result_box.get("value")
 
-    def pending_count(self):
-        return self._queue.qsize()
-
     def flush(self, timeout=5.0):
         """Wait until all currently queued operations finish."""
         if self._thread is None or not self._thread.is_alive():

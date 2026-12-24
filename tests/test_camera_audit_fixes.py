@@ -280,6 +280,7 @@ def test_anti_spoofing_gates_attendance_and_autocollect_and_tracks_metadata(tmp_
         face_db_dir=str(face_dir),
     )
     tracker.auto_collect_enabled = True
+    tracker.detection_target_mode = "face_and_body"  # independent of the local settings.yaml
 
     try:
         # Pretend face recognizer matched Emp001 with high confidence

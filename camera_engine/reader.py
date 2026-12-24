@@ -300,8 +300,10 @@ class CameraReader:
     def _run(self):
         self._open_source()
         is_file_source = isinstance(self.source, str) and os.path.isfile(self.source)
+        file_interval, file_skip = self._file_pacing() if is_file_source else (0.0, 0)
 
         while not self._stop_event.is_set():
+            loop_started = time.perf_counter()
             if self._cap is None or not self._cap.isOpened():
                 self.status = "RECONNECTING"
                 self.reconnect_count += 1
@@ -320,6 +322,10 @@ class CameraReader:
             if pending_frame is not None:
                 ok, frame = True, pending_frame
             else:
+                if file_skip and not self.using_simulated and self._cap is not None:
+                    # grab() advances without the colour conversion and copy of a full read().
+                    for _ in range(file_skip):
+                        self._cap.grab()
                 ok, frame = self._cap.read() if self._cap is not None else (False, None)
             if not ok or frame is None:
                 if is_file_source and not self.using_simulated:
@@ -351,8 +357,20 @@ class CameraReader:
                 self._last_frame_ts = now
                 self._fps_times.append(now)
 
-            if self.using_simulated or is_file_source:
+            if self.using_simulated:
                 self._stop_event.wait(0.03)
+            elif is_file_source:
+                # Play at the file's own speed, not as fast (or slow) as decoding allows.
+                self._stop_event.wait(max(0.005, file_interval - (time.perf_counter() - loop_started)))
+
+    def _file_pacing(self, max_publish_fps=15.0):
+        """Return (seconds per published frame, source frames to skip) for real-time file replay."""
+        get = getattr(self._cap, "get", None)
+        src_fps = float(get(cv2.CAP_PROP_FPS) or 0.0) if get else 0.0
+        if not 1.0 <= src_fps <= 240.0:
+            src_fps = 30.0
+        step = max(1, int(round(src_fps / max_publish_fps)))
+        return step / src_fps, step - 1
 
     def get_latest_frame(self):
         """Return (frame_copy_or_None, seq, timestamp)."""

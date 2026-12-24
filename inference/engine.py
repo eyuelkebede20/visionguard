@@ -68,9 +68,14 @@ class InferenceEngine:
             log.debug("CUDA cache clear skipped", exc_info=True)
 
     def warmup(self, width=640, height=480):
-        """Run a single dummy inference so weights/CUDA kernels initialize upfront."""
+        """Run one dummy tracked inference so weights/CUDA kernels initialize upfront.
+
+        The first CUDA call can take tens of seconds; without this it stalls the first live frames.
+        """
         dummy = np.zeros((int(height), int(width), 3), dtype=np.uint8)
-        return self.predict(dummy, imgsz=self.imgsz)
+        result = self.track(dummy, tracker_key="__warmup__")
+        self._trackers_by_key.pop("__warmup__", None)
+        return result
 
     def _run_with_oom_fallback(self, fn, imgsz):
         active_imgsz = int(imgsz)

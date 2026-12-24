@@ -140,13 +140,33 @@
     </div>
     <div class="p-3">
       {% if clusters %}
+        {% if can_manage_alerts|default(True) %}
+          <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+            <div class="form-check mb-0 me-auto">
+              <input class="form-check-input" type="checkbox" id="clusterSelectAllGroups" />
+              <label class="form-check-label small fw-semibold" for="clusterSelectAllGroups">
+                Select all groups (<span id="clusterSelectedGroupCount">0</span> selected)
+              </label>
+            </div>
+            <button type="button" class="btn btn-sm btn-success" id="clusterAssignSelectedBtn" disabled
+                    title="Combine the selected groups (same person) and assign them together">
+              <i class="fa-solid fa-object-group me-1"></i>Assign Selected
+            </button>
+            <button type="button" class="btn btn-sm btn-outline-secondary" id="clusterDismissSelectedBtn" disabled>
+              <i class="fa-solid fa-xmark me-1"></i>Dismiss Selected
+            </button>
+          </div>
+        {% endif %}
         <div class="row g-3" id="clusterCardsRow">
           {% for grp in clusters %}
             <div class="col-12 col-md-6" data-cluster-card="{{ grp.cluster_id }}">
               <div class="border rounded-3 p-3 h-100 d-flex flex-column justify-content-between bg-body-tertiary">
                 <div>
                   <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
-                    <div class="min-w-0">
+                    {% if can_manage_alerts|default(True) %}
+                      <input class="form-check-input flex-shrink-0" type="checkbox" data-cluster-select="{{ grp.cluster_id }}" aria-label="Select {{ grp.label }}" />
+                    {% endif %}
+                    <div class="min-w-0 me-auto">
                       <div class="fw-bold text-truncate">{{ grp.label }}</div>
                       <div class="small text-body-secondary text-truncate">
                         {{ grp.representative.camera_name }} &middot; {{ grp.representative.date }} {{ grp.representative.time }}
@@ -724,7 +744,10 @@
                   <span class="small fw-semibold">
                     Captured Photos (<span id="clusterKeptCount" class="text-success fw-bold">0</span> selected)
                   </span>
-                  <button type="button" id="clusterSelectAllBtn" class="btn btn-sm btn-outline-secondary py-0 px-2">Select All</button>
+                  <div class="d-flex gap-1">
+                    <button type="button" id="clusterSelectAllBtn" class="btn btn-sm btn-outline-secondary py-0 px-2">Select All</button>
+                    <button type="button" id="clusterSelectNoneBtn" class="btn btn-sm btn-outline-secondary py-0 px-2">Select None</button>
+                  </div>
                 </div>
                 <div id="clusterGalleryGrid" class="cluster-thumb-grid"></div>
               </div>

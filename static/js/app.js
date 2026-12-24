@@ -1720,7 +1720,6 @@
       const imgMetaEl = document.getElementById("clusterViewerImgMeta");
       const galleryGrid = document.getElementById("clusterGalleryGrid");
       const keptCountEl = document.getElementById("clusterKeptCount");
-      const submitCountEl = document.getElementById("clusterSubmitCount");
       const prevBtn = document.getElementById("clusterPrevImgBtn");
       const nextBtn = document.getElementById("clusterNextImgBtn");
       const zoomBtn = document.getElementById("clusterZoomBtn");
@@ -1754,6 +1753,8 @@
 
       const updateKeptCounters = () => {
         if (keptCountEl) keptCountEl.textContent = String(keptIds.size);
+        // Looked up each time: the submit button's markup is rebuilt after a failed request.
+        const submitCountEl = document.getElementById("clusterSubmitCount");
         if (submitCountEl) submitCountEl.textContent = String(keptIds.size);
         if (bulkSubmitBtn) bulkSubmitBtn.disabled = keptIds.size === 0;
       };
@@ -1788,8 +1789,15 @@
         }
       };
 
+      // Card thumbnails and counts are server-rendered, so reload once review ends if anything was deleted.
+      let photosRemoved = false;
+      clusterModalEl.addEventListener("hidden.bs.modal", () => {
+        if (photosRemoved) window.location.reload();
+      });
+
       const removePhotoFromCluster = async (alertId) => {
         if (!activeCluster) return;
+        if (!window.confirm("Delete this photo? Its alert is dismissed and this cannot be undone.")) return;
         try {
           const resp = await fetch("/security-alerts/snapshot/remove", {
             method: "POST",
@@ -1802,6 +1810,10 @@
           const data = await resp.json();
           if (!resp.ok || !data.ok) throw new Error(data.error || "Unable to remove image.");
 
+          photosRemoved = true;
+          clusterMap.forEach((c) => {
+            c.captures = c.captures.filter((it) => it.alert_id !== alertId);
+          });
           activeCluster.captures = activeCluster.captures.filter((it) => it.alert_id !== alertId);
           keptIds.delete(alertId);
 
@@ -1944,6 +1956,15 @@
         });
       }
 
+      const selectNoneBtn = document.getElementById("clusterSelectNoneBtn");
+      if (selectNoneBtn) {
+        selectNoneBtn.addEventListener("click", () => {
+          keptIds.clear();
+          renderGalleryGrid();
+          updateKeptCounters();
+        });
+      }
+
       document.addEventListener("keydown", (e) => {
         if (!clusterModalEl.classList.contains("show")) return;
         if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
@@ -1951,69 +1972,122 @@
         else if (e.key === "ArrowRight" && nextBtn) nextBtn.click();
       });
 
+      const openReview = (grp, startIdx) => {
+        if (!grp || !grp.captures.length) return;
+        activeCluster = grp;
+        activeIndex = startIdx;
+        keptIds.clear();
+        grp.captures.forEach((it) => keptIds.add(it.alert_id));
+
+        const hasExisting = Boolean(modeExisting && !modeExisting.disabled);
+        const suggestedId = grp.suggestion?.employee_id || "";
+        if (suggBanner) {
+          suggBanner.textContent = suggestedId
+            ? `AI Suggestion: ${grp.suggestion.name} (${grp.suggestion.score_pct || 0}% match)`
+            : "";
+          suggBanner.classList.toggle("d-none", !suggestedId);
+        }
+        const mode = hasExisting ? "existing" : "new";
+        if (modeExisting) modeExisting.checked = mode === "existing";
+        if (modeNew) modeNew.checked = mode === "new";
+        syncBulkMode(mode);
+        if (existingSel) existingSel.value = hasExisting ? suggestedId : "";
+
+        renderGalleryGrid();
+        renderViewerItem();
+        updateKeptCounters();
+        bootstrap.Modal.getOrCreateInstance(clusterModalEl).show();
+      };
+
       document.querySelectorAll("[data-open-cluster]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          const cid = btn.getAttribute("data-open-cluster");
           const startIdx = parseInt(btn.getAttribute("data-start-index") || "0", 10) || 0;
-          const grp = clusterMap.get(cid);
-          if (!grp || !grp.captures.length) return;
-
-          activeCluster = grp;
-          activeIndex = startIdx;
-          keptIds.clear();
-          grp.captures.forEach((it) => keptIds.add(it.alert_id));
-
-          if (suggBanner) {
-            if (grp.suggestion && grp.suggestion.employee_id) {
-              suggBanner.textContent = `AI Suggestion: ${grp.suggestion.name} (${grp.suggestion.score_pct || 0}% match)`;
-              suggBanner.classList.remove("d-none");
-              if (modeExisting && !modeExisting.disabled && existingSel) {
-                modeExisting.checked = true;
-                syncBulkMode("existing");
-                existingSel.value = grp.suggestion.employee_id;
-              }
-            } else {
-              suggBanner.classList.add("d-none");
-              const defMode = modeExisting && !modeExisting.disabled ? "existing" : "new";
-              if (modeExisting) modeExisting.checked = defMode === "existing";
-              if (modeNew) modeNew.checked = defMode === "new";
-              syncBulkMode(defMode);
-              if (existingSel) existingSel.value = "";
-            }
-          }
-
-          renderGalleryGrid();
-          renderViewerItem();
-          updateKeptCounters();
-          bootstrap.Modal.getOrCreateInstance(clusterModalEl).show();
+          openReview(clusterMap.get(btn.getAttribute("data-open-cluster")), startIdx);
         });
       });
+
+      const dismissGroups = async (groups, btn) => {
+        const ids = groups.flatMap((g) => g.captures.map((it) => it.alert_id));
+        if (!ids.length) return;
+        const what = groups.length === 1 ? groups[0].label : `${groups.length} groups`;
+        if (!window.confirm(`Dismiss ${ids.length} alert(s) in ${what}?`)) return;
+        btn.disabled = true;
+        try {
+          const resp = await fetch("/security-alerts/bulk-dismiss", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-CSRFToken": getCsrfToken(),
+            },
+            body: JSON.stringify({ alert_ids: ids }),
+          });
+          const data = await resp.json();
+          if (!resp.ok || !data.ok) throw new Error("Dismiss failed.");
+          showToast(`Dismissed ${data.dismissed_count} alert(s).`, "info");
+          setTimeout(() => window.location.reload(), 600);
+        } catch (err) {
+          showToast(err.message || "Error dismissing group.", "danger");
+          btn.disabled = false;
+        }
+      };
 
       document.querySelectorAll("[data-cluster-dismiss]").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          const cid = btn.getAttribute("data-cluster-dismiss");
-          const grp = clusterMap.get(cid);
-          if (!grp || !grp.captures.length) return;
-          btn.disabled = true;
-          try {
-            const resp = await fetch("/security-alerts/bulk-dismiss", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "X-CSRFToken": getCsrfToken(),
-              },
-              body: JSON.stringify({ alert_ids: grp.captures.map((it) => it.alert_id) }),
-            });
-            const data = await resp.json();
-            if (!resp.ok || !data.ok) throw new Error("Dismiss failed.");
-            showToast(`Dismissed ${data.dismissed_count} alert(s) in ${grp.label}.`, "info");
-            setTimeout(() => window.location.reload(), 600);
-          } catch (err) {
-            showToast(err.message || "Error dismissing group.", "danger");
-            btn.disabled = false;
-          }
+        btn.addEventListener("click", () => {
+          const grp = clusterMap.get(btn.getAttribute("data-cluster-dismiss"));
+          if (grp) dismissGroups([grp], btn);
         });
       });
+
+      // Multi-group selection: merge or dismiss several groups in one step.
+      const groupBoxes = Array.from(document.querySelectorAll("[data-cluster-select]"));
+      const allGroupsBox = document.getElementById("clusterSelectAllGroups");
+      const assignSelectedBtn = document.getElementById("clusterAssignSelectedBtn");
+      const dismissSelectedBtn = document.getElementById("clusterDismissSelectedBtn");
+      const selectedGroups = () =>
+        groupBoxes
+          .filter((box) => box.checked)
+          .map((box) => clusterMap.get(box.getAttribute("data-cluster-select")))
+          .filter((g) => g && g.captures.length);
+
+      const syncGroupSelection = () => {
+        const count = selectedGroups().length;
+        const countEl = document.getElementById("clusterSelectedGroupCount");
+        if (countEl) countEl.textContent = String(count);
+        if (assignSelectedBtn) assignSelectedBtn.disabled = count === 0;
+        if (dismissSelectedBtn) dismissSelectedBtn.disabled = count === 0;
+        if (allGroupsBox) {
+          allGroupsBox.checked = count > 0 && count === groupBoxes.length;
+          allGroupsBox.indeterminate = count > 0 && count < groupBoxes.length;
+        }
+      };
+
+      groupBoxes.forEach((box) => box.addEventListener("change", syncGroupSelection));
+      if (allGroupsBox) {
+        allGroupsBox.addEventListener("change", () => {
+          groupBoxes.forEach((box) => (box.checked = allGroupsBox.checked));
+          syncGroupSelection();
+        });
+      }
+      if (assignSelectedBtn) {
+        assignSelectedBtn.addEventListener("click", () => {
+          const groups = selectedGroups();
+          if (!groups.length) return;
+          // Pre-fill a suggestion only when every suggested group agrees on the same person.
+          const hints = groups.map((g) => g.suggestion).filter(Boolean);
+          const agreed = new Set(hints.map((h) => h.employee_id)).size === 1;
+          openReview(
+            {
+              cluster_id: "selected",
+              captures: groups.flatMap((g) => g.captures),
+              suggestion: agreed ? hints[0] : null,
+            },
+            0
+          );
+        });
+      }
+      if (dismissSelectedBtn) {
+        dismissSelectedBtn.addEventListener("click", () => dismissGroups(selectedGroups(), dismissSelectedBtn));
+      }
 
       if (bulkForm) {
         bulkForm.addEventListener("submit", async (e) => {
@@ -2049,6 +2123,7 @@
             const data = await resp.json();
             if (!resp.ok || !data.ok) throw new Error(data.error || "Bulk assignment failed.");
             showToast(data.message || "Bulk approved and assigned!", "success");
+            photosRemoved = false;
             setTimeout(() => window.location.reload(), 700);
           } catch (err) {
             showToast(err.message || "Bulk assignment failed.", "danger");

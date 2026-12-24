@@ -25,16 +25,6 @@ ROOT_DB_PATH = os.path.join(APP_DIR, "database", "system.db")
 DEFAULT_DB_PATH = ROOT_DB_PATH
 
 
-def get_app_dir() -> str:
-    """Return the absolute path to AI_Human_Recognition_System."""
-    return APP_DIR
-
-
-def get_project_root() -> str:
-    """Return the absolute path to the project root (AI_Human_Recognition_System)."""
-    return PROJECT_ROOT
-
-
 def get_db_path() -> str:
     """Return the absolute path to the SQLite database regardless of CWD."""
     env_path = os.environ.get("OCCUPANCY_DB_PATH")

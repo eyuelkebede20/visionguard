@@ -9,7 +9,7 @@ markers = [
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-exclude = [".venv", "venv", "models/recognition/real_time_recognition.py", "models/recognition/test_face_detector.py", "registration/face_recognition_test.py"]
+exclude = [".venv", "venv", "models/recognition/real_time_recognition.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B"]
@@ -25,6 +25,4 @@ exclude = [
     "^\\.venv/",
     "^venv/",
     "^models/recognition/real_time_recognition\\.py$",
-    "^models/recognition/test_face_detector\\.py$",
-    "^registration/face_recognition_test\\.py$",
 ]
