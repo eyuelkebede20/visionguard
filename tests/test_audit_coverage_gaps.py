@@ -3,6 +3,7 @@
 import os
 import sys
 import time
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -246,7 +247,14 @@ def test_hard_vram_admission_cap_steps_excess_cameras_to_cpu(tmp_path, monkeypat
         assert t0.engine is mgr.shared_engine
         assert t1.engine.device == "cpu"
         assert t1.engine.half is False
-        assert t1.engine is mgr._shared_cpu_engine
+
+        # Without a real GPU (CI) the shared engine is already on CPU and gets reused,
+        # so fake a GPU engine to check the step-down on any machine.
+        cpu_engine = object()
+        mgr.shared_engine = SimpleNamespace(device="cuda:0")
+        mgr._shared_cpu_engine = None
+        monkeypatch.setattr(mgr, "_build_engine", lambda *args, **kwargs: cpu_engine)
+        assert mgr._resolve_camera_compute(1, params) == ("cpu", False, cpu_engine)
     finally:
         mgr.shutdown()
 

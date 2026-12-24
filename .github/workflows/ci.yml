@@ -21,6 +21,8 @@ jobs:
           pip check
           pip uninstall -y opencv-python || true
           pip install --force-reinstall --no-deps "opencv-contrib-python>=4.10.0"
+      - name: Download face models
+        run: python tools/download_face_models.py
       - name: Compile check
         run: python -m compileall -q app.py wsgi.py edge_sync.py occupancy_tracker.py database models registration utils tests
       - name: Lint with ruff
