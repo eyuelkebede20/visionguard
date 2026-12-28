@@ -186,3 +186,83 @@ def test_clustering_matches_against_any_group_member(monkeypatch):
         alerts, [], resolve_path_fn=lambda p: p, build_url_fn=lambda p: f"/s/{p}", emb_threshold=0.7
     )
     assert [c["alert_ids"] for c in clusters] == [[1, 2, 3]]
+
+
+def test_bulk_and_list_view_sync_non_photo_alerts_and_acknowledge(isolated_app):
+    client = isolated_app.app.test_client()
+    _setup_and_login(client)
+
+    a_multi = isolated_app.db.record_security_alert(
+        alert_type="MULTIPLE_ID",
+        severity="HIGH",
+        message="Duplicate identity Emp001 on multiple tracks",
+        track_id=501,
+        camera_id="cam_0",
+        camera_name="Main Entrance",
+    )
+    a_cam = isolated_app.db.record_security_alert(
+        alert_type="CAMERA_OFFLINE",
+        severity="MEDIUM",
+        message="Camera offline",
+        camera_id="cam_0",
+        camera_name="Main Entrance",
+    )
+
+    page = client.get("/security-alerts")
+    assert page.status_code == 200
+    html = page.get_data(as_text=True)
+    # Bulk View includes non-photo active alerts and matches List View active count (2)
+    assert "nonPhotoGroupsSection" in html
+    assert 'id="alertsBulkViewCountBadge">2<' in html
+    assert 'id="alertsListViewCountBadge">2<' in html
+
+    csrf_tok = _extract_csrf_token(page.data)
+    ack_resp = client.post(
+        "/security-alerts/bulk-acknowledge",
+        headers={"X-CSRFToken": csrf_tok},
+        json={"alert_ids": [a_multi, a_cam]},
+    )
+    assert ack_resp.status_code == 200
+    assert ack_resp.get_json()["acknowledged_count"] == 2
+    assert isolated_app.db.get_security_alert(a_multi)["status"] == "ACKNOWLEDGED"
+    assert isolated_app.db.get_security_alert(a_cam)["status"] == "ACKNOWLEDGED"
+
+    # Both Bulk View and List View badges now show 0 active alerts
+    after_html = client.get("/security-alerts").get_data(as_text=True)
+    assert 'id="alertsBulkViewCountBadge">0<' in after_html
+    assert 'id="alertsListViewCountBadge">0<' in after_html
+    assert "nonPhotoGroupsSection" not in after_html
+
+
+def test_multiple_id_alert_captures_snapshot_crop(tmp_path):
+    from inference.recognition_voter import RecognitionVoter
+    from occupancy_tracker import TrackState
+
+    recorded = []
+
+    class FakeDb:
+        def record_security_alert(self, **kwargs):
+            recorded.append(kwargs)
+
+    saved = []
+
+    def fake_save_crop(frame, bbox, track_id, prefix="alert", async_write=False):
+        out = tmp_path / f"{prefix}_{track_id}.jpg"
+        cv2.imwrite(str(out), frame)
+        saved.append(str(out))
+        return str(out)
+
+    voter = RecognitionVoter(db=FakeDb(), save_alert_crop_fn=fake_save_crop)
+    track = TrackState(42, (50, 50))
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    voter._emit_multiple_id_alert(
+        track,
+        message="Duplicate identity",
+        details="Tracks #42, #41",
+        frame=frame,
+        bbox=(10, 10, 90, 90),
+    )
+    assert len(recorded) == 1
+    assert recorded[0]["alert_type"] == "MULTIPLE_ID"
+    assert recorded[0]["snapshot_path"] == saved[0]
+    assert os.path.isfile(saved[0])

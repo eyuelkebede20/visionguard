@@ -65,6 +65,7 @@ class RecognitionVoter:
         db_writer=None,
         db_call=None,
         save_pending_snapshot_fn=None,
+        save_alert_crop_fn=None,
         enqueue_image_write_fn=None,
     ):
         self.db = db
@@ -92,6 +93,7 @@ class RecognitionVoter:
         self.db_writer = db_writer
         self._db_call = db_call or self._default_db_call
         self._save_pending_snapshot_fn = save_pending_snapshot_fn
+        self._save_alert_crop_fn = save_alert_crop_fn
         self._enqueue_image_write_fn = enqueue_image_write_fn
 
         self._last_auto_collect_ts = {}
@@ -319,23 +321,33 @@ class RecognitionVoter:
                     log.warning("[%s] Failed recording SPOOF_SUSPECTED alert", self.camera_id, exc_info=True)
         return False
 
-    def _emit_multiple_id_alert(self, track, message, details):
+    def _emit_multiple_id_alert(self, track, message, details, frame=None, bbox=None, async_write=False):
         if getattr(track, "multiple_id_alerted", False):
             return
         track.multiple_id_alerted = True
         if not hasattr(self.db, "record_security_alert"):
             return
+        snap_path = None
+        if frame is not None and bbox is not None and self._save_alert_crop_fn is not None:
+            try:
+                snap_path = self._save_alert_crop_fn(
+                    frame, bbox, track.track_id, prefix="multiple_id", async_write=async_write
+                )
+            except Exception:
+                log.debug("[%s] Failed capturing MULTIPLE_ID snapshot", self.camera_id, exc_info=True)
         try:
-            self._db_call(
-                "record_security_alert",
-                alert_type="MULTIPLE_ID",
-                severity="HIGH",
-                message=message,
-                track_id=track.track_id,
-                details=details,
-                camera_id=self.camera_id,
-                camera_name=self.camera_name,
-            )
+            alert_kwargs = {
+                "alert_type": "MULTIPLE_ID",
+                "severity": "HIGH",
+                "message": message,
+                "track_id": track.track_id,
+                "details": details,
+                "camera_id": self.camera_id,
+                "camera_name": self.camera_name,
+            }
+            if snap_path is not None:
+                alert_kwargs["snapshot_path"] = snap_path
+            self._db_call("record_security_alert", **alert_kwargs)
         except Exception:
             log.warning("[%s] Failed recording MULTIPLE_ID alert", self.camera_id, exc_info=True)
 
@@ -525,6 +537,9 @@ class RecognitionVoter:
                 track,
                 message=f"Conflicting face identities detected on Track #{track.track_id}",
                 details=f"Candidate IDs: {', '.join(sorted(vote_counts.keys()))}",
+                frame=frame,
+                bbox=bbox,
+                async_write=async_write,
             )
 
         best_id, best_count = vote_counts.most_common(1)[0]
@@ -551,6 +566,9 @@ class RecognitionVoter:
                         message=f"Duplicate identity {best_id} ({best_name}) on multiple tracks",
                         details=f"Tracks claiming {best_id}: #{track.track_id}, "
                         + ", ".join(f"#{tid}" for tid in dup_tracks),
+                        frame=frame,
+                        bbox=bbox,
+                        async_write=async_write,
                     )
 
             was_inside = track.state == "INSIDE" and track.has_entered

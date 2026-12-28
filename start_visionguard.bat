@@ -73,6 +73,19 @@ echo.
 exit /b 0
 
 :args_done
+for /f "delims=0123456789" %%A in ("%APP_PORT%") do (
+    echo [ERROR] Invalid port number: %APP_PORT%
+    goto fail
+)
+if %APP_PORT% LSS 1 (
+    echo [ERROR] Port number must be between 1 and 65535.
+    goto fail
+)
+if %APP_PORT% GTR 65535 (
+    echo [ERROR] Port number must be between 1 and 65535.
+    goto fail
+)
+
 echo ======================================================================
 echo VISIONGUARD AI - WINDOWS ONE-CLICK SETUP ^& LAUNCHER
 echo ======================================================================
@@ -82,6 +95,13 @@ if errorlevel 1 (
     echo [ERROR] Windows PowerShell is required but was not found in PATH.
     goto fail
 )
+
+if not exist "%~dp0config\temp" mkdir "%~dp0config\temp" >nul 2>&1
+if not exist "%~dp0config\torchinductor" mkdir "%~dp0config\torchinductor" >nul 2>&1
+set "TEMP=%~dp0config\temp"
+set "TMP=%~dp0config\temp"
+set "TORCHINDUCTOR_CACHE_DIR=%~dp0config\torchinductor"
+set "YOLO_CONFIG_DIR=%~dp0config"
 
 set "VENV_PY=%~dp0.venv\Scripts\python.exe"
 set "NEED_SETUP=%FORCE_SETUP%"

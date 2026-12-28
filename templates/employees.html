@@ -205,7 +205,7 @@
           <span id="employeeVisibleCount">{{ emp_list|length }}</span> / {{ emp_list|length }}
         </span>
       </div>
-      <span class="small text-body-secondary">Click any avatar photo to inspect enrolled reference quality</span>
+      <span class="small text-body-secondary">Select an employee&apos;s avatar, photo count, or Edit &rarr; Reference Photos to inspect &amp; remove training photos</span>
     </div>
 
     <div class="table-responsive">
@@ -229,30 +229,30 @@
             {% set emp_dept = emp.department or 'Unassigned' %}
             {% set emp_pos = emp.position or 'Staff' %}
             {% set readiness_pct = 100 if face_cnt >= 5 else (face_cnt * 20) %}
-            <tr data-filter-row data-department="{{ emp_dept }}" data-enrolled="{{ enrolled_flag }}">
+            <tr data-filter-row data-emp-row="{{ emp.employee_id }}" data-department="{{ emp_dept }}" data-enrolled="{{ enrolled_flag }}" data-face-count="{{ face_cnt }}">
               <td class="fw-bold text-primary fw-semibold-num text-nowrap">{{ emp.employee_id }}</td>
               <td>
                 <div class="d-flex align-items-center gap-2">
-                  {% if emp.photo_url is defined and emp.photo_url %}
-                    <button
-                      type="button"
-                      class="avatar-circle avatar-btn"
-                      data-bs-toggle="modal"
-                      data-bs-target="#employeePhotoModal"
-                      data-photo-url="{{ emp.photo_url }}"
-                      data-emp-id="{{ emp.employee_id }}"
-                      data-emp-name="{{ emp.name }}"
-                      data-emp-dept="{{ emp_dept }}"
-                      data-emp-pos="{{ emp_pos }}"
-                      data-face-count="{{ face_cnt }}"
-                      aria-label="Inspect reference photo for {{ emp.name }}"
-                      title="View enrolled face reference"
-                    >
+                  <button
+                    type="button"
+                    class="avatar-circle avatar-btn"
+                    data-bs-toggle="modal"
+                    data-bs-target="#employeePhotoModal"
+                    data-photo-url="{{ emp.photo_url|default('') }}"
+                    data-emp-id="{{ emp.employee_id }}"
+                    data-emp-name="{{ emp.name }}"
+                    data-emp-dept="{{ emp_dept }}"
+                    data-emp-pos="{{ emp_pos }}"
+                    data-face-count="{{ face_cnt }}"
+                    aria-label="Inspect reference photos for {{ emp.name }}"
+                    title="View & manage training reference photos"
+                  >
+                    {% if emp.photo_url is defined and emp.photo_url %}
                       <img src="{{ emp.photo_url }}" alt="{{ emp.name }}" loading="lazy" />
-                    </button>
-                  {% else %}
-                    <span class="avatar-circle" aria-hidden="true">{{ emp.name[:2]|upper }}</span>
-                  {% endif %}
+                    {% else %}
+                      <span>{{ emp.name[:2]|upper }}</span>
+                    {% endif %}
+                  </button>
                   <div class="min-w-0">
                     <div class="fw-semibold text-truncate">{{ emp.name }}</div>
                     <div class="small text-body-secondary d-md-none text-truncate">{{ emp_dept }} · {{ emp_pos }}</div>
@@ -266,19 +266,33 @@
               <td>
                 <div class="d-flex flex-column gap-1" style="min-width: 145px;">
                   <div>
-                    {% if face_cnt >= 5 %}
-                      <span class="badge rounded-pill badge-soft-success fw-semibold-num">
-                        <i class="fa-solid fa-circle-check me-1"></i>{{ face_cnt }} photos · Ready
-                      </span>
-                    {% elif face_cnt > 0 %}
-                      <span class="badge rounded-pill badge-soft-info fw-semibold-num">
-                        <i class="fa-solid fa-face-smile me-1"></i>{{ face_cnt }} photo(s) · Low
-                      </span>
-                    {% else %}
-                      <span class="badge rounded-pill badge-soft-warning">
-                        <i class="fa-solid fa-camera me-1"></i>No face photos
-                      </span>
-                    {% endif %}
+                    <button
+                      type="button"
+                      class="btn btn-link p-0 border-0 text-decoration-none align-baseline"
+                      data-bs-toggle="modal"
+                      data-bs-target="#employeePhotoModal"
+                      data-photo-url="{{ emp.photo_url|default('') }}"
+                      data-emp-id="{{ emp.employee_id }}"
+                      data-emp-name="{{ emp.name }}"
+                      data-emp-dept="{{ emp_dept }}"
+                      data-emp-pos="{{ emp_pos }}"
+                      data-face-count="{{ face_cnt }}"
+                      title="Inspect & remove training photos for {{ emp.name }}"
+                    >
+                      {% if face_cnt >= 5 %}
+                        <span class="badge rounded-pill badge-soft-success fw-semibold-num" data-emp-readiness-badge>
+                          <i class="fa-solid fa-circle-check me-1"></i>{{ face_cnt }} photos · Ready
+                        </span>
+                      {% elif face_cnt > 0 %}
+                        <span class="badge rounded-pill badge-soft-info fw-semibold-num" data-emp-readiness-badge>
+                          <i class="fa-solid fa-face-smile me-1"></i>{{ face_cnt }} photo(s) · Low
+                        </span>
+                      {% else %}
+                        <span class="badge rounded-pill badge-soft-warning" data-emp-readiness-badge>
+                          <i class="fa-solid fa-camera me-1"></i>No face photos
+                        </span>
+                      {% endif %}
+                    </button>
                     {% if emp.captured_count|default(0) > 0 %}
                       <span class="badge rounded-pill badge-soft-primary fw-semibold-num ms-1" title="Auto-collected high-confidence photographs in captured_photos/{{ emp.employee_id }}/">
                         <i class="fa-solid fa-camera me-1"></i>{{ emp.captured_count }} auto
@@ -287,6 +301,7 @@
                   </div>
                   <div class="readiness-bar" aria-hidden="true">
                     <div
+                      data-emp-readiness-bar
                       class="readiness-bar-fill {% if face_cnt >= 5 %}bg-success{% elif face_cnt > 0 %}bg-info{% else %}bg-warning{% endif %}"
                       style="width: {{ readiness_pct }}%;"
                     ></div>
@@ -330,6 +345,7 @@
                       data-emp-name="{{ emp.name }}"
                       data-emp-dept="{{ emp.department|default('') }}"
                       data-emp-pos="{{ emp.position|default('') }}"
+                      data-face-count="{{ face_cnt }}"
                       data-edit-url="{{ url_for('edit_employee', employee_id=emp.employee_id) }}"
                       aria-label="Edit profile for {{ emp.name }}"
                       title="Edit Employee"
@@ -394,34 +410,77 @@
     </div>
   </div>
 
-  <!-- Employee Reference Photo Lightbox Modal (available to all signed-in roles) -->
-  <div class="modal fade" id="employeePhotoModal" tabindex="-1" aria-labelledby="employeePhotoModalLabel" aria-hidden="true">
-    <div class="modal-dialog modal-dialog-centered modal-sm">
+  <!-- Employee Reference Photos Gallery & Management Modal -->
+  <div class="modal fade" id="employeePhotoModal" tabindex="-1" aria-labelledby="employeePhotoModalLabel" aria-hidden="true"
+       data-can-manage="{{ '1' if can_manage_employees|default(True) else '0' }}">
+    <div class="modal-dialog modal-dialog-centered modal-lg modal-dialog-scrollable">
       <div class="modal-content">
-        <div class="modal-header border-0 pb-0">
+        <div class="modal-header">
           <div>
-            <h5 class="modal-title h6 fw-bold mb-0" id="employeePhotoModalLabel">Reference Photo</h5>
+            <h5 class="modal-title fw-bold mb-0" id="employeePhotoModalLabel">Reference Photos</h5>
             <div class="small text-body-secondary fw-semibold-num" id="photoModalSub">—</div>
           </div>
-          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-        </div>
-        <div class="modal-body text-center">
-          <div class="emp-photo-preview-frame mb-3">
-            <img id="photoModalImg" src="" alt="Enrolled employee reference" />
-          </div>
-          <div class="d-flex justify-content-center gap-2 flex-wrap small">
+          <div class="d-flex align-items-center gap-2 ms-auto me-2">
             <span class="badge badge-soft-secondary rounded-pill" id="photoModalDept">—</span>
             <span class="badge badge-soft-info rounded-pill fw-semibold-num" id="photoModalCount">0 photos</span>
           </div>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
         </div>
-        {% if can_manage_employees|default(True) %}
-          <div class="modal-footer border-0 pt-0 justify-content-between">
-            <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">Close</button>
-            <button type="button" class="btn btn-sm btn-primary" id="photoModalUploadBtn">
-              <i class="fa-solid fa-images me-1"></i>Add Photos
-            </button>
+        <div class="modal-body">
+          <div id="photoModalRetrainNotice" class="alert alert-warning py-2 px-3 small d-none mb-3" role="status">
+            <i class="fa-solid fa-triangle-exclamation me-1"></i>
+            Reference photo(s) removed. Press <strong>Retrain Model</strong> below so the recognition model forgets the deleted image(s).
           </div>
-        {% endif %}
+
+          <div id="photoModalLoading" class="text-center py-4 text-body-secondary small d-none">
+            <span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span>
+            Loading reference photos…
+          </div>
+
+          <div id="photoModalEmpty" class="text-center py-4 text-body-secondary d-none">
+            <i class="fa-solid fa-camera fa-2x mb-2 d-block opacity-50"></i>
+            <div class="fw-semibold text-body">No reference training photos saved</div>
+            <div class="small">Upload or auto-capture photos for this employee, then retrain the model.</div>
+          </div>
+
+          <div id="photoModalContent" class="row g-3 d-none">
+            <div class="col-12 col-md-5">
+              <div class="emp-photo-preview-frame mb-2">
+                <img id="photoModalImg" src="" alt="Enrolled employee reference" />
+              </div>
+              <div class="d-flex justify-content-between align-items-center gap-2 small">
+                <span id="photoModalFileName" class="text-body-secondary text-truncate">—</span>
+                {% if can_manage_employees|default(True) %}
+                  <button type="button" class="btn btn-sm btn-outline-danger flex-shrink-0" id="photoModalDeleteBtn">
+                    <i class="fa-solid fa-trash-can me-1"></i>Remove Photo
+                  </button>
+                {% endif %}
+              </div>
+            </div>
+            <div class="col-12 col-md-7">
+              <div class="small fw-semibold mb-2">
+                Training Reference Gallery (<span id="photoModalGalleryCount">0</span>)
+              </div>
+              <div id="photoModalGalleryGrid" class="cluster-thumb-grid" style="max-height: 310px;"></div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer justify-content-between">
+          <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">Close</button>
+          {% if can_manage_employees|default(True) %}
+            <div class="d-flex flex-wrap gap-2">
+              <button type="button" class="btn btn-sm btn-outline-primary" id="photoModalUploadBtn">
+                <i class="fa-solid fa-images me-1"></i>Add Photos
+              </button>
+              <form method="POST" action="{{ url_for('retrain_face_model_route') }}" class="d-inline" data-submit-loading="Retraining…">
+                {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />{% endif %}
+                <button type="submit" class="btn btn-sm btn-success fw-semibold" id="photoModalRetrainBtn">
+                  <i class="fa-solid fa-brain me-1"></i>Retrain Model
+                </button>
+              </form>
+            </div>
+          {% endif %}
+        </div>
       </div>
     </div>
   </div>
@@ -574,11 +633,16 @@
                 <input type="text" class="form-control" id="editEmpPos" name="position" />
               </div>
             </div>
-            <div class="modal-footer">
-              <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
-              <button type="submit" class="btn btn-primary fw-semibold">
-                <i class="fa-solid fa-floppy-disk me-1"></i>Save Changes
+            <div class="modal-footer justify-content-between">
+              <button type="button" class="btn btn-outline-info btn-sm" id="editModalManagePhotosBtn">
+                <i class="fa-solid fa-images me-1"></i>Reference Photos (<span id="editModalPhotoCount">0</span>)
               </button>
+              <div class="d-flex gap-2">
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="submit" class="btn btn-primary fw-semibold">
+                  <i class="fa-solid fa-floppy-disk me-1"></i>Save Changes
+                </button>
+              </div>
             </div>
           </form>
         </div>

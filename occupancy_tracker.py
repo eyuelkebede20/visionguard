@@ -311,6 +311,7 @@ class OccupancyTracker:
             db_writer=self.db_writer,
             db_call=self._db_call,
             save_pending_snapshot_fn=self.save_pending_snapshot,
+            save_alert_crop_fn=self.save_alert_snapshot_crop,
             enqueue_image_write_fn=self._enqueue_image_write,
         )
         if effective_face_recognition:
@@ -809,41 +810,51 @@ class OccupancyTracker:
             cv2.imwrite(f"{stem}__{track.extra_photo_count}{ext}", crop)
         track.pending_crops = []
 
+    def save_alert_snapshot_crop(self, frame, bbox, track_id, prefix="alert", async_write=False):
+        """Save a padded person crop into pending_snapshots and return its stored path without raising an alert."""
+        if frame is None or getattr(frame, "size", 0) == 0 or bbox is None:
+            return None
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+        h, w = frame.shape[:2]
+        pad = 20
+        crop = frame[max(0, y1 - pad):min(h, y2 + pad), max(0, x1 - pad):min(w, x2 + pad)]
+        if crop.size == 0:
+            crop = frame[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
+        if crop.size == 0:
+            return None
+
+        timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        filename = f"{prefix}_track_{track_id}_{timestamp_str}.jpg"
+
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        db_path_val = getattr(self.db, "db_path", None)
+        is_prod_db = (db_path_val is None) or (
+            os.path.abspath(str(db_path_val)) == os.path.abspath(ROOT_DB_PATH)
+        )
+        if is_prod_db:
+            snap_dir = os.path.join(base_dir, "reports", "pending_snapshots")
+            rel_prefix = "reports/pending_snapshots"
+        else:
+            snap_dir = os.path.join(os.path.dirname(os.path.abspath(str(db_path_val))), "pending_snapshots")
+            rel_prefix = None
+
+        os.makedirs(snap_dir, exist_ok=True)
+        abs_path = os.path.join(snap_dir, filename)
+        ok_write = cv2.imwrite(abs_path, crop)
+        if not ok_write and async_write:
+            self._enqueue_image_write(abs_path, crop)
+
+        return f"{rel_prefix}/{filename}" if rel_prefix else abs_path
+
     def save_pending_snapshot(self, frame, bbox, track_id, async_write=False):
         """Capture unknown visitor snapshot, save to reports/pending_snapshots, and raise security alert."""
         try:
-            x1, y1, x2, y2 = [int(v) for v in bbox]
-            h, w = frame.shape[:2]
-            pad = 20
-            crop = frame[max(0, y1 - pad):min(h, y2 + pad), max(0, x1 - pad):min(w, x2 + pad)]
-            if crop.size == 0:
-                crop = frame[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
-            if crop.size == 0:
+            stored_path = self.save_alert_snapshot_crop(
+                frame, bbox, track_id, prefix="pending", async_write=async_write
+            )
+            if not stored_path:
                 return None
 
-            timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"pending_track_{track_id}_{timestamp_str}.jpg"
-
-            base_dir = os.path.dirname(os.path.abspath(__file__))
-            db_path_val = getattr(self.db, "db_path", None)
-            is_prod_db = (db_path_val is None) or (
-                os.path.abspath(str(db_path_val)) == os.path.abspath(ROOT_DB_PATH)
-            )
-            if is_prod_db:
-                snap_dir = os.path.join(base_dir, "reports", "pending_snapshots")
-                rel_prefix = "reports/pending_snapshots"
-            else:
-                snap_dir = os.path.join(os.path.dirname(os.path.abspath(str(db_path_val))), "pending_snapshots")
-                rel_prefix = None
-
-            os.makedirs(snap_dir, exist_ok=True)
-            abs_path = os.path.join(snap_dir, filename)
-            # Write snapshot image before emitting DB alert so UI never races a missing file.
-            ok_write = cv2.imwrite(abs_path, crop)
-            if not ok_write and async_write:
-                self._enqueue_image_write(abs_path, crop)
-
-            stored_path = f"{rel_prefix}/{filename}" if rel_prefix else abs_path
             self._db_call(
                 "record_pending_snapshot",
                 track_id,

@@ -554,3 +554,75 @@ def test_edge_snapshot_upload_validation_and_no_overwrite(isolated_app):
     finally:
         if os.path.isfile(dest):
             os.remove(dest)
+
+
+def test_employee_reference_photo_gallery_and_single_delete(isolated_app):
+    """Admins can list, view, and delete individual employee reference photos before retraining."""
+    client = isolated_app.app.test_client()
+    _setup_and_login(client)
+    csrf_tok = _extract_csrf_token(client.get("/employees").data)
+
+    face_dir = os.path.join(os.path.dirname(__file__), "fixtures", "face_samples", "Emp001")
+    with open(os.path.join(face_dir, "face1.jpg"), "rb") as f1, open(os.path.join(face_dir, "face2.jpg"), "rb") as f2:
+        b1, b2 = f1.read(), f2.read()
+
+    r_add = client.post(
+        "/employees/add",
+        data={
+            "csrf_token": csrf_tok,
+            "employee_id": "Emp099",
+            "name": "Photo Gallery User",
+            "department": "QA",
+            "position": "Tester",
+        },
+        follow_redirects=False,
+    )
+    assert r_add.status_code == 302
+
+    emp_dir = os.path.join(isolated_app.get_face_database_dir(), "Emp099")
+    os.makedirs(emp_dir, exist_ok=True)
+    with open(os.path.join(emp_dir, "ref_good.jpg"), "wb") as out1:
+        out1.write(b1)
+    with open(os.path.join(emp_dir, "ref_bad.jpg"), "wb") as out2:
+        out2.write(b2)
+
+    list_resp = client.get("/api/employees/Emp099/photos")
+    assert list_resp.status_code == 200
+    payload = list_resp.get_json()
+    assert payload["ok"] is True
+    assert payload["face_count"] == 2
+    names = [p["filename"] for p in payload["photos"]]
+    assert names == ["ref_bad.jpg", "ref_good.jpg"]
+
+    # Individual photo URL serves the image
+    img_resp = client.get(payload["photos"][0]["url"])
+    assert img_resp.status_code == 200
+    img_resp.close()
+
+    # Path traversal is rejected
+    bad_del = client.post(
+        "/api/employees/Emp099/photos/delete",
+        headers={"X-CSRFToken": csrf_tok},
+        json={"filename": "../secret.jpg"},
+    )
+    assert bad_del.status_code == 400
+
+    # Delete the wrong photo, verify 1 remains, and retrain succeeds
+    del_resp = client.post(
+        "/api/employees/Emp099/photos/delete",
+        headers={"X-CSRFToken": csrf_tok},
+        json={"filename": "ref_bad.jpg"},
+    )
+    assert del_resp.status_code == 200
+    d_json = del_resp.get_json()
+    assert d_json["ok"] is True
+    assert d_json["remaining_count"] == 1
+    assert not os.path.exists(os.path.join(emp_dir, "ref_bad.jpg"))
+    assert os.path.exists(os.path.join(emp_dir, "ref_good.jpg"))
+
+    retrain_resp = client.post(
+        "/employees/retrain",
+        data={"csrf_token": csrf_tok},
+        follow_redirects=False,
+    )
+    assert retrain_resp.status_code == 302

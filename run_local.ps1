@@ -83,6 +83,22 @@ $env:WAITRESS_THREADS = "$Threads"
 $VenvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
 $PythonExe = if (Test-Path $VenvPython) { $VenvPython } else { "python" }
 
+$PortBusy = $false
+try {
+    $probe = New-Object System.Net.Sockets.TcpClient
+    $iar = $probe.BeginConnect("127.0.0.1", $Port, $null, $null)
+    if ($iar.AsyncWaitHandle.WaitOne(300, $false)) {
+        $probe.EndConnect($iar)
+        $PortBusy = $true
+    }
+    $probe.Close()
+} catch { }
+if ($PortBusy) {
+    Write-Host "[ERROR] Port $Port is already in use by another process." -ForegroundColor Red
+    Write-Host "[HINT] Stop the existing server on port $Port or run: start_visionguard.bat --port 5001" -ForegroundColor Yellow
+    exit 1
+}
+
 $PrimaryIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Where-Object {
         $_.IPAddress -ne "127.0.0.1" -and
@@ -107,7 +123,7 @@ Write-Host "====================================================================
 if ($OpenBrowser) {
     Start-Job -ScriptBlock {
         param($u, $healthUrl)
-        for ($i = 0; $i -lt 60; $i++) {
+        for ($i = 0; $i -lt 120; $i++) {
             try {
                 $resp = Invoke-WebRequest -UseBasicParsing -Uri $healthUrl -TimeoutSec 2
                 if ($resp.StatusCode -eq 200) {
@@ -117,7 +133,6 @@ if ($OpenBrowser) {
             } catch { }
             Start-Sleep -Seconds 1
         }
-        Start-Process $u
     } -ArgumentList "http://127.0.0.1:$Port", "http://127.0.0.1:$Port/health" | Out-Null
 }
 

@@ -130,7 +130,41 @@ def is_identity_alert(alert):
     if str(alert.get("status", "")).upper() != "ACTIVE":
         return False
     a_type = str(alert.get("alert_type", "")).upper()
-    return a_type in ("UNKNOWN_PERSON", "MULTIPLE_ID", "SPOOF_ATTEMPT") or "UNKNOWN" in a_type
+    return a_type in ("UNKNOWN_PERSON", "MULTIPLE_ID", "SPOOF_ATTEMPT", "SPOOF_SUSPECTED") or "UNKNOWN" in a_type or "SPOOF" in a_type
+
+
+def group_active_non_photo_alerts(alerts, grouped_alert_ids):
+    """Group remaining ACTIVE alerts without valid snapshot photos by (alert_type, camera_name)."""
+    grouped = {}
+    excluded = set(int(x) for x in (grouped_alert_ids or ()))
+    for al in alerts or []:
+        if str(al.get("status", "")).upper() != "ACTIVE":
+            continue
+        aid = int(al["id"])
+        if aid in excluded:
+            continue
+        a_type = str(al.get("alert_type") or "SYSTEM_ALERT").upper()
+        cam = str(al.get("camera_name") or "System").strip() or "System"
+        key = (a_type, cam)
+        if key not in grouped:
+            grouped[key] = {
+                "group_id": f"sys_{len(grouped) + 1}",
+                "alert_type": a_type,
+                "camera_name": cam,
+                "severity": str(al.get("severity") or "MEDIUM").upper(),
+                "alert_ids": [],
+                "latest": al,
+                "items": [],
+            }
+        grp = grouped[key]
+        grp["alert_ids"].append(aid)
+        grp["items"].append(al)
+
+    result = []
+    for grp in grouped.values():
+        grp["count"] = len(grp["alert_ids"])
+        result.append(grp)
+    return result
 
 
 def cluster_active_identity_alerts(

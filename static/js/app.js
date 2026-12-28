@@ -394,6 +394,28 @@
         if (countBadge) {
           countBadge.textContent = String(visibleCount);
         }
+        if (tableSelector === "#securityAlertsTable") {
+          const listViewBadge = document.getElementById("alertsListViewCountBadge");
+          if (listViewBadge) {
+            listViewBadge.textContent = String(visibleCount);
+          }
+          const onlyActive = Boolean(activeOnlyCheck && activeOnlyCheck.checked);
+          let pendingVisible = 0;
+          document.querySelectorAll("tr[data-pending-snap-row]").forEach((pRow) => {
+            const pStatus = (pRow.getAttribute("data-pending-status") || "").toUpperCase();
+            const showRow = !onlyActive || pStatus === "PENDING";
+            pRow.classList.toggle("d-none", !showRow);
+            if (showRow) pendingVisible++;
+          });
+          const pendingEmpty = document.querySelector("tr[data-pending-empty-row]");
+          if (pendingEmpty) {
+            pendingEmpty.classList.toggle("d-none", pendingVisible > 0);
+          }
+          const pendingBadge = document.getElementById("pendingQueueVisibleCount");
+          if (pendingBadge) {
+            pendingBadge.textContent = String(pendingVisible);
+          }
+        }
       };
 
       controlsRoot.querySelectorAll("input, select").forEach((el) => {
@@ -573,6 +595,7 @@
      ------------------------------------------------------------------------ */
   function initEmployeeManagement() {
     const editModalEl = document.getElementById("editEmployeeModal");
+    let currentEditEmp = null;
     if (editModalEl) {
       editModalEl.addEventListener("show.bs.modal", (event) => {
         const trigger = event.relatedTarget;
@@ -581,7 +604,16 @@
         const empName = trigger.getAttribute("data-emp-name") || "";
         const empDept = trigger.getAttribute("data-emp-dept") || "";
         const empPos = trigger.getAttribute("data-emp-pos") || "";
+        const faceCnt = trigger.getAttribute("data-face-count") || "0";
         const editAction = trigger.getAttribute("data-edit-url") || "";
+
+        currentEditEmp = {
+          empId,
+          empName,
+          empDept: empDept || "Unassigned",
+          empPos: empPos || "Staff",
+          faceCnt,
+        };
 
         const form = document.getElementById("editEmployeeForm");
         if (form && editAction) form.action = editAction;
@@ -591,12 +623,14 @@
         const nameInput = document.getElementById("editEmpName");
         const deptInput = document.getElementById("editEmpDept");
         const posInput = document.getElementById("editEmpPos");
+        const photoCntEl = document.getElementById("editModalPhotoCount");
 
         if (idInput) idInput.value = empId;
         if (idDisplay) idDisplay.value = empId;
         if (nameInput) nameInput.value = empName;
         if (deptInput) deptInput.value = empDept;
         if (posInput) posInput.value = empPos;
+        if (photoCntEl) photoCntEl.textContent = faceCnt;
       });
     }
 
@@ -712,33 +746,243 @@
 
     const photoModalEl = document.getElementById("employeePhotoModal");
     if (photoModalEl) {
+      const canManagePhotos = photoModalEl.getAttribute("data-can-manage") === "1";
+      const titleEl = document.getElementById("employeePhotoModalLabel");
+      const subEl = document.getElementById("photoModalSub");
+      const imgEl = document.getElementById("photoModalImg");
+      const deptEl = document.getElementById("photoModalDept");
+      const countEl = document.getElementById("photoModalCount");
+      const loadingEl = document.getElementById("photoModalLoading");
+      const emptyEl = document.getElementById("photoModalEmpty");
+      const contentEl = document.getElementById("photoModalContent");
+      const galleryGrid = document.getElementById("photoModalGalleryGrid");
+      const galleryCountEl = document.getElementById("photoModalGalleryCount");
+      const fileNameEl = document.getElementById("photoModalFileName");
+      const deleteBtn = document.getElementById("photoModalDeleteBtn");
+      const retrainNotice = document.getElementById("photoModalRetrainNotice");
+
       let currentPhotoEmp = null;
+      let galleryPhotos = [];
+      let selectedIdx = 0;
+
+      const syncEmployeeRowPhotoState = (empId, remainingCount, newCoverUrl, empName) => {
+        const row = document.querySelector(`tr[data-emp-row="${CSS.escape(empId)}"]`);
+        if (!row) return;
+        const cnt = Number(remainingCount) || 0;
+        row.setAttribute("data-face-count", String(cnt));
+        row.setAttribute("data-enrolled", cnt > 0 ? "TRAINED" : "PENDING");
+        row.querySelectorAll("[data-face-count]").forEach((el) => {
+          el.setAttribute("data-face-count", String(cnt));
+          if (el.hasAttribute("data-photo-url")) {
+            el.setAttribute("data-photo-url", newCoverUrl || "");
+          }
+        });
+
+        const avatarBtn = row.querySelector(".avatar-btn");
+        if (avatarBtn) {
+          if (newCoverUrl) {
+            avatarBtn.innerHTML = `<img src="${newCoverUrl}" alt="${empName || empId}" loading="lazy" />`;
+          } else {
+            const initials = (empName || empId || "EM").slice(0, 2).toUpperCase();
+            avatarBtn.innerHTML = `<span>${initials}</span>`;
+          }
+        }
+
+        const badge = row.querySelector("[data-emp-readiness-badge]");
+        if (badge) {
+          if (cnt >= 5) {
+            badge.className = "badge rounded-pill badge-soft-success fw-semibold-num";
+            badge.innerHTML = `<i class="fa-solid fa-circle-check me-1"></i>${cnt} photos · Ready`;
+          } else if (cnt > 0) {
+            badge.className = "badge rounded-pill badge-soft-info fw-semibold-num";
+            badge.innerHTML = `<i class="fa-solid fa-face-smile me-1"></i>${cnt} photo(s) · Low`;
+          } else {
+            badge.className = "badge rounded-pill badge-soft-warning";
+            badge.innerHTML = '<i class="fa-solid fa-camera me-1"></i>No face photos';
+          }
+        }
+
+        const bar = row.querySelector("[data-emp-readiness-bar]");
+        if (bar) {
+          const pct = cnt >= 5 ? 100 : cnt * 20;
+          bar.style.width = `${pct}%`;
+          bar.className = `readiness-bar-fill ${cnt >= 5 ? "bg-success" : cnt > 0 ? "bg-info" : "bg-warning"}`;
+        }
+      };
+
+      const renderSelectedPhoto = () => {
+        const hasPhotos = galleryPhotos.length > 0;
+        if (contentEl) contentEl.classList.toggle("d-none", !hasPhotos);
+        if (emptyEl) emptyEl.classList.toggle("d-none", hasPhotos);
+        if (countEl) countEl.textContent = `${galleryPhotos.length} photo(s)`;
+        if (galleryCountEl) galleryCountEl.textContent = String(galleryPhotos.length);
+        if (!hasPhotos) {
+          if (imgEl) imgEl.src = "";
+          if (fileNameEl) fileNameEl.textContent = "—";
+          return;
+        }
+        selectedIdx = Math.max(0, Math.min(selectedIdx, galleryPhotos.length - 1));
+        const active = galleryPhotos[selectedIdx];
+        if (imgEl) {
+          imgEl.src = active.url;
+          imgEl.alt = currentPhotoEmp ? `${currentPhotoEmp.empName} (${active.filename})` : active.filename;
+        }
+        if (fileNameEl) fileNameEl.textContent = active.filename;
+        if (galleryGrid) {
+          galleryGrid.querySelectorAll("[data-emp-photo-idx]").forEach((card) => {
+            const idx = parseInt(card.getAttribute("data-emp-photo-idx") || "0", 10);
+            card.classList.toggle("is-active", idx === selectedIdx);
+          });
+        }
+      };
+
+      const deleteReferencePhoto = async (photo) => {
+        if (!currentPhotoEmp || !photo) return;
+        if (!window.confirm(`Remove training photo "${photo.filename}" for ${currentPhotoEmp.empName}?`)) {
+          return;
+        }
+        try {
+          const resp = await fetch(`/api/employees/${encodeURIComponent(currentPhotoEmp.empId)}/photos/delete`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-CSRFToken": getCsrfToken(),
+            },
+            body: JSON.stringify({ filename: photo.filename }),
+          });
+          const data = await resp.json();
+          if (!resp.ok || !data.ok) {
+            throw new Error(data.error || "Failed to remove photo.");
+          }
+          galleryPhotos = galleryPhotos.filter((p) => p.filename !== photo.filename);
+          if (retrainNotice) retrainNotice.classList.remove("d-none");
+          syncEmployeeRowPhotoState(
+            currentPhotoEmp.empId,
+            data.remaining_count,
+            data.new_cover_url,
+            currentPhotoEmp.empName
+          );
+          renderGallery();
+          renderSelectedPhoto();
+          showToast(data.message || "Reference photo removed.", "info");
+        } catch (err) {
+          showToast(err.message || "Failed to remove photo.", "danger");
+        }
+      };
+
+      const renderGallery = () => {
+        if (!galleryGrid) return;
+        galleryGrid.innerHTML = "";
+        galleryPhotos.forEach((photo, idx) => {
+          const card = document.createElement("div");
+          card.className = `cluster-thumb-card ${idx === selectedIdx ? "is-active" : ""}`;
+          card.setAttribute("data-emp-photo-idx", String(idx));
+
+          const thumb = document.createElement("img");
+          thumb.src = photo.url;
+          thumb.alt = photo.filename;
+          thumb.setAttribute("role", "button");
+          thumb.setAttribute("tabindex", "0");
+          thumb.addEventListener("click", () => {
+            selectedIdx = idx;
+            renderSelectedPhoto();
+          });
+          thumb.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              selectedIdx = idx;
+              renderSelectedPhoto();
+            }
+          });
+          card.appendChild(thumb);
+
+          if (canManagePhotos) {
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn btn-danger btn-xs position-absolute top-0 end-0 m-1 py-0 px-1";
+            delBtn.style.fontSize = "0.7rem";
+            delBtn.title = `Remove ${photo.filename}`;
+            delBtn.setAttribute("aria-label", `Remove ${photo.filename}`);
+            delBtn.innerHTML = '<i class="fa-solid fa-trash-can" aria-hidden="true"></i>';
+            delBtn.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              deleteReferencePhoto(photo);
+            });
+            card.appendChild(delBtn);
+          }
+
+          const cap = document.createElement("div");
+          cap.className = "bg-dark bg-opacity-75 text-light px-1 text-truncate";
+          cap.style.fontSize = "0.65rem";
+          cap.textContent = photo.filename;
+          card.appendChild(cap);
+
+          galleryGrid.appendChild(card);
+        });
+      };
+
+      const loadEmployeePhotoGallery = async (empMeta) => {
+        currentPhotoEmp = empMeta;
+        galleryPhotos = [];
+        selectedIdx = 0;
+        if (retrainNotice) retrainNotice.classList.add("d-none");
+        if (titleEl) titleEl.textContent = empMeta.empName || "Reference Photos";
+        if (subEl) subEl.textContent = `${empMeta.empId} · ${empMeta.empPos || "Staff"}`;
+        if (deptEl) deptEl.textContent = empMeta.empDept || "Unassigned";
+        if (countEl) countEl.textContent = `${empMeta.faceCnt || 0} photo(s)`;
+        if (loadingEl) loadingEl.classList.remove("d-none");
+        if (contentEl) contentEl.classList.add("d-none");
+        if (emptyEl) emptyEl.classList.add("d-none");
+
+        try {
+          const resp = await fetch(`/api/employees/${encodeURIComponent(empMeta.empId)}/photos`);
+          const data = await resp.json();
+          if (!resp.ok || !data.ok) {
+            throw new Error(data.error || "Unable to load reference photos.");
+          }
+          galleryPhotos = Array.isArray(data.photos) ? data.photos : [];
+        } catch (err) {
+          galleryPhotos = empMeta.photoUrl ? [{ filename: "reference", url: empMeta.photoUrl }] : [];
+          showToast(err.message || "Could not load full photo gallery.", "warning");
+        } finally {
+          if (loadingEl) loadingEl.classList.add("d-none");
+          renderGallery();
+          renderSelectedPhoto();
+        }
+      };
+
       photoModalEl.addEventListener("show.bs.modal", (event) => {
         const trigger = event.relatedTarget;
         if (!trigger) return;
-        const photoUrl = trigger.getAttribute("data-photo-url") || "";
-        const empId = trigger.getAttribute("data-emp-id") || "";
-        const empName = trigger.getAttribute("data-emp-name") || "";
-        const empDept = trigger.getAttribute("data-emp-dept") || "Unassigned";
-        const empPos = trigger.getAttribute("data-emp-pos") || "Staff";
-        const faceCnt = trigger.getAttribute("data-face-count") || "0";
-        currentPhotoEmp = { empId, empName };
-
-        const titleEl = document.getElementById("employeePhotoModalLabel");
-        const subEl = document.getElementById("photoModalSub");
-        const imgEl = document.getElementById("photoModalImg");
-        const deptEl = document.getElementById("photoModalDept");
-        const countEl = document.getElementById("photoModalCount");
-
-        if (titleEl) titleEl.textContent = empName || "Reference Photo";
-        if (subEl) subEl.textContent = `${empId} · ${empPos}`;
-        if (imgEl) {
-          imgEl.src = photoUrl;
-          imgEl.alt = empName ? `Reference photo of ${empName}` : "Reference photo";
-        }
-        if (deptEl) deptEl.textContent = empDept;
-        if (countEl) countEl.textContent = `${faceCnt} photo(s)`;
+        loadEmployeePhotoGallery({
+          empId: trigger.getAttribute("data-emp-id") || "",
+          empName: trigger.getAttribute("data-emp-name") || "",
+          empDept: trigger.getAttribute("data-emp-dept") || "Unassigned",
+          empPos: trigger.getAttribute("data-emp-pos") || "Staff",
+          faceCnt: trigger.getAttribute("data-face-count") || "0",
+          photoUrl: trigger.getAttribute("data-photo-url") || "",
+        });
       });
+
+      if (deleteBtn) {
+        deleteBtn.addEventListener("click", () => {
+          if (galleryPhotos[selectedIdx]) {
+            deleteReferencePhoto(galleryPhotos[selectedIdx]);
+          }
+        });
+      }
+
+      const editManagePhotosBtn = document.getElementById("editModalManagePhotosBtn");
+      if (editManagePhotosBtn && editModalEl) {
+        editManagePhotosBtn.addEventListener("click", () => {
+          const editInst = bootstrap.Modal.getInstance(editModalEl);
+          if (editInst) editInst.hide();
+          if (currentEditEmp && currentEditEmp.empId) {
+            bootstrap.Modal.getOrCreateInstance(photoModalEl).show();
+            loadEmployeePhotoGallery(currentEditEmp);
+          }
+        });
+      }
 
       const quickUploadBtn = document.getElementById("photoModalUploadBtn");
       if (quickUploadBtn && uploadModalEl) {
@@ -2158,6 +2402,105 @@
         });
       }
     }
+
+    // System / non-photo alert groups in Bulk View + multi-select bulk actions in List View
+    const runBulkStatusAction = async (action, ids, triggerBtn) => {
+      if (!ids || !ids.length) return;
+      const isAck = action === "acknowledge";
+      const verb = isAck ? "Acknowledge" : "Dismiss";
+      if (!window.confirm(`${verb} ${ids.length} selected alert(s)?`)) return;
+      if (triggerBtn) triggerBtn.disabled = true;
+      try {
+        const resp = await fetch(
+          isAck ? "/security-alerts/bulk-acknowledge" : "/security-alerts/bulk-dismiss",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-CSRFToken": getCsrfToken(),
+            },
+            body: JSON.stringify({ alert_ids: ids }),
+          }
+        );
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) throw new Error(data.error || `${verb} failed.`);
+        const count = isAck ? data.acknowledged_count : data.dismissed_count;
+        showToast(`${verb}d ${count} alert(s).`, isAck ? "success" : "info");
+        setTimeout(() => window.location.reload(), 500);
+      } catch (err) {
+        showToast(err.message || `Failed to ${verb.toLowerCase()} alerts.`, "danger");
+        if (triggerBtn) triggerBtn.disabled = false;
+      }
+    };
+
+    document.querySelectorAll("[data-sys-group-action]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const action = btn.getAttribute("data-sys-group-action") || "dismiss";
+        const ids = (btn.getAttribute("data-sys-alert-ids") || "")
+          .split(",")
+          .map((s) => parseInt(s, 10))
+          .filter((n) => !Number.isNaN(n));
+        runBulkStatusAction(action, ids, btn);
+      });
+    });
+
+    const listBoxes = Array.from(document.querySelectorAll("[data-list-alert-select]"));
+    const listAllBox = document.getElementById("listSelectAllAlerts");
+    const listAckBtn = document.getElementById("listAckSelectedBtn");
+    const listDismissBtn = document.getElementById("listDismissSelectedBtn");
+    const listCountEl = document.getElementById("listSelectedAlertCount");
+
+    const getVisibleEnabledListBoxes = () =>
+      listBoxes.filter((b) => {
+        if (b.disabled) return false;
+        const row = b.closest("tr");
+        return !row || !row.classList.contains("d-none");
+      });
+
+    const syncListSelection = () => {
+      const checked = listBoxes.filter((b) => b.checked && !b.disabled);
+      if (listCountEl) listCountEl.textContent = String(checked.length);
+      if (listAckBtn) listAckBtn.disabled = checked.length === 0;
+      if (listDismissBtn) listDismissBtn.disabled = checked.length === 0;
+      if (listAllBox) {
+        const vis = getVisibleEnabledListBoxes();
+        const visChecked = vis.filter((b) => b.checked).length;
+        listAllBox.checked = vis.length > 0 && visChecked === vis.length;
+        listAllBox.indeterminate = visChecked > 0 && visChecked < vis.length;
+      }
+    };
+
+    listBoxes.forEach((b) => b.addEventListener("change", syncListSelection));
+    if (listAllBox) {
+      listAllBox.addEventListener("change", () => {
+        getVisibleEnabledListBoxes().forEach((b) => {
+          b.checked = listAllBox.checked;
+        });
+        syncListSelection();
+      });
+    }
+    if (listAckBtn) {
+      listAckBtn.addEventListener("click", () => {
+        const ids = listBoxes
+          .filter((b) => b.checked && !b.disabled)
+          .map((b) => parseInt(b.getAttribute("data-list-alert-select") || "0", 10))
+          .filter((n) => n > 0);
+        runBulkStatusAction("acknowledge", ids, listAckBtn);
+      });
+    }
+    if (listDismissBtn) {
+      listDismissBtn.addEventListener("click", () => {
+        const ids = listBoxes
+          .filter((b) => b.checked && !b.disabled)
+          .map((b) => parseInt(b.getAttribute("data-list-alert-select") || "0", 10))
+          .filter((n) => n > 0);
+        runBulkStatusAction("dismiss", ids, listDismissBtn);
+      });
+    }
+    if (hideResolvedCheck) {
+      hideResolvedCheck.addEventListener("change", syncListSelection);
+    }
+    syncListSelection();
   }
 
   /* ------------------------------------------------------------------------

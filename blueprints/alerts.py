@@ -16,25 +16,51 @@ from flask import (
 
 from blueprints import bind_routes
 from database.db_manager import DuplicatePersonError
-from utils.snapshot_clusters import cluster_active_identity_alerts, extra_photo_paths, is_identity_alert
+from utils.snapshot_clusters import (
+    cluster_active_identity_alerts,
+    extra_photo_paths,
+    group_active_non_photo_alerts,
+    is_identity_alert,
+)
 
 
 def _security_alerts_view():
     import app as m
 
     alerts = m.db.get_security_alerts(limit=300)
+    raw_pending = m.db.get_pending_snapshots(status="ALL")
+    pending_snapshots = []
+    pending_url_by_track_date = {}
+    for snap in raw_pending[:100]:
+        s_item = dict(snap)
+        s_url = m._build_snapshot_url(s_item.get("snapshot_path"))
+        s_item["snapshot_url"] = s_url
+        pending_snapshots.append(s_item)
+        if s_url and s_item.get("track_id") is not None and s_item.get("date"):
+            tkey = (str(s_item.get("track_id")), str(s_item.get("date")))
+            pending_url_by_track_date.setdefault(tkey, (s_url, s_item.get("snapshot_path")))
+
     enriched_alerts = []
     stats = {"unknown_person": 0, "camera_offline": 0, "multiple_id": 0, "spoof_attempt": 0, "active": 0}
 
     for alert in alerts:
         item = dict(alert)
-        item["snapshot_url"] = m._build_snapshot_url(item.get("snapshot_path"))
+        snap_path = item.get("snapshot_path")
+        snap_url = m._build_snapshot_url(snap_path)
+        if not snap_url and item.get("track_id") is not None and item.get("date"):
+            fallback = pending_url_by_track_date.get((str(item.get("track_id")), str(item.get("date"))))
+            if fallback:
+                snap_url, snap_path = fallback
+                item["snapshot_path"] = snap_path
+        item["snapshot_url"] = snap_url
+        abs_snap = m._resolve_snapshot_file_path(snap_path) if snap_url else None
+        item["extra_count"] = len(extra_photo_paths(abs_snap)) if abs_snap else 0
         enriched_alerts.append(item)
 
         a_type = str(item.get("alert_type", "")).upper()
         if a_type == "UNKNOWN_PERSON":
             stats["unknown_person"] += 1
-        elif a_type in ("CAMERA_OFFLINE", "CAMERA_OFFLINE_REMINDER"):
+        elif a_type in ("CAMERA_OFFLINE", "CAMERA_OFFLINE_REMINDER", "CAMERA_FROZEN"):
             stats["camera_offline"] += 1
         elif "MULTIPLE" in a_type:
             stats["multiple_id"] += 1
@@ -42,13 +68,6 @@ def _security_alerts_view():
             stats["spoof_attempt"] += 1
         if str(item.get("status", "")).upper() == "ACTIVE":
             stats["active"] += 1
-
-    raw_pending = m.db.get_pending_snapshots(status="ALL")
-    pending_snapshots = []
-    for snap in raw_pending[:100]:
-        s_item = dict(snap)
-        s_item["snapshot_url"] = m._build_snapshot_url(s_item.get("snapshot_path"))
-        pending_snapshots.append(s_item)
 
     cluster_rec = None
     try:
@@ -61,10 +80,19 @@ def _security_alerts_view():
         m.app.logger.debug("Cluster recognizer init fallback: %s", exc)
         cluster_rec = None
 
-    active_alerts = [
-        {**dict(a), "snapshot_url": m._build_snapshot_url(a.get("snapshot_path"))}
-        for a in m.db.get_security_alerts(status="ACTIVE", limit=500)
-    ]
+    active_alerts = []
+    for a in m.db.get_security_alerts(status="ACTIVE", limit=500):
+        ad = dict(a)
+        sp = ad.get("snapshot_path")
+        su = m._build_snapshot_url(sp)
+        if not su and ad.get("track_id") is not None and ad.get("date"):
+            fallback = pending_url_by_track_date.get((str(ad.get("track_id")), str(ad.get("date"))))
+            if fallback:
+                su, sp = fallback
+                ad["snapshot_path"] = sp
+        ad["snapshot_url"] = su
+        active_alerts.append(ad)
+
     alert_clusters, grouped_alert_ids = cluster_active_identity_alerts(
         alerts=active_alerts,
         pending_snapshots=pending_snapshots,
@@ -72,6 +100,7 @@ def _security_alerts_view():
         build_url_fn=m._build_snapshot_url,
         recognizer=cluster_rec,
     )
+    non_photo_groups = group_active_non_photo_alerts(active_alerts, grouped_alert_ids)
     suggestion_by_alert_id = {}
     for grp in alert_clusters:
         if grp.get("suggestion"):
@@ -93,6 +122,7 @@ def _security_alerts_view():
         alerts=enriched_alerts,
         pending_snapshots=pending_snapshots,
         alert_clusters=alert_clusters,
+        non_photo_groups=non_photo_groups,
         grouped_alert_ids=grouped_alert_ids,
         employees=m.db.get_all_employees(),
         next_employee_id=m.db.generate_next_employee_id(),
@@ -452,6 +482,22 @@ def _bulk_dismiss_alerts():
     return jsonify({"ok": True, "dismissed_count": dismissed})
 
 
+def _bulk_acknowledge_alerts():
+    import app as m
+
+    payload = request.get_json(silent=True) or {}
+    actor = session.get("username", "Security Admin")
+    acked = 0
+    for aid in _parse_alert_ids(payload.get("alert_ids")):
+        al = m.db.get_security_alert(aid)
+        if not al or str(al.get("status", "")).upper() != "ACTIVE":
+            continue
+        if m.db.acknowledge_security_alert(aid, acknowledged_by=actor):
+            acked += 1
+    m._audit("ALERTS_BULK_ACKNOWLEDGED", target="cluster", details=f"acknowledged={acked}")
+    return jsonify({"ok": True, "acknowledged_count": acked})
+
+
 def _serve_snapshot(filename):
     import app as m
 
@@ -475,6 +521,7 @@ def register_alerts_routes(app, login_required, role_required, role_admin, role_
         ("/security-alerts/bulk-approve-assign", "bulk_approve_assign_alerts", _bulk_approve_assign_alerts, {"roles": ops, "methods": ("POST",)}),
         ("/security-alerts/snapshot/remove", "remove_snapshot_from_cluster", _remove_snapshot_from_cluster, {"roles": ops, "methods": ("POST",)}),
         ("/security-alerts/bulk-dismiss", "bulk_dismiss_alerts", _bulk_dismiss_alerts, {"roles": ops, "methods": ("POST",)}),
+        ("/security-alerts/bulk-acknowledge", "bulk_acknowledge_alerts", _bulk_acknowledge_alerts, {"roles": ops, "methods": ("POST",)}),
         ("/snapshots/<path:filename>", "serve_snapshot", _serve_snapshot, {}),
     ]
     bind_routes(app, routes, login_required=login_required, role_required=role_required)

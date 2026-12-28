@@ -585,17 +585,137 @@ def _upload_face_images(employee_id=None):
     return redirect(url_for("employees"))
 
 
+def _resolve_employee_photo_folder(m, employee_id):
+    """Return (canonical_emp_id, abs_emp_folder) if safe, else (None, None)."""
+    safe_id = secure_filename(str(employee_id or "").strip())
+    if not safe_id:
+        return None, None
+    face_root = os.path.abspath(m.get_face_database_dir())
+    emp_folder = os.path.abspath(os.path.join(face_root, safe_id))
+    if not emp_folder.startswith(face_root + os.sep):
+        return None, None
+    return safe_id, emp_folder
+
+
 def _employee_face_photo(employee_id):
     import app as m
 
-    face_root = os.path.abspath(m.get_face_database_dir())
-    emp_folder = os.path.abspath(os.path.join(face_root, secure_filename(employee_id)))
-    if not emp_folder.startswith(face_root + os.sep) or not os.path.isdir(emp_folder):
+    safe_id, emp_folder = _resolve_employee_photo_folder(m, employee_id)
+    if not safe_id or not os.path.isdir(emp_folder):
         abort(404)
-    files = m._list_employee_face_files(secure_filename(employee_id))
+    files = m._list_employee_face_files(safe_id)
     if not files:
         abort(404)
     return send_from_directory(emp_folder, files[0])
+
+
+def _employee_face_photo_file(employee_id, filename):
+    import app as m
+
+    safe_id, emp_folder = _resolve_employee_photo_folder(m, employee_id)
+    if not safe_id or not os.path.isdir(emp_folder):
+        abort(404)
+    safe_name = secure_filename(str(filename or "").strip())
+    if not safe_name or os.path.splitext(safe_name)[1].lower() not in m.ALLOWED_IMAGE_EXTENSIONS:
+        abort(404)
+    target = os.path.abspath(os.path.join(emp_folder, safe_name))
+    if not target.startswith(emp_folder + os.sep) or not os.path.isfile(target):
+        abort(404)
+    return send_from_directory(emp_folder, safe_name)
+
+
+def _api_employee_photos(employee_id):
+    """List all enrolled reference photos used to train a specific employee."""
+    import app as m
+
+    clean_id = str(employee_id or "").strip()
+    emp = m.db.get_employee(clean_id)
+    if not emp:
+        return jsonify({"ok": False, "error": "Employee not found."}), 404
+
+    canonical_id = emp["employee_id"]
+    files = m._list_employee_face_files(canonical_id)
+    _, emp_folder = _resolve_employee_photo_folder(m, canonical_id)
+    photos = []
+    for fname in files:
+        size_bytes = 0
+        if emp_folder:
+            fp = os.path.join(emp_folder, fname)
+            try:
+                size_bytes = os.path.getsize(fp)
+            except OSError:
+                size_bytes = 0
+        photos.append({
+            "filename": fname,
+            "url": url_for("employee_face_photo_file", employee_id=canonical_id, filename=fname),
+            "size_bytes": size_bytes,
+        })
+
+    return jsonify({
+        "ok": True,
+        "employee_id": canonical_id,
+        "name": emp.get("name", ""),
+        "department": emp.get("department") or "Unassigned",
+        "position": emp.get("position") or "Staff",
+        "face_count": len(photos),
+        "photos": photos,
+    })
+
+
+def _api_delete_employee_photo(employee_id):
+    """Remove a single reference training photo for an employee from face_database/."""
+    import app as m
+
+    clean_id = str(employee_id or "").strip()
+    emp = m.db.get_employee(clean_id)
+    if not emp:
+        return jsonify({"ok": False, "error": "Employee not found."}), 404
+
+    canonical_id = emp["employee_id"]
+    payload = request.get_json(silent=True) or request.form
+    raw_name = str(payload.get("filename") or "").strip()
+    safe_name = secure_filename(raw_name)
+    if not safe_name or safe_name != raw_name or os.path.splitext(safe_name)[1].lower() not in m.ALLOWED_IMAGE_EXTENSIONS:
+        return jsonify({"ok": False, "error": "Invalid photo filename."}), 400
+
+    _, emp_folder = _resolve_employee_photo_folder(m, canonical_id)
+    if not emp_folder or not os.path.isdir(emp_folder):
+        return jsonify({"ok": False, "error": "Photo directory not found."}), 404
+
+    target = os.path.abspath(os.path.join(emp_folder, safe_name))
+    if not target.startswith(emp_folder + os.sep) or not os.path.isfile(target):
+        return jsonify({"ok": False, "error": "Reference photo not found."}), 404
+
+    try:
+        os.remove(target)
+    except OSError as exc:
+        return jsonify({"ok": False, "error": f"Unable to delete photo: {exc}"}), 500
+
+    if hasattr(m.db, "clear_face_embeddings"):
+        try:
+            m.db.clear_face_embeddings(employee_id=canonical_id, source_file=safe_name)
+        except Exception as exc:
+            m.app.logger.debug("Failed clearing embedding for %s/%s: %s", canonical_id, safe_name, exc)
+
+    remaining = m._list_employee_face_files(canonical_id)
+    new_cover_url = (
+        url_for("employee_face_photo_file", employee_id=canonical_id, filename=remaining[0])
+        if remaining
+        else None
+    )
+    m._audit(
+        "EMPLOYEE_PHOTO_DELETED",
+        target=canonical_id,
+        details=f"filename={safe_name}, remaining={len(remaining)}",
+    )
+    return jsonify({
+        "ok": True,
+        "employee_id": canonical_id,
+        "deleted": safe_name,
+        "remaining_count": len(remaining),
+        "new_cover_url": new_cover_url,
+        "message": f"Removed {safe_name}. Click 'Retrain Model' to update live recognition.",
+    })
 
 
 def _api_re_embed_faces():
@@ -646,6 +766,9 @@ def register_employees_routes(app, login_required, role_required, role_admin):
         ("/employees/upload-faces", "upload_face_images", _upload_face_images, {"roles": admin, "methods": ("POST",), "defaults": {"employee_id": None}}),
         ("/employees/<employee_id>/upload-faces", "upload_face_images", _upload_face_images, {"roles": admin, "methods": ("POST",)}),
         ("/employee-photo/<employee_id>", "employee_face_photo", _employee_face_photo, {}),
+        ("/employee-photo/<employee_id>/<filename>", "employee_face_photo_file", _employee_face_photo_file, {}),
+        ("/api/employees/<employee_id>/photos", "api_employee_photos", _api_employee_photos, {}),
+        ("/api/employees/<employee_id>/photos/delete", "api_delete_employee_photo", _api_delete_employee_photo, {"roles": admin, "methods": ("POST",)}),
         ("/api/recognition/re-embed", "api_re_embed_faces", _api_re_embed_faces, {"roles": admin, "methods": ("POST",)}),
     ]
     bind_routes(app, routes, login_required=login_required, role_required=role_required)

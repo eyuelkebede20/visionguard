@@ -13,6 +13,7 @@ Production web console integrating:
 
 import base64
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -188,6 +189,13 @@ def _get_client_ip():
                 return parts[idx]
     return request.remote_addr or "127.0.0.1"
 
+
+# Ensure static asset MIME types are registered consistently on Windows (nosniff-safe)
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("font/woff2", ".woff2")
+mimetypes.add_type("font/ttf", ".ttf")
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
 if TRUSTED_PROXY_COUNT > 0:

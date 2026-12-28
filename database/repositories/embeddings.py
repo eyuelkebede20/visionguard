@@ -160,8 +160,9 @@ class EmbeddingRepositoryMixin:
         self,
         model_name: str | None = None,
         employee_id: str | None = None,
+        source_file: str | None = None,
     ) -> None:
-        """Delete stored face embeddings matching optional model_name and/or employee_id."""
+        """Delete stored face embeddings matching optional model_name, employee_id, and/or source_file."""
         sql = "DELETE FROM face_embeddings WHERE 1=1"
         params: list[Any] = []
         if model_name:
@@ -170,5 +171,8 @@ class EmbeddingRepositoryMixin:
         if employee_id:
             sql += " AND employee_id = ?"
             params.append(str(employee_id))
+        if source_file:
+            sql += " AND source_file = ?"
+            params.append(str(source_file))
         with self.get_connection() as conn:
             conn.execute(sql, params)

@@ -101,6 +101,8 @@
 
   <!-- Grouped Unknown Persons (Bulk Review) & Alert List Workspace -->
   {% set clusters = alert_clusters|default([]) %}
+  {% set sys_groups = non_photo_groups|default([]) %}
+  {% set bulk_total_groups = (clusters|length) + (sys_groups|length) %}
   <div class="surface-card p-3 mb-4">
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
       <div class="d-flex align-items-center gap-2">
@@ -110,11 +112,11 @@
       <div class="btn-group" role="group" aria-label="Switch between Bulk View and List View">
         <button type="button" class="btn btn-sm btn-outline-primary" id="alertsBulkViewBtn" data-alerts-view="bulk">
           <i class="fa-solid fa-layer-group me-1"></i>Bulk View
-          <span class="badge rounded-pill badge-soft-success ms-1">{{ clusters|length }}</span>
+          <span class="badge rounded-pill badge-soft-success ms-1" id="alertsBulkViewCountBadge">{{ active_cnt }}</span>
         </button>
         <button type="button" class="btn btn-sm btn-outline-primary" id="alertsListViewBtn" data-alerts-view="list">
           <i class="fa-solid fa-list me-1"></i>List View
-          <span class="badge rounded-pill badge-soft-danger ms-1">{{ alert_list|length }}</span>
+          <span class="badge rounded-pill badge-soft-danger ms-1" id="alertsListViewCountBadge">{{ active_cnt }}</span>
         </button>
         <button type="button" class="btn btn-sm btn-primary" id="alertsSplitViewBtn" data-alerts-view="split" title="Show Bulk View and List View side by side">
           <i class="fa-solid fa-table-columns me-1"></i>Side-by-Side
@@ -131,16 +133,16 @@
         <h2 class="surface-card-title mb-1">
           <i class="fa-solid fa-layer-group text-success"></i>
           <span>Unrecognized People &mdash; Bulk Review</span>
-          <span class="badge badge-soft-success rounded-pill ms-1" id="clusterGroupCount">{{ clusters|length }}</span>
+          <span class="badge badge-soft-success rounded-pill ms-1" id="clusterGroupCount">{{ bulk_total_groups }}</span>
         </h2>
         <div class="small text-body-secondary">
-          Similar captures of the same person are grouped together. Review the photos, remove any that do not match, and assign the rest in one step.
+          All active alerts grouped for quick action. Review photo groups to assign or remove images, and acknowledge or dismiss system alert groups.
         </div>
       </div>
     </div>
     <div class="p-3">
-      {% if clusters %}
-        {% if can_manage_alerts|default(True) %}
+      {% if clusters or sys_groups %}
+        {% if clusters and can_manage_alerts|default(True) %}
           <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
             <div class="form-check mb-0 me-auto">
               <input class="form-check-input" type="checkbox" id="clusterSelectAllGroups" />
@@ -242,10 +244,61 @@
             </div>
           {% endfor %}
         </div>
+        {% if sys_groups %}
+          <div class="{% if clusters %}mt-3 pt-3 border-top{% endif %}" id="nonPhotoGroupsSection">
+            <div class="small fw-bold text-body-secondary text-uppercase mb-2">
+              System &amp; Non-Photo Active Alerts ({{ sys_groups|length }})
+            </div>
+            <div class="row g-3">
+              {% for sg in sys_groups %}
+                {% set sg_ids = sg.alert_ids|join(',') %}
+                <div class="col-12 col-md-6" data-sys-group="{{ sg.group_id }}">
+                  <div class="border rounded-3 p-3 h-100 d-flex flex-column justify-content-between bg-body-tertiary">
+                    <div>
+                      <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
+                        <div class="min-w-0">
+                          <div class="fw-bold text-truncate">{{ sg.alert_type|replace('_', ' ')|title }}</div>
+                          <div class="small text-body-secondary text-truncate">
+                            {{ sg.camera_name }} &middot; {{ sg.latest.date }} {{ sg.latest.time }}
+                          </div>
+                        </div>
+                        <span class="badge rounded-pill badge-soft-warning fw-semibold-num flex-shrink-0">
+                          {{ sg.count }} alert{{ '' if sg.count == 1 else 's' }}
+                        </span>
+                      </div>
+                      <p class="small text-body-secondary mb-3 text-break">{{ sg.latest.message }}</p>
+                    </div>
+                    {% if can_manage_alerts|default(True) %}
+                      <div class="d-flex gap-2">
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-outline-success flex-grow-1 fw-semibold"
+                          data-sys-group-action="acknowledge"
+                          data-sys-alert-ids="{{ sg_ids }}"
+                        >
+                          <i class="fa-solid fa-check me-1"></i>Acknowledge ({{ sg.count }})
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-outline-secondary"
+                          data-sys-group-action="dismiss"
+                          data-sys-alert-ids="{{ sg_ids }}"
+                          title="Dismiss all alerts in this group"
+                        >
+                          <i class="fa-solid fa-xmark me-1"></i>Dismiss
+                        </button>
+                      </div>
+                    {% endif %}
+                  </div>
+                </div>
+              {% endfor %}
+            </div>
+          </div>
+        {% endif %}
       {% else %}
         <div class="text-center py-4 text-body-secondary small">
           <i class="fa-solid fa-circle-check text-success fa-lg mb-2 d-block"></i>
-          All caught up &mdash; no unrecognized captures awaiting review.
+          All caught up &mdash; no active security alerts awaiting review.
         </div>
       {% endif %}
     </div>
@@ -260,7 +313,7 @@
       <h2 class="surface-card-title">
         <i class="fa-solid fa-clock-rotate-left text-danger"></i>
         <span>Alert History</span>
-        <span class="badge badge-soft-danger rounded-pill ms-1" id="alertsVisibleCount">{{ alert_list|length }}</span>
+        <span class="badge badge-soft-danger rounded-pill ms-1" id="alertsVisibleCount">{{ active_cnt }}</span>
       </h2>
 
       <div class="alert-filter-toolbar d-flex flex-wrap align-items-center gap-2">
@@ -273,6 +326,7 @@
           <option value="ALL">All Alert Types</option>
           <option value="UNKNOWN_PERSON">Unknown Person Detection</option>
           <option value="CAMERA_OFFLINE">Camera Offline Alert</option>
+          <option value="CAMERA_FROZEN">Camera Frozen Alert</option>
           <option value="MULTIPLE_ID">Multiple-ID Detection</option>
           <option value="SPOOF_ATTEMPT">Anti-Spoofing Alert</option>
           <option value="CAPACITY_WARNING">Capacity Warning</option>
@@ -293,10 +347,30 @@
       </div>
     </div>
 
+    {% if can_manage_alerts|default(True) %}
+      <div class="px-3 py-2 border-bottom bg-body-tertiary d-flex flex-wrap align-items-center justify-content-between gap-2" id="listBulkActionsBar">
+        <div class="form-check mb-0">
+          <input class="form-check-input" type="checkbox" id="listSelectAllAlerts" />
+          <label class="form-check-label small fw-semibold" for="listSelectAllAlerts">
+            Select visible active (<span id="listSelectedAlertCount">0</span> selected)
+          </label>
+        </div>
+        <div class="d-flex flex-wrap gap-2">
+          <button type="button" class="btn btn-sm btn-outline-success" id="listAckSelectedBtn" disabled>
+            <i class="fa-solid fa-check me-1"></i>Acknowledge Selected
+          </button>
+          <button type="button" class="btn btn-sm btn-outline-secondary" id="listDismissSelectedBtn" disabled>
+            <i class="fa-solid fa-xmark me-1"></i>Dismiss Selected
+          </button>
+        </div>
+      </div>
+    {% endif %}
+
     <div class="table-responsive">
       <table id="securityAlertsTable" class="table corporate-table align-middle">
         <thead>
           <tr>
+            {% if can_manage_alerts|default(True) %}<th style="width: 32px;" data-export-ignore></th>{% endif %}
             <th>ID</th>
             <th>Snapshot</th>
             <th>Alert Type</th>
@@ -313,7 +387,7 @@
             {% set a_type = alert.alert_type|default('UNKNOWN_PERSON')|upper %}
             {% set sev = alert.severity|default('MEDIUM')|upper %}
             {% set st = alert.status|default('ACTIVE')|upper %}
-            {% set is_identity_alert = (a_type in ['UNKNOWN_PERSON', 'MULTIPLE_ID', 'SPOOF_ATTEMPT'] or 'UNKNOWN' in a_type or alert.snapshot_url) %}
+            {% set is_identity_alert = (a_type in ['UNKNOWN_PERSON', 'MULTIPLE_ID', 'SPOOF_ATTEMPT', 'SPOOF_SUSPECTED'] or 'UNKNOWN' in a_type or 'SPOOF' in a_type) %}
             <tr
               data-filter-row
               data-alert-id="{{ alert.id }}"
@@ -321,12 +395,23 @@
               data-status="{{ st }}"
               data-date="{{ alert.date|default('') }}"
             >
+              {% if can_manage_alerts|default(True) %}
+                <td data-export-ignore>
+                  <input
+                    class="form-check-input"
+                    type="checkbox"
+                    data-list-alert-select="{{ alert.id }}"
+                    aria-label="Select Alert #{{ alert.id }}"
+                    {% if st != 'ACTIVE' %}disabled{% endif %}
+                  />
+                </td>
+              {% endif %}
               <td class="fw-semibold fw-semibold-num">#{{ alert.id }}</td>
               <td>
                 {% if alert.snapshot_url %}
                   <button
                     type="button"
-                    class="btn p-0 border rounded overflow-hidden bg-dark"
+                    class="btn p-0 border rounded overflow-hidden bg-dark position-relative"
                     style="width: 48px; height: 48px;"
                     title="View Captured Snapshot"
                     data-bs-toggle="modal"
@@ -336,6 +421,9 @@
                     data-snapshot-meta="{{ alert.date }} {{ alert.time }} — {{ alert.message }}"
                   >
                     <img src="{{ alert.snapshot_url }}" alt="Alert #{{ alert.id }} capture" class="w-100 h-100" style="object-fit: cover;" loading="lazy" />
+                    {% if alert.extra_count|default(0)|int > 0 %}
+                      <span class="position-absolute bottom-0 end-0 badge bg-dark bg-opacity-75 text-white px-1" style="font-size: 0.6rem;">+{{ alert.extra_count }}</span>
+                    {% endif %}
                   </button>
                 {% else %}
                   <span class="badge badge-soft-secondary small">No Photo</span>
@@ -397,7 +485,7 @@
                   </button>
                 {% endif %}
                 {% if can_manage_alerts|default(True) %}
-                  {% if is_identity_alert %}
+                  {% if is_identity_alert and alert.snapshot_url %}
                     <button
                       type="button"
                       class="btn btn-sm btn-success me-1 fw-semibold"
@@ -448,7 +536,7 @@
           {% endfor %}
 
           <tr data-empty-row class="{% if alert_list|length > 0 %}d-none{% endif %}">
-            <td colspan="9" class="text-center py-5 text-body-secondary">
+            <td colspan="{% if can_manage_alerts|default(True) %}10{% else %}9{% endif %}" class="text-center py-5 text-body-secondary">
               <i class="fa-solid fa-shield-halved fa-2x mb-2 d-block text-success opacity-75"></i>
               No security alerts recorded matching the current filters.
             </td>
@@ -464,12 +552,12 @@
       <h2 class="surface-card-title">
         <i class="fa-solid fa-user-tag text-warning"></i>
         <span>Individual Snapshot Queue</span>
-        <span class="badge badge-soft-warning rounded-pill ms-1">{{ pending_snapshots|default([])|length }}</span>
+        <span class="badge badge-soft-warning rounded-pill ms-1" id="pendingQueueVisibleCount">{{ pending_snapshots|default([])|selectattr('status', 'equalto', 'PENDING')|list|length }}</span>
       </h2>
-      <span class="small text-body-secondary">Inspect individual captured frames, assign a person, or mark reviewed.</span>
+      <span class="small text-body-secondary">Pending individual captures (toggle &ldquo;Active Only&rdquo; off above to view enrolled/dismissed history).</span>
     </div>
     <div class="table-responsive">
-      <table class="table corporate-table align-middle">
+      <table class="table corporate-table align-middle" id="pendingSnapshotsTable">
         <thead>
           <tr>
             <th>ID</th>
@@ -483,7 +571,7 @@
         <tbody>
           {% for snap in pending_snapshots|default([]) %}
             {% set s_st = snap.status|default('PENDING')|upper %}
-            <tr>
+            <tr data-pending-snap-row data-pending-status="{{ s_st }}" class="{% if s_st != 'PENDING' %}d-none{% endif %}">
               <td class="fw-semibold fw-semibold-num">#{{ snap.id }}</td>
               <td class="fw-semibold-num">#{{ snap.track_id }}</td>
               <td class="small fw-semibold-num">{{ snap.date }} &middot; {{ snap.time }}</td>
@@ -538,11 +626,12 @@
                 </td>
               {% endif %}
             </tr>
-          {% else %}
-            <tr>
-              <td colspan="6" class="text-center py-4 text-body-secondary">No pending visitor snapshots recorded yet.</td>
-            </tr>
           {% endfor %}
+          <tr data-pending-empty-row class="{% if pending_snapshots|default([])|selectattr('status', 'equalto', 'PENDING')|list|length > 0 %}d-none{% endif %}">
+            <td colspan="{% if can_manage_alerts|default(True) %}6{% else %}5{% endif %}" class="text-center py-4 text-body-secondary">
+              No pending visitor snapshots awaiting review.
+            </td>
+          </tr>
         </tbody>
       </table>
     </div>
