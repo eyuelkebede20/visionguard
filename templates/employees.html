@@ -674,10 +674,17 @@
             <div class="modal-body">
               <div class="mb-3">
                 <label for="uploadEmpSelect" class="form-label fw-semibold small">Target Employee <span class="text-danger">*</span></label>
-                <select class="form-select" id="uploadEmpSelect" name="employee_id" required>
+                <select
+                  class="form-select"
+                  id="uploadEmpSelect"
+                  name="employee_id"
+                  data-employee-search
+                  data-search-placeholder="Search employee by name, ID, or department…"
+                  required
+                >
                   <option value="">Select Employee…</option>
                   {% for emp in emp_list %}
-                    <option value="{{ emp.employee_id }}">{{ emp.name }} ({{ emp.employee_id }})</option>
+                    <option value="{{ emp.employee_id }}">{{ emp.name }} ({{ emp.employee_id }}){% if emp.department %} — {{ emp.department }}{% endif %}</option>
                   {% endfor %}
                 </select>
               </div>
@@ -909,10 +916,15 @@
 
               <div id="autoEnrollExistingWrap" class="d-none">
                 <label for="autoEnrollExistingSelect" class="form-label fw-semibold small">Select Existing Employee</label>
-                <select class="form-select" id="autoEnrollExistingSelect">
+                <select
+                  class="form-select"
+                  id="autoEnrollExistingSelect"
+                  data-employee-search
+                  data-search-placeholder="Search employee by name, ID, or department…"
+                >
                   <option value="">Choose employee…</option>
                   {% for emp in emp_list %}
-                    <option value="{{ emp.employee_id }}">{{ emp.name }} ({{ emp.employee_id }})</option>
+                    <option value="{{ emp.employee_id }}">{{ emp.name }} ({{ emp.employee_id }}){% if emp.department %} — {{ emp.department }}{% endif %}</option>
                   {% endfor %}
                 </select>
               </div>

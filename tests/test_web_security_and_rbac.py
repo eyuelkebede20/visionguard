@@ -626,3 +626,21 @@ def test_employee_reference_photo_gallery_and_single_delete(isolated_app):
         follow_redirects=False,
     )
     assert retrain_resp.status_code == 302
+
+
+def test_predictive_employee_search_controls_rendered(isolated_app):
+    """Employee selection controls in alerts, employees, and live track panel opt into predictive search."""
+    client = isolated_app.app.test_client()
+    _setup_and_login(client)
+
+    alerts_html = client.get("/security-alerts").get_data(as_text=True)
+    assert 'id="enrollExistingEmpSelect"' in alerts_html
+    assert 'id="clusterExistingEmpSelect"' in alerts_html
+    assert 'id="trackExisting"' in alerts_html
+    assert alerts_html.count("data-employee-search") >= 3
+
+    employees_html = client.get("/employees").get_data(as_text=True)
+    assert 'id="uploadEmpSelect"' in employees_html
+    assert 'id="autoEnrollExistingSelect"' in employees_html
+    assert employees_html.count("data-employee-search") >= 3
+

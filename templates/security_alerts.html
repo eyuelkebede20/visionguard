@@ -650,7 +650,7 @@
           <div class="modal-header">
             <div>
               <h5 class="modal-title fw-bold mb-0" id="enrollSnapshotModalTitle">Approve &amp; Assign Person</h5>
-              <div class="small text-body-secondary" id="enrollSnapshotMeta">Select who this person is to approve and update recognition.</div>
+              <div class="small text-body-secondary" id="enrollSnapshotMeta">Search and select who this person is to approve and update recognition.</div>
             </div>
             <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
           </div>
@@ -698,6 +698,8 @@
                 id="enrollExistingEmpSelect"
                 name="existing_employee_id"
                 class="form-select"
+                data-employee-search
+                data-search-placeholder="Search employee by name, ID, or department…"
                 {% if emp_options|length > 0 %}required{% endif %}
               >
                 <option value="">Choose an employee…</option>
@@ -889,7 +891,12 @@
                     <label for="clusterExistingEmpSelect" class="form-label small fw-semibold">
                       Employee <span class="text-danger">*</span>
                     </label>
-                    <select id="clusterExistingEmpSelect" class="form-select form-select-sm mb-2">
+                    <select
+                      id="clusterExistingEmpSelect"
+                      class="form-select form-select-sm mb-2"
+                      data-employee-search
+                      data-search-placeholder="Search employee by name, ID, or department…"
+                    >
                       <option value="">Choose an employee…</option>
                       {% for emp in emp_options %}
                         <option value="{{ emp.employee_id }}">

@@ -89,7 +89,14 @@ def _api_track_at(camera_id):
     can_enroll = session.get("role") in (m.ROLE_ADMIN, m.ROLE_SECURITY)
     employees = []
     if can_enroll and profile["employee"] is None:
-        employees = [{"employee_id": e["employee_id"], "name": e["name"]} for e in m.db.get_all_employees()]
+        employees = [
+            {
+                "employee_id": e["employee_id"],
+                "name": e["name"],
+                "department": e.get("department") or "",
+            }
+            for e in m.db.get_all_employees()
+        ]
     return jsonify({"ok": True, "profile": profile, "employees": employees})
 
 

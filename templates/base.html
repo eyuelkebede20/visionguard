@@ -271,7 +271,12 @@
       <form id="trackProfileForm" class="d-flex flex-column gap-2">
         <div id="trackAssignMode" class="d-none">
           <label class="form-label small fw-semibold mb-1" for="trackExisting">This is</label>
-          <select class="form-select form-select-sm" id="trackExisting"></select>
+          <select
+            class="form-select form-select-sm"
+            id="trackExisting"
+            data-employee-search
+            data-search-placeholder="Search employee (leave empty for new person)…"
+          ></select>
         </div>
         <div id="trackFields" class="d-flex flex-column gap-2">
           <input class="form-control form-control-sm" id="trackName" placeholder="Full name" aria-label="Full name" />

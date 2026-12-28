@@ -130,6 +130,412 @@
   }
 
   /* ------------------------------------------------------------------------
+     Predictive Employee Search Combobox (replaces <select data-employee-search>)
+     ------------------------------------------------------------------------ */
+  function parseEmployeeOption(opt) {
+    const label = (opt.textContent || "").trim();
+    const value = opt.value || "";
+    const match = label.match(/^(.*?)\s*\(([^()]+)\)(?:\s*[—-]\s*(.+))?$/);
+    if (match) {
+      const name = match[1].trim();
+      const empId = match[2].trim();
+      const dept = (match[3] || "").trim();
+      return {
+        value,
+        label,
+        name,
+        empId,
+        dept,
+        searchText: `${name} ${empId} ${dept}`.toLowerCase(),
+      };
+    }
+    return {
+      value,
+      label,
+      name: label,
+      empId: value,
+      dept: "",
+      searchText: `${label} ${value}`.toLowerCase(),
+    };
+  }
+
+  function rankEmployeeOptions(items, rawQuery) {
+    const q = (rawQuery || "").trim().toLowerCase();
+    if (!q) return items.slice(0, 40);
+    const terms = q.split(/\s+/).filter(Boolean);
+    const scored = [];
+    for (const item of items) {
+      if (!terms.every((t) => item.searchText.includes(t))) continue;
+      const nLow = item.name.toLowerCase();
+      const idLow = item.empId.toLowerCase();
+      const dLow = item.dept.toLowerCase();
+      let score = 3;
+      if (nLow.startsWith(q) || idLow.startsWith(q)) {
+        score = 0;
+      } else if (nLow.split(/\s+/).some((w) => w.startsWith(terms[0])) || idLow.includes(terms[0])) {
+        score = 1;
+      } else if (dLow && dLow.startsWith(terms[0])) {
+        score = 2;
+      }
+      scored.push({ item, score });
+    }
+    scored.sort((a, b) => a.score - b.score || a.item.name.localeCompare(b.item.name));
+    return scored.map((s) => s.item);
+  }
+
+  function appendHighlightedMatch(parent, text, terms) {
+    if (!text) return;
+    if (!terms || !terms.length) {
+      parent.appendChild(document.createTextNode(text));
+      return;
+    }
+    const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).filter(Boolean);
+    if (!escaped.length) {
+      parent.appendChild(document.createTextNode(text));
+      return;
+    }
+    const re = new RegExp(`(${escaped.join("|")})`, "ig");
+    let lastIdx = 0;
+    let match;
+    while ((match = re.exec(text)) !== null) {
+      if (match.index > lastIdx) {
+        parent.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
+      }
+      const mark = document.createElement("mark");
+      mark.className = "emp-search-match";
+      mark.textContent = match[0];
+      parent.appendChild(mark);
+      lastIdx = match.index + match[0].length;
+      if (match[0].length === 0) re.lastIndex += 1;
+    }
+    if (lastIdx < text.length) {
+      parent.appendChild(document.createTextNode(text.slice(lastIdx)));
+    }
+  }
+
+  function enhanceEmployeeSearchSelect(selectEl) {
+    if (!selectEl) return null;
+    if (selectEl._empSearch) return selectEl._empSearch;
+
+    const isSm = selectEl.classList.contains("form-select-sm");
+    const placeholder =
+      selectEl.getAttribute("data-search-placeholder") || "Search employee by name, ID, or department…";
+    let isRequired = Boolean(selectEl.required);
+    selectEl.required = false;
+    selectEl.classList.add("d-none");
+
+    const wrapper = document.createElement("div");
+    wrapper.className = "emp-search-combobox";
+    if (selectEl.classList.contains("mb-2")) wrapper.classList.add("mb-2");
+
+    const inputGroup = document.createElement("div");
+    inputGroup.className = `input-group emp-search-input-group${isSm ? " input-group-sm" : ""}`;
+
+    const iconSpan = document.createElement("span");
+    iconSpan.className = "input-group-text";
+    iconSpan.innerHTML = '<i class="fa-solid fa-magnifying-glass"></i>';
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = `form-control emp-search-input${isSm ? " form-control-sm" : ""}`;
+    input.placeholder = placeholder;
+    input.autocomplete = "off";
+    input.required = isRequired;
+    input.setAttribute("role", "combobox");
+    input.setAttribute("aria-autocomplete", "list");
+    input.setAttribute("aria-expanded", "false");
+
+    const listboxId = `${selectEl.id || "empSearch"}_listbox_${Math.random().toString(16).slice(2, 7)}`;
+    input.setAttribute("aria-controls", listboxId);
+
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "btn btn-outline-secondary emp-search-clear-btn d-none";
+    clearBtn.title = "Clear employee selection";
+    clearBtn.setAttribute("aria-label", "Clear employee selection");
+    clearBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+
+    const dropdown = document.createElement("div");
+    dropdown.id = listboxId;
+    dropdown.className = "emp-search-dropdown d-none";
+    dropdown.setAttribute("role", "listbox");
+
+    inputGroup.append(iconSpan, input, clearBtn);
+    wrapper.append(inputGroup, dropdown);
+    selectEl.insertAdjacentElement("afterend", wrapper);
+
+    if (selectEl.id) {
+      document.querySelectorAll(`label[for="${CSS.escape(selectEl.id)}"]`).forEach((lbl) => {
+        lbl.addEventListener("click", (e) => {
+          e.preventDefault();
+          input.focus();
+        });
+      });
+    }
+
+    let items = [];
+    let visibleMatches = [];
+    let activeIdx = -1;
+    let isOpen = false;
+
+    const readOptions = () => {
+      items = Array.from(selectEl.options)
+        .filter((opt) => (opt.value || "").trim() !== "")
+        .map(parseEmployeeOption);
+    };
+
+    const getSelectedItem = () => {
+      const val = selectEl.value || "";
+      return val ? items.find((it) => it.value === val) || null : null;
+    };
+
+    const updateValidity = () => {
+      if (!isRequired) {
+        const isVisible = Boolean(wrapper.offsetParent);
+        if (isVisible && input.value.trim() !== "" && !(selectEl.value || "")) {
+          input.setCustomValidity("Select an employee from the list or clear the search box.");
+        } else {
+          input.setCustomValidity("");
+        }
+        return;
+      }
+      if (!(selectEl.value || "")) {
+        input.setCustomValidity("Please select an employee from the predictive suggestions.");
+      } else {
+        input.setCustomValidity("");
+      }
+    };
+
+    const updateClearButton = () => {
+      clearBtn.classList.toggle("d-none", input.value.length === 0 && !(selectEl.value || ""));
+    };
+
+    const closeDropdown = () => {
+      isOpen = false;
+      activeIdx = -1;
+      dropdown.classList.add("d-none");
+      input.setAttribute("aria-expanded", "false");
+    };
+
+    const selectItem = (item) => {
+      const prev = selectEl.value || "";
+      selectEl.value = item ? item.value : "";
+      input.value = item ? item.label : "";
+      updateClearButton();
+      updateValidity();
+      closeDropdown();
+      if (prev !== selectEl.value) {
+        selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    };
+
+    const highlightActiveRow = () => {
+      const optionEls = dropdown.querySelectorAll(".emp-search-option");
+      optionEls.forEach((el, idx) => {
+        const active = idx === activeIdx;
+        el.classList.toggle("is-active", active);
+        el.setAttribute("aria-selected", active ? "true" : "false");
+        if (active) el.scrollIntoView({ block: "nearest" });
+      });
+    };
+
+    const renderSuggestions = (query) => {
+      const q = (query || "").trim();
+      const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+      const ranked = rankEmployeeOptions(items, q);
+      const truncated = ranked.length > 40;
+      visibleMatches = ranked.slice(0, 40);
+      activeIdx = visibleMatches.length > 0 ? 0 : -1;
+
+      dropdown.replaceChildren();
+      if (!items.length) {
+        const empty = document.createElement("div");
+        empty.className = "emp-search-empty";
+        empty.textContent = "No employees enrolled yet.";
+        dropdown.appendChild(empty);
+      } else if (!visibleMatches.length) {
+        const empty = document.createElement("div");
+        empty.className = "emp-search-empty";
+        empty.textContent = `No employee matching "${q}".`;
+        dropdown.appendChild(empty);
+      } else {
+        const selectedVal = selectEl.value || "";
+        visibleMatches.forEach((item, idx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "emp-search-option";
+          if (idx === activeIdx) btn.classList.add("is-active");
+          if (selectedVal && item.value === selectedVal) btn.classList.add("is-selected");
+          btn.setAttribute("role", "option");
+          btn.setAttribute("aria-selected", idx === activeIdx ? "true" : "false");
+
+          const main = document.createElement("span");
+          main.className = "emp-search-option-main";
+
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "emp-search-option-name";
+          appendHighlightedMatch(nameSpan, item.name, terms);
+          main.appendChild(nameSpan);
+
+          if (item.dept) {
+            const deptSpan = document.createElement("span");
+            deptSpan.className = "emp-search-option-dept";
+            appendHighlightedMatch(deptSpan, item.dept, terms);
+            main.appendChild(deptSpan);
+          }
+
+          const idBadge = document.createElement("span");
+          idBadge.className = "emp-search-option-id";
+          appendHighlightedMatch(idBadge, item.empId, terms);
+
+          btn.append(main, idBadge);
+          btn.addEventListener("mousedown", (e) => {
+            e.preventDefault();
+            selectItem(item);
+          });
+          btn.addEventListener("mouseenter", () => {
+            activeIdx = idx;
+            highlightActiveRow();
+          });
+          dropdown.appendChild(btn);
+        });
+
+        if (truncated || (!q && items.length > visibleMatches.length)) {
+          const hint = document.createElement("div");
+          hint.className = "emp-search-hint";
+          hint.textContent = `Showing top ${visibleMatches.length} of ${ranked.length} matches — type to filter further`;
+          dropdown.appendChild(hint);
+        }
+      }
+    };
+
+    const openDropdown = (forceShowAll = false) => {
+      const selected = getSelectedItem();
+      const query = forceShowAll || (selected && input.value === selected.label) ? "" : input.value;
+      renderSuggestions(query);
+      const rect = input.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const spaceAbove = rect.top;
+      dropdown.classList.toggle("is-dropup", spaceBelow < 220 && spaceAbove > spaceBelow);
+      dropdown.classList.remove("d-none");
+      isOpen = true;
+      input.setAttribute("aria-expanded", "true");
+    };
+
+    input.addEventListener("focus", () => {
+      openDropdown(true);
+    });
+
+    input.addEventListener("click", () => {
+      if (!isOpen) openDropdown(true);
+    });
+
+    input.addEventListener("input", () => {
+      const selected = getSelectedItem();
+      if (selected && input.value !== selected.label) {
+        selectEl.value = "";
+        selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+      } else if (!selected && selectEl.value) {
+        selectEl.value = "";
+        selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      updateClearButton();
+      updateValidity();
+      openDropdown(false);
+    });
+
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (!isOpen) {
+          openDropdown(false);
+          return;
+        }
+        if (visibleMatches.length) {
+          activeIdx = (activeIdx + 1) % visibleMatches.length;
+          highlightActiveRow();
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!isOpen) {
+          openDropdown(false);
+          return;
+        }
+        if (visibleMatches.length) {
+          activeIdx = activeIdx <= 0 ? visibleMatches.length - 1 : activeIdx - 1;
+          highlightActiveRow();
+        }
+      } else if (e.key === "Enter") {
+        if (isOpen && activeIdx >= 0 && visibleMatches[activeIdx]) {
+          e.preventDefault();
+          selectItem(visibleMatches[activeIdx]);
+        }
+      } else if (e.key === "Escape") {
+        if (isOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeDropdown();
+        }
+      }
+    });
+
+    input.addEventListener("blur", () => {
+      setTimeout(() => {
+        if (!wrapper.contains(document.activeElement)) {
+          closeDropdown();
+          updateValidity();
+        }
+      }, 120);
+    });
+
+    clearBtn.addEventListener("click", () => {
+      const prev = selectEl.value || "";
+      selectEl.value = "";
+      input.value = "";
+      updateClearButton();
+      updateValidity();
+      if (prev !== "") {
+        selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      input.focus();
+      openDropdown(true);
+    });
+
+    const api = {
+      sync() {
+        const selected = getSelectedItem();
+        input.value = selected ? selected.label : "";
+        updateClearButton();
+        updateValidity();
+        closeDropdown();
+      },
+      refresh() {
+        readOptions();
+        api.sync();
+      },
+      setRequired(req) {
+        isRequired = Boolean(req);
+        input.required = isRequired;
+        updateValidity();
+      },
+      focus() {
+        input.focus();
+      },
+    };
+
+    readOptions();
+    api.sync();
+    selectEl._empSearch = api;
+    return api;
+  }
+
+  function initPredictiveEmployeeSelects() {
+    document.querySelectorAll("select[data-employee-search]").forEach((sel) => {
+      enhanceEmployeeSearchSelect(sel);
+    });
+  }
+
+  /* ------------------------------------------------------------------------
      1. Theme Management (Light / Dark Mode)
      ------------------------------------------------------------------------ */
   function getPreferredTheme() {
@@ -720,6 +1126,7 @@
         }
         if (targetSelect) {
           targetSelect.value = empId;
+          targetSelect._empSearch?.sync();
         }
         if (badge) {
           badge.textContent = empId ? `${empName} (${empId})` : "Select Employee";
@@ -996,7 +1403,10 @@
             if (form && form.getAttribute("data-default-action")) {
               form.action = form.getAttribute("data-default-action");
             }
-            if (targetSelect) targetSelect.value = currentPhotoEmp.empId;
+            if (targetSelect) {
+              targetSelect.value = currentPhotoEmp.empId;
+              targetSelect._empSearch?.sync();
+            }
             if (badge) badge.textContent = `${currentPhotoEmp.empName} (${currentPhotoEmp.empId})`;
           }
           bootstrap.Modal.getOrCreateInstance(uploadModalEl).show();
@@ -1883,7 +2293,13 @@
         if (modeInput) modeInput.value = chosen;
         if (existingWrap) existingWrap.classList.toggle("d-none", chosen !== "existing");
         if (newWrap) newWrap.classList.toggle("d-none", chosen !== "new");
-        if (existingSel) existingSel.required = chosen === "existing";
+        if (existingSel) {
+          if (existingSel._empSearch) {
+            existingSel._empSearch.setRequired(chosen === "existing");
+          } else {
+            existingSel.required = chosen === "existing";
+          }
+        }
         if (snapNameInput) snapNameInput.required = chosen === "new";
       };
 
@@ -1923,7 +2339,10 @@
           ackOnlyBtn.classList.toggle("d-none", !ackUrl || ackUrl === "#");
         }
         const suggestedEmpId = trigger.getAttribute("data-suggested-emp-id") || "";
-        if (existingSel) existingSel.value = suggestedEmpId;
+        if (existingSel) {
+          existingSel.value = suggestedEmpId;
+          existingSel._empSearch?.sync();
+        }
         if (snapNameInput) snapNameInput.value = "";
 
         const defaultMode = modeExisting && !modeExisting.disabled ? "existing" : "new";
@@ -1997,7 +2416,13 @@
         const chosen = mode === "existing" && modeExisting && !modeExisting.disabled ? "existing" : "new";
         if (existingWrap) existingWrap.classList.toggle("d-none", chosen !== "existing");
         if (newWrap) newWrap.classList.toggle("d-none", chosen !== "new");
-        if (existingSel) existingSel.required = chosen === "existing";
+        if (existingSel) {
+          if (existingSel._empSearch) {
+            existingSel._empSearch.setRequired(chosen === "existing");
+          } else {
+            existingSel.required = chosen === "existing";
+          }
+        }
         if (newNameInput) newNameInput.required = chosen === "new";
       };
 
@@ -2258,7 +2683,10 @@
         if (modeExisting) modeExisting.checked = mode === "existing";
         if (modeNew) modeNew.checked = mode === "new";
         syncBulkMode(mode);
-        if (existingSel) existingSel.value = hasExisting ? suggestedId : "";
+        if (existingSel) {
+          existingSel.value = hasExisting ? suggestedId : "";
+          existingSel._empSearch?.sync();
+        }
 
         renderGalleryGrid();
         renderViewerItem();
@@ -2364,6 +2792,11 @@
             return;
           }
           const isExisting = modeExisting && modeExisting.checked && !modeExisting.disabled;
+          if (isExisting && (!existingSel || !existingSel.value)) {
+            showToast("Search and select an employee from the suggestions.", "warning");
+            existingSel?._empSearch?.focus();
+            return;
+          }
           const payload = {
             alert_ids: Array.from(keptIds),
             assign_mode: isExisting ? "existing" : "new",
@@ -2818,8 +3251,9 @@
         modeSel.value = presetEmpId ? "existing" : "new";
         modeSel.dispatchEvent(new Event("change"));
       }
-      if (existingSel && presetEmpId) {
+      if (existingSel) {
         existingSel.value = presetEmpId;
+        existingSel._empSearch?.sync();
       }
 
       updateProgress(0, parseInt(targetSel ? targetSel.value : "10", 10) || 10);
@@ -2931,6 +3365,7 @@
         const isExisting = modeSel.value === "existing";
         if (newWrap) newWrap.classList.toggle("d-none", isExisting);
         if (existingWrap) existingWrap.classList.toggle("d-none", !isExisting);
+        document.getElementById("autoEnrollExistingSelect")?._empSearch?.setRequired(isExisting);
       });
     }
 
@@ -2945,7 +3380,8 @@
           return;
         }
         if (isExisting && !existingId) {
-          showToast("Please choose an existing employee.", "warning");
+          showToast("Search and select an existing employee.", "warning");
+          document.getElementById("autoEnrollExistingSelect")?._empSearch?.focus();
           return;
         }
 
@@ -3049,7 +3485,11 @@
       byId("trackPos").value = emp ? emp.position : "";
       byId("trackSaveBtn").textContent = emp ? "Save changes" : "Enroll this person";
       existing.replaceChildren(new Option("A new person", ""));
-      (employees || []).forEach((e) => existing.add(new Option(`${e.name} (${e.employee_id})`, e.employee_id)));
+      (employees || []).forEach((e) => {
+        const label = e.department ? `${e.name} (${e.employee_id}) — ${e.department}` : `${e.name} (${e.employee_id})`;
+        existing.add(new Option(label, e.employee_id));
+      });
+      existing._empSearch?.refresh();
     };
 
     existing.addEventListener("change", () => {
@@ -3970,6 +4410,7 @@
     initLiveClock();
     initLoginPage();
     initTableFilters();
+    initPredictiveEmployeeSelects();
     initExportButtons();
     initEmployeeManagement();
     initCameraAndRecognition();

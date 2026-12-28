@@ -889,3 +889,116 @@ body.sidebar-collapsed .app-main {
 .ahr-telemetry-banner {
   border-left: 4px solid var(--ahr-warning);
 }
+
+/* ==========================================================================
+   Predictive Employee Search Combobox
+   ========================================================================== */
+
+.emp-search-combobox {
+  position: relative;
+}
+
+.emp-search-input-group .input-group-text {
+  background-color: var(--ahr-bg-surface-alt);
+  border-color: var(--ahr-border-color);
+  color: var(--ahr-text-muted);
+}
+
+.emp-search-clear-btn {
+  border-color: var(--ahr-border-color);
+}
+
+.emp-search-dropdown {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 1080;
+  background-color: var(--ahr-bg-surface);
+  border: 1px solid var(--ahr-border-color);
+  border-radius: 0.65rem;
+  box-shadow: var(--ahr-shadow-md);
+  max-height: 230px;
+  overflow-y: auto;
+  padding: 0.3rem;
+}
+
+.emp-search-dropdown.is-dropup {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+
+.emp-search-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  color: var(--ahr-text-primary);
+  border-radius: 0.45rem;
+  padding: 0.45rem 0.65rem;
+  font-size: 0.86rem;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.emp-search-option:hover,
+.emp-search-option.is-active {
+  background-color: var(--ahr-accent-soft);
+}
+
+.emp-search-option.is-selected {
+  font-weight: 600;
+}
+
+.emp-search-option-main {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.emp-search-option-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emp-search-option-dept {
+  display: block;
+  font-size: 0.74rem;
+  color: var(--ahr-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emp-search-option-id {
+  flex-shrink: 0;
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  padding: 0.15rem 0.45rem;
+  border-radius: 999px;
+  background-color: var(--ahr-bg-surface-alt);
+  border: 1px solid var(--ahr-border-color);
+  color: var(--ahr-text-secondary);
+}
+
+.emp-search-match {
+  background: var(--ahr-accent-soft);
+  color: var(--ahr-accent);
+  font-weight: 700;
+  padding: 0 1px;
+  border-radius: 2px;
+}
+
+.emp-search-empty,
+.emp-search-hint {
+  padding: 0.55rem 0.75rem;
+  font-size: 0.8rem;
+  color: var(--ahr-text-muted);
+  text-align: center;
+}
+
